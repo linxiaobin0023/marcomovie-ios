@@ -12,6 +12,12 @@
 # 4) 每步打印 [TIMING] 耗时，下轮可直接定位瓶颈。
 set -euo pipefail
 
+# 任何 set -e 早退都发 CIERROR annotation（行号+命令+各日志尾部），
+# 免得像 run #24 那样 6 秒失败却无 BUILDERROR 可读。
+trap 'rc=$?; echo "::error title=CIERROR::exit=$rc line=$LINENO cmd=$BASH_COMMAND"; for f in fetch-python.log build.log sim-build.log; do if [ -f "$f" ]; then echo "--- tail $f ---"; tail -n 15 "$f"; fi; done' ERR
+# snapshot 推送不带文件模式，脚本可执行位会丢；统一补齐并一律用 bash 调用。
+chmod +x scripts/*.sh 2>/dev/null || true
+
 CI_T0=$(date +%s)
 STEP_T0=$CI_T0
 step() {
@@ -40,7 +46,7 @@ fetch_python() {
     return 0
   fi
   echo "::notice title=PYTHONFETCH::cache miss，执行 fetch-python.sh（产物将写入 $VENDOR_CACHE）"
-  if scripts/fetch-python.sh; then
+  if bash scripts/fetch-python.sh; then
     # 回填缓存（同机后续 run/重跑复用；跨 run 需 workflow actions/cache 持久化该目录）
     mkdir -p "$VENDOR_CACHE"
     rm -rf "$VENDOR_CACHE/Python.xcframework" "$VENDOR_CACHE/python-packages"
@@ -121,6 +127,7 @@ if [ "$BUILD_STATUS" -ne 0 ]; then
   echo "BUILD FAILED (exit $BUILD_STATUS). Last errors:"
   grep -E "error:" build.log | head -n 50 || true
   ERRORS=$(grep -E "error:" build.log | head -n 20 | sed 's/%/%25/g' | tr '\n' '|' | cut -c1-3000)
+  if [ -z "$ERRORS" ]; then ERRORS="no error: lines; build.log tail: $(tail -n 20 build.log | sed 's/%/%25/g' | tr '\n' '|' | cut -c1-2500)"; fi
   echo "::error title=BUILDERROR::$ERRORS"
   exit "$BUILD_STATUS"
 fi

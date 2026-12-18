@@ -53,7 +53,8 @@ final class SubscriptionParserTests: XCTestCase {
 
         let py = parsed.sites[2]
         XCTAssertEqual(py.kind, .python)
-        XCTAssertFalse(py.isEngineReady)
+        // Python 引擎已接线（BeeWare CPython），不再是 pending。
+        XCTAssertTrue(py.isEngineReady)
 
         let csp = parsed.sites[3]
         XCTAssertEqual(csp.kind, .cspJar)

@@ -4,7 +4,8 @@ import Foundation
 ///
 /// 启动参数带 `-MMConfigTest <订阅URL>` 时（CI 用 simctl launch 传参），
 /// App 启动后自动：导入订阅 → 对可运行站点（JS / JSON CMS）逐个试跑 home
-/// （单站超时 20 秒，最多前 30 个；CSP/Python 等待接入引擎标记跳过）→
+/// （单站超时 20 秒，最多 30 个，drpy/Python/JS 优先于 CMS 试跑；
+/// CSP 等 pending 引擎标记跳过）→
 /// 结果增量写 Documents/config-test.json，并以 CONFIGTEST 前缀打日志。
 /// 无此参数时完全不动作，正常使用行为不变。
 enum ConfigTestRunner {
@@ -80,10 +81,34 @@ enum ConfigTestRunner {
         AppLogger.shared.log("CONFIGTEST",
             "导入成功 sites=\(parsed.sites.count) lives=\(parsed.livesCount) parses=\(parsed.parsesCount)")
 
+        // 试跑顺序：新引擎（drpy/Python/JS）优先，CMS 已大量验证排后，
+        // 避免 30 个名额被 CMS 占满、新引擎永远测不到。sorted 为稳定排序，
+        // 同 kind 内保持订阅原序。
+        func testPriority(_ kind: SourceKind) -> Int {
+            switch kind {
+            case .nodeDrpy: return 0
+            case .python: return 1
+            case .quickJS: return 2
+            case .httpCms: return 3
+            case .cspJar, .webView: return 4
+            }
+        }
+        let orderedSites = parsed.sites.sorted {
+            testPriority($0.kind) < testPriority($1.kind)
+        }
         var testedCount = 0
-        for site in parsed.sites {
-            let runnable = (site.kind == .quickJS || site.kind == .httpCms)
-                && site.enginePending != true
+        for site in orderedSites {
+            // Python 仅在真引擎编入时试跑；CI 降级（无 XCFramework）时
+            // 占位引擎必抛 notImplemented，计 failed 会误导，标 skipped。
+            #if MM_PYTHON_ENGINE
+            let pythonRunnable = true
+            #else
+            let pythonRunnable = false
+            #endif
+            let runnable = site.enginePending != true
+                && (site.kind == .quickJS || site.kind == .httpCms
+                    || site.kind == .nodeDrpy
+                    || (site.kind == .python && pythonRunnable))
             guard runnable else {
                 report.skipped += 1
                 report.results.append(SiteResult(

@@ -23,7 +23,7 @@ targets:
         embed: true
     postBuildScripts:
       - name: Install Python stdlib
-        script: '"$SRCROOT/scripts/python-xcode-postbuild.sh"'
+        script: '/bin/bash "$SRCROOT/scripts/python-xcode-postbuild.sh"'
     # END PYTHON ENGINE
     settings:
       base:
