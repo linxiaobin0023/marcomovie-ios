@@ -1,0 +1,46 @@
+# macOS
+.DS_Store
+
+# Xcode
+DerivedData/
+build/
+*.xcuserstate
+xcuserdata/
+*.xcscmblueprint
+*.xccheckout
+*.moved-aside
+*.hmap
+*.ipa
+*.dSYM.zip
+*.dSYM
+timeline.xctimeline
+playground.xcworkspace
+
+# XcodeGen 生成的工程（以 project.yml 为准，不入库）
+*.xcodeproj/
+*.xcworkspace/
+
+# Swift Package Manager
+.build/
+.swiftpm/
+Package.resolved
+
+# CocoaPods / Carthage（当前零第三方依赖，预留）
+Pods/
+Carthage/Build/
+
+# 日志与本地产物
+*.log
+*.ipa
+
+# 编辑器
+.idea/
+.vscode/
+*.swp
+*~
+
+# 本地配置与密钥（切勿入库）
+*.local.yml
+.env
+.env.*
+!.env.example

@@ -1,0 +1,141 @@
+import Foundation
+
+/// HTTP 错误。httpStatus 携带状态码与响应体片段，便于定位源站问题。
+enum HTTPError: Error, LocalizedError {
+    case invalidURL(String)
+    case httpStatus(code: Int, body: String?)
+    case emptyResponse
+    case transport(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidURL(let url):
+            return "无效的 URL: \(url)"
+        case .httpStatus(let code, let body):
+            if let body = body, !body.isEmpty {
+                return "HTTP \(code): \(body.prefix(200))"
+            }
+            return "HTTP \(code)"
+        case .emptyResponse:
+            return "服务器返回空响应"
+        case .transport(let message):
+            return "网络错误: \(message)"
+        }
+    }
+}
+
+/// URLSession 封装：统一 User-Agent、默认请求头合并、共享 Cookie 存储、超时与日志。
+/// 引擎层统一走这里，不要各自建 URLSession（Cookie/UA 一致性依赖此单例）。
+final class HTTPClient {
+    static let shared = HTTPClient()
+
+    /// 统一 UA：部分源站按 UA 分流/拦截，桌面 UA 兼容性最好。
+    static let userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+
+    private let session: URLSession
+
+    private init() {
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForRequest = 30
+        config.timeoutIntervalForResource = 60
+        config.httpCookieStorage = HTTPCookieStorage.shared
+        config.httpCookieAcceptPolicy = .always
+        config.httpShouldSetCookies = true
+        session = URLSession(configuration: config)
+    }
+
+    // MARK: - GET
+
+    func getData(url: URL, headers: [String: String] = [:]) async throws -> Data {
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        applyHeaders(headers, to: &request)
+        return try await perform(request)
+    }
+
+    func getData(url: String, headers: [String: String] = [:]) async throws -> Data {
+        guard let parsed = URL(string: url) else { throw HTTPError.invalidURL(url) }
+        return try await getData(url: parsed, headers: headers)
+    }
+
+    func getString(url: URL, headers: [String: String] = [:], encoding: String.Encoding = .utf8) async throws -> String {
+        let data = try await getData(url: url, headers: headers)
+        if let text = String(data: data, encoding: encoding) {
+            return text
+        }
+        // 源站编码五花八门：指定编码解码失败时用 UTF-8 有损解码兜底，保证不抛错丢数据。
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    func getString(url: String, headers: [String: String] = [:], encoding: String.Encoding = .utf8) async throws -> String {
+        guard let parsed = URL(string: url) else { throw HTTPError.invalidURL(url) }
+        return try await getString(url: parsed, headers: headers, encoding: encoding)
+    }
+
+    // MARK: - POST 表单
+
+    func postForm(url: URL, params: [String: String], headers: [String: String] = [:]) async throws -> Data {
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        applyHeaders(headers, to: &request)
+        if request.value(forHTTPHeaderField: "Content-Type") == nil {
+            request.setValue("application/x-www-form-urlencoded; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        }
+        request.httpBody = Self.formEncode(params).data(using: .utf8)
+        return try await perform(request)
+    }
+
+    func postForm(url: String, params: [String: String], headers: [String: String] = [:]) async throws -> Data {
+        guard let parsed = URL(string: url) else { throw HTTPError.invalidURL(url) }
+        return try await postForm(url: parsed, params: params, headers: headers)
+    }
+
+    // MARK: - 内部
+
+    /// 默认头（UA / Accept）先写入，调用方 headers 同名覆盖。
+    private func applyHeaders(_ headers: [String: String], to request: inout URLRequest) {
+        request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue("*/*", forHTTPHeaderField: "Accept")
+        for (key, value) in headers {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
+    }
+
+    private func perform(_ request: URLRequest) async throws -> Data {
+        let method = request.httpMethod ?? "GET"
+        let urlString = request.url?.absoluteString ?? "?"
+        let start = Date()
+        do {
+            let (data, response) = try await session.data(for: request)
+            let elapsed = Int(Date().timeIntervalSince(start) * 1000)
+            guard let http = response as? HTTPURLResponse else {
+                AppLogger.shared.log("HTTP", "\(method) \(urlString) 非 HTTP 响应 \(elapsed)ms")
+                return data
+            }
+            AppLogger.shared.log("HTTP", "\(method) \(urlString) -> \(http.statusCode) \(data.count)B \(elapsed)ms")
+            guard (200...299).contains(http.statusCode) else {
+                throw HTTPError.httpStatus(code: http.statusCode,
+                                           body: String(data: data, encoding: .utf8))
+            }
+            return data
+        } catch let error as HTTPError {
+            throw error
+        } catch {
+            AppLogger.shared.log("HTTP", "\(method) \(urlString) 失败: \(error.localizedDescription)")
+            throw HTTPError.transport(error.localizedDescription)
+        }
+    }
+
+    private static func formEncode(_ params: [String: String]) -> String {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+        return params
+            .sorted { $0.key < $1.key }
+            .map { key, value in
+                let k = key.addingPercentEncoding(withAllowedCharacters: allowed) ?? key
+                let v = value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
+                return "\(k)=\(v)"
+            }
+            .joined(separator: "&")
+    }
+}
