@@ -14,8 +14,10 @@ echo "== Fetch Python runtime (BeeWare XCFramework) =="
 # 拉取失败不阻塞主构建：剥离 project.yml 的 PYTHON ENGINE 块
 # （去掉 XCFramework 依赖/postbuild/MM_PYTHON_ENGINE 条件），
 # Python 源降级为占位引擎，其余功能照常构建。
-if ! scripts/fetch-python.sh; then
-  echo "::warning title=PYTHONFETCH::fetch-python 失败，降级为无 Python 引擎构建"
+if ! scripts/fetch-python.sh > fetch-python.log 2>&1; then
+  tail -n 30 fetch-python.log || true
+  FETCH_ERR=$(tail -n 15 fetch-python.log | sed 's/%/%25/g' | tr '\n' '|' | cut -c1-2000)
+  echo "::warning title=PYTHONFETCH::fetch-python 失败，降级为无 Python 引擎构建。日志尾部: $FETCH_ERR"
   python3 - <<'PYEOF'
 import re
 src = open('project.yml', encoding='utf-8').read()

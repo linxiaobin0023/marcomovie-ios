@@ -46,7 +46,7 @@ protocol JvmRuntime: AnyObject {
 final class UnavailableJvmRuntime: JvmRuntime {
     var isStarted: Bool { false }
 
-    private func fail<T>(_ stage: String) throws -> T {
+    private func fail(_ stage: String) throws -> Never {
         throw EngineError.notImplemented(
             kind: .cspJar,
             integrationPath: "OpenJDK Zero JVM 未接入（卡在 \(stage)）；"
