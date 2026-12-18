@@ -38,11 +38,15 @@ final class EngineRegistry {
         case .quickJS:
             return JSEngine()
         case .nodeDrpy:
-            return NodeDrpyEngine()
+            return DrpyEngine()
         case .python:
-            return PythonEngine()
+            #if MM_PYTHON_ENGINE
+            return PythonSpiderEngine()
+            #else
+            return PythonEngine() // CI 降级（未拉到 Python XCFramework）时的占位
+            #endif
         case .cspJar:
-            return CspJarEngine()
+            return CspEngine()
         case .webView:
             return WebViewEngine()
         }

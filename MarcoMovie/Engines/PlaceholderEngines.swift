@@ -2,13 +2,13 @@ import Foundation
 
 // MARK: - 占位引擎总览
 //
-// 除 HTTP CMS 与 JS（JavaScriptCore，见 JSEngine.swift）外的引擎目前均为占位实现：所有方法直接抛
+// drpy（Drpy/DrpyEngine.swift）、Python（Python/PythonSpiderEngine.swift，
+// MM_PYTHON_ENGINE 条件）、CSP 骨架（CSP/CspEngine.swift，JVM 未接入时明确报错）
+// 已接线；本文件只剩 WebView 占位与 Python 的 CI 降级占位。占位实现所有方法直接抛
 // `EngineError.notImplemented`，并在错误里带上各自的集成路径，
 // UI 层可据此提示「该源类型尚未集成」而不是崩溃或空白。
 //
-// 阶段归属（大致对应 ROADMAP，具体以文档层 ROADMAP 为准）：
-// - Phase 2：JS 已落地（Phase 2a）；Node drpy、WebView 引擎待接入（Phase 2b）
-// - Phase 3：Python、CSP jar 引擎（DEX 转译 + JVM + .so 模拟，最高风险）
+// 阶段归属：WebView 嗅探引擎待接入（Phase 2b）；CSP 真 JVM 为 Phase 3。
 //
 // 每个引擎注释里写清集成路径；真正实现时替换对应类内部即可，
 // `SourceEngine` 协议与 `EngineRegistry` 无需改动。
@@ -21,41 +21,8 @@ private enum Placeholder {
     }
 }
 
-// MARK: - Node drpy（Phase 2）
-
-/// Node.js + drpy 源引擎（占位）。
-///
-/// 集成路径：
-/// 1. 引入 nodejs-mobile iOS 框架（Node 18.20.4，`NodeMobile.xcframework`，
-///    官方 release 提供；注意其体积与 App 启动时单实例限制——一个进程只能起一个 Node）。
-/// 2. 打包 drpy host：安卓版同款 drpy 运行时脚本（`drpy2` 宿主 + 规则引擎）放入
-///    App bundle，启动时拷贝到沙盒可写目录，Node 以该目录为工作目录运行 host 入口。
-/// 3. Swift ↔ Node 通信走本地回环 HTTP 或 stdin/stdout JSON-RPC：
-///    Swift 发 `{method, config, args}`，host 调用 drpy 规则的
-///    `home/category/search/detail/play` 后回 JSON，Swift 侧解析为模型。
-/// 4. `config.api` 为 drpy 规则文件地址（本地路径或远程 URL），`config.ext` 为规则参数。
-final class NodeDrpyEngine: SourceEngine {
-    let kind: SourceKind = .nodeDrpy
-    private let path = "nodejs-mobile iOS 框架 18.20.4 + drpy host + 本地 JSON-RPC 桥（Phase 2）"
-
-    func home(config: SourceConfig) async throws -> (categories: [MediaCategory], items: [MediaItem]) {
-        try Placeholder.fail(kind: kind, integrationPath: path)
-    }
-    func category(config: SourceConfig, categoryId: String, page: Int) async throws -> [MediaItem] {
-        try Placeholder.fail(kind: kind, integrationPath: path)
-    }
-    func search(config: SourceConfig, keyword: String, page: Int) async throws -> [MediaItem] {
-        try Placeholder.fail(kind: kind, integrationPath: path)
-    }
-    func detail(config: SourceConfig, itemId: String) async throws -> MediaDetail {
-        try Placeholder.fail(kind: kind, integrationPath: path)
-    }
-    func play(config: SourceConfig, episode: PlayEpisode) async throws -> PlayResult {
-        try Placeholder.fail(kind: kind, integrationPath: path)
-    }
-}
-
-// MARK: - Python（Phase 3）
+// MARK: - Python（仅 CI 降级：未链接 Python XCFramework 时）
+#if !MM_PYTHON_ENGINE
 
 /// Python 源引擎（占位）。
 ///
@@ -89,42 +56,7 @@ final class PythonEngine: SourceEngine {
     }
 }
 
-// MARK: - CSP jar（Phase 3，最高风险）
-
-/// CSP jar 源引擎（占位）——安卓 TVBox 系 jar 插件（DEX 字节码）。
-///
-/// 集成路径（全项目最高风险项，需先做原型验证再承诺）：
-/// 1. dex2jar：把 jar 内 `classes.dex` 转成 JVM class 文件（dex2jar 本身是 Java 程序，
-///    随 App 打包、在设备上对用户导入的 jar 现场转译；或预转译后分发）。
-/// 2. OpenJDK Zero：以 Zero 解释器模式（无 JIT，满足 iOS 禁止动态代码生成）在
-///    iOS 上跑 JVM，加载转译后的 class，调用 CSP 的 `Spider` 接口
-///    （home/category/search/detail/play 与安卓签名对齐）。
-/// 3. Android shim：为 CSP 插件依赖的 Android API（Context、SharedPreferences、
-///    OkHttp 替代、Base64、日志等）提供 iOS 侧垫片实现，覆盖面决定兼容率。
-/// 4. 原生 .so：部分 jar 内嵌 ARM .so 做加解密/签名，iOS 无法直接加载安卓 ELF，
-///    计划用 Unicorn Engine 的 TCI（Tiny Code Interpreter）模式模拟执行 .so 代码，
-///    宿主侧转发其系统调用/内存访问——性能与兼容性均需用用户实际源做原型验证。
-/// 5. `config.jar` 为 jar 地址，`config.api` 为 jar 内 Spider 类名，`config.ext` 为参数。
-final class CspJarEngine: SourceEngine {
-    let kind: SourceKind = .cspJar
-    private let path = "dex2jar 转译 + OpenJDK Zero JVM + Android shim，.so 走 Unicorn TCI 模拟（Phase 3，最高风险）"
-
-    func home(config: SourceConfig) async throws -> (categories: [MediaCategory], items: [MediaItem]) {
-        try Placeholder.fail(kind: kind, integrationPath: path)
-    }
-    func category(config: SourceConfig, categoryId: String, page: Int) async throws -> [MediaItem] {
-        try Placeholder.fail(kind: kind, integrationPath: path)
-    }
-    func search(config: SourceConfig, keyword: String, page: Int) async throws -> [MediaItem] {
-        try Placeholder.fail(kind: kind, integrationPath: path)
-    }
-    func detail(config: SourceConfig, itemId: String) async throws -> MediaDetail {
-        try Placeholder.fail(kind: kind, integrationPath: path)
-    }
-    func play(config: SourceConfig, episode: PlayEpisode) async throws -> PlayResult {
-        try Placeholder.fail(kind: kind, integrationPath: path)
-    }
-}
+#endif
 
 // MARK: - WebView（Phase 2）
 

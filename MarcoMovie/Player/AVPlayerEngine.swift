@@ -25,12 +25,16 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
     @Published private(set) var isBuffering = false
     @Published private(set) var errorMessage: String?
     @Published private(set) var state: PlayerState = .idle
+    /// 倍速（0.5~2.0），play 时生效；系统控件暂停/恢复后由 play() 重新应用。
+    @Published private(set) var rate: Float = 1.0
 
     private var timeObserver: Any?
     private var playerObservation: NSKeyValueObservation?
     private var itemObservations: [NSKeyValueObservation] = []
     private var endObserver: NSObjectProtocol?
     private var wantsToPlay = false
+    /// 续播点：item ready 后 seek 一次（load 时直接 seek 会被重置）。
+    private var pendingStartAt: Double = 0
 
     init() {
         playerObservation = player.observe(\.timeControlStatus, options: [.new]) { [weak self] player, _ in
@@ -66,10 +70,16 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
     // MARK: - PlayerEngine
 
     func load(result: PlayResult) {
+        load(result: result, startAt: 0)
+    }
+
+    /// 加载并从续播点开始（startAt<=0 等同普通 load）。
+    func load(result: PlayResult, startAt: Double) {
         configureAudioSession()
         errorMessage = nil
         currentTime = 0
         duration = 0
+        pendingStartAt = max(startAt, 0)
         guard let url = URL(string: result.url),
               url.scheme == "http" || url.scheme == "https" else {
             let message = "播放地址不合法：\(result.url)"
@@ -94,7 +104,19 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
 
     func play() {
         wantsToPlay = true
-        player.play()
+        if rate == 1.0 {
+            player.play()
+        } else {
+            player.playImmediately(atRate: rate)
+        }
+    }
+
+    /// 设置倍速并立即生效（暂停中只记录，下次 play 应用）。
+    func setRate(_ newRate: Float) {
+        rate = min(max(newRate, 0.5), 2.0)
+        if wantsToPlay {
+            player.rate = rate
+        }
     }
 
     func pause() {
@@ -139,6 +161,14 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
                         }
                         if item.duration.seconds.isFinite {
                             self.duration = item.duration.seconds
+                        }
+                        if self.pendingStartAt > 0 {
+                            let target = self.pendingStartAt
+                            self.pendingStartAt = 0
+                            // 直播/未知时长不 seek；点位接近结尾也不 seek。
+                            if !item.duration.seconds.isFinite || target < item.duration.seconds - 5 {
+                                self.seek(to: target)
+                            }
                         }
                     case .failed:
                         let message = errorText ?? "播放失败"

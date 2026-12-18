@@ -10,6 +10,21 @@ ls /Applications | grep -i xcode || true
 echo "== Install XcodeGen =="
 brew install xcodegen
 
+echo "== Fetch Python runtime (BeeWare XCFramework) =="
+# 拉取失败不阻塞主构建：剥离 project.yml 的 PYTHON ENGINE 块
+# （去掉 XCFramework 依赖/postbuild/MM_PYTHON_ENGINE 条件），
+# Python 源降级为占位引擎，其余功能照常构建。
+if ! scripts/fetch-python.sh; then
+  echo "::warning title=PYTHONFETCH::fetch-python 失败，降级为无 Python 引擎构建"
+  python3 - <<'PYEOF'
+import re
+src = open('project.yml', encoding='utf-8').read()
+src = re.sub(r'[^\n]*# BEGIN PYTHON ENGINE.*?[^\n]*# END PYTHON ENGINE\n', '', src, flags=re.S)
+open('project.yml', 'w', encoding='utf-8').write(src)
+print('project.yml PYTHON ENGINE 块已剥离')
+PYEOF
+fi
+
 echo "== Generate Xcode project =="
 xcodegen generate
 

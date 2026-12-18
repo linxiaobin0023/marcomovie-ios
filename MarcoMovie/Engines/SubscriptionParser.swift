@@ -16,9 +16,10 @@ import Foundation
 //
 // type 映射：
 // - 1（JSON CMS）/ 4（T4 JSON）→ httpCms 引擎
+// - 3 且 api 为 drpy 宿主（文件名含 drpy）或 ext 为 .js 规则 → drpy 引擎（JSC 宿主）
 // - 3 且 api 以 .js 结尾       → JS 引擎（JavaScriptCore）
-// - 3 且 api 以 .py 结尾       → python（引擎待接入，条目保留）
-// - 3 其余（csp_ 类名等）       → cspJar（引擎待接入，条目保留，jar 取 site.jar 或顶层 spider）
+// - 3 且 api 以 .py 结尾       → python 引擎（CPython XCFramework）
+// - 3 其余（csp_ 类名等）       → cspJar（骨架已接线、JVM 未接入，pending 保留，jar 取 site.jar 或顶层 spider）
 // - 0（XML CMS）/ 其他未知 type → httpCms + enginePending（保留条目，明确标注）
 //
 // 脏 JSON 容错：BOM、// 与 /* */ 注释、尾逗号、单引号字符串、整体 Base64 编码。
@@ -88,14 +89,19 @@ enum SubscriptionParser {
         var jar: String? = nil
         var pending = false
         let apiLower = api.lowercased()
+        let extLower = (ext ?? "").lowercased()
         switch type {
         case 1, 4:
             kind = .httpCms
+        case 3 where apiLower.contains("drpy")
+            || ((apiLower.hasSuffix(".js") || apiLower.contains(".js?"))
+                && (extLower.hasSuffix(".js") || extLower.contains(".js?"))):
+            // drpy 通行形态：api=drpy 宿主脚本、ext=规则 .js（或 ext JSON 含 url）。
+            kind = .nodeDrpy
         case 3 where apiLower.hasSuffix(".js") || apiLower.contains(".js?"):
             kind = .quickJS
         case 3 where apiLower.hasSuffix(".py") || apiLower.contains(".py?"):
             kind = .python
-            pending = true
         case 3:
             kind = .cspJar
             jar = siteJar ?? spiderJar

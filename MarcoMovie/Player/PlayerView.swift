@@ -1,4 +1,5 @@
 import AVKit
+import Combine
 import SwiftUI
 
 /// 播放页。
@@ -10,16 +11,37 @@ import SwiftUI
 struct PlayerView: View {
     let title: String
     let result: PlayResult
+    /// 续播点（秒），0 = 从头。
+    let resumePosition: Double
+    /// 进度回写（position, duration），播放中每 5 秒及离开页面时调用。
+    let onProgress: ((Double, Double) -> Void)?
 
     @StateObject private var engine = AVPlayerEngine()
     @Environment(\.dismiss) private var dismiss
     @State private var didLoad = false
     @State private var isPictureInPictureActive = false
     @State private var isViewVisible = false
+    @State private var showResumeToast = false
 
-    init(title: String, result: PlayResult) {
+    private static let rateOptions: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
+    private static let rateDefaultsKey = "mm.playbackRate"
+    private let progressTimer = Timer.publish(every: 5, on: .main, in: .common).autoconnect()
+
+    init(title: String,
+         result: PlayResult,
+         resumePosition: Double = 0,
+         onProgress: ((Double, Double) -> Void)? = nil) {
         self.title = title
         self.result = result
+        self.resumePosition = resumePosition
+        self.onProgress = onProgress
+    }
+
+    static func formatTime(_ seconds: Double) -> String {
+        let total = max(Int(seconds), 0)
+        let h = total / 3600, m = (total % 3600) / 60, s = total % 60
+        return h > 0 ? String(format: "%d:%02d:%02d", h, m, s)
+                     : String(format: "%d:%02d", m, s)
     }
 
     var body: some View {
@@ -55,11 +77,51 @@ struct PlayerView: View {
                         .lineLimit(1)
 
                     Spacer()
+
+                    Menu {
+                        ForEach(Self.rateOptions, id: \.self) { option in
+                            Button {
+                                engine.setRate(option)
+                                UserDefaults.standard.set(option, forKey: Self.rateDefaultsKey)
+                            } label: {
+                                if engine.rate == option {
+                                    Label(Self.rateLabel(option), systemImage: "checkmark")
+                                } else {
+                                    Text(Self.rateLabel(option))
+                                }
+                            }
+                        }
+                    } label: {
+                        Text(Self.rateLabel(engine.rate))
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(.black.opacity(0.4), in: Capsule())
+                    }
+                    .accessibilityLabel("倍速")
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 8)
 
                 Spacer()
+
+                if showResumeToast {
+                    HStack(spacing: 12) {
+                        Text("已续播至 \(Self.formatTime(resumePosition))")
+                            .font(.subheadline)
+                            .foregroundStyle(.white)
+                        Button("从头播放") {
+                            engine.seek(to: 0)
+                            showResumeToast = false
+                        }
+                        .font(.subheadline.weight(.semibold))
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(.black.opacity(0.6), in: Capsule())
+                    .padding(.bottom, 48)
+                }
             }
 
             if engine.isBuffering && engine.errorMessage == nil {
@@ -81,7 +143,7 @@ struct PlayerView: View {
                         .foregroundStyle(.white.opacity(0.8))
                         .multilineTextAlignment(.center)
                     Button("重试") {
-                        engine.load(result: result)
+                        engine.load(result: result, startAt: engine.currentTime)
                         engine.play()
                     }
                     .buttonStyle(.borderedProminent)
@@ -96,16 +158,41 @@ struct PlayerView: View {
             // onAppear 在 PiP/全屏返回时也会触发，只首次 load，避免进度被重置。
             guard !didLoad else { return }
             didLoad = true
-            engine.load(result: result)
+            let savedRate = UserDefaults.standard.float(forKey: Self.rateDefaultsKey)
+            if savedRate > 0 {
+                engine.setRate(savedRate)
+            }
+            engine.load(result: result, startAt: resumePosition)
             engine.play()
+            if resumePosition > 0 {
+                showResumeToast = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
+                    showResumeToast = false
+                }
+            }
         }
         .onDisappear {
             isViewVisible = false
+            reportProgress()
             // PiP 播放中离开页面不暂停；PiP 结束回调会负责暂停。
             if !isPictureInPictureActive {
                 engine.pause()
             }
         }
+        .onReceive(progressTimer) { _ in
+            if engine.isPlaying {
+                reportProgress()
+            }
+        }
+    }
+
+    private func reportProgress() {
+        guard engine.currentTime > 0 else { return }
+        onProgress?(engine.currentTime, engine.duration)
+    }
+
+    private static func rateLabel(_ rate: Float) -> String {
+        rate == 1.0 ? "1.0x" : String(format: "%gx", rate)
     }
 }
 

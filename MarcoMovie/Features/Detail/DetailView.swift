@@ -13,11 +13,32 @@ struct DetailView: View {
     @State private var resolvingEpisodeId: String? = nil
     @State private var errorMessage: String? = nil
     @State private var presentation: PlayerPresentation? = nil
+    @State private var reversedEpisodes = false
+    /// 解析失败待换线路重试的集（标题 + 失败线路名）。
+    @State private var failedEpisode: (title: String, lineName: String)? = nil
 
     private struct PlayerPresentation: Identifiable {
         let id = UUID()
         let title: String
         let result: PlayResult
+        let episodeTitle: String
+        let resumePosition: Double
+    }
+
+    /// 历史记录（选集记忆/续播）。
+    private var historyRecord: HistoryRecord? {
+        store.historyRecord(itemId: item.id, sourceId: source.id)
+    }
+
+    /// 某集的续播点：同集、进度>10s 且未看完（<95%）才续播。
+    private func resumePosition(forEpisodeTitle title: String) -> Double {
+        guard let record = historyRecord, record.episodeTitle == title,
+              record.positionSeconds > 10 else { return 0 }
+        if record.durationSeconds > 0,
+           record.positionSeconds / record.durationSeconds > 0.95 {
+            return 0
+        }
+        return record.positionSeconds
     }
 
     private var displayItem: MediaItem { detail?.item ?? item }
@@ -58,12 +79,30 @@ struct DetailView: View {
             }
         }
         .alert("出错了", isPresented: errorBinding) {
-            Button("好", role: .cancel) { errorMessage = nil }
+            if let failed = failedEpisode, let fallback = fallbackEpisode(for: failed) {
+                Button("换「\(fallback.line.name)」重试") {
+                    errorMessage = nil
+                    failedEpisode = nil
+                    Task { await play(fallback.episode, lineName: fallback.line.name) }
+                }
+            }
+            Button("好", role: .cancel) {
+                errorMessage = nil
+                failedEpisode = nil
+            }
         } message: {
             Text(errorMessage ?? "")
         }
         .sheet(item: $presentation) { presentation in
-            PlayerView(title: presentation.title, result: presentation.result)
+            PlayerView(title: presentation.title,
+                       result: presentation.result,
+                       resumePosition: presentation.resumePosition) { position, duration in
+                store.updateHistoryProgress(itemId: displayItem.id,
+                                            sourceId: source.id,
+                                            episodeTitle: presentation.episodeTitle,
+                                            positionSeconds: position,
+                                            durationSeconds: duration)
+            }
         }
         .task {
             await loadDetail()
@@ -99,14 +138,29 @@ struct DetailView: View {
                     Text("来源：\(source.name)")
                         .font(Theme.captionFont)
                         .foregroundColor(Theme.secondaryText)
-                    Button {
-                        store.toggleFavorite(item: displayItem, source: source)
-                    } label: {
-                        Label(isFavorite ? "已收藏" : "收藏",
-                              systemImage: isFavorite ? "star.fill" : "star")
+                    HStack(spacing: Theme.spacingS) {
+                        Button {
+                            store.toggleFavorite(item: displayItem, source: source)
+                        } label: {
+                            Label(isFavorite ? "已收藏" : "收藏",
+                                  systemImage: isFavorite ? "star.fill" : "star")
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(Theme.accent)
+
+                        if let record = historyRecord,
+                           let target = episode(matchingTitle: record.episodeTitle) {
+                            Button {
+                                Task { await play(target.episode, lineName: target.line.name) }
+                            } label: {
+                                Label(continueLabel(record), systemImage: "play.fill")
+                                    .lineLimit(1)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(Theme.accent)
+                            .disabled(resolvingEpisodeId != nil)
+                        }
                     }
-                    .buttonStyle(.bordered)
-                    .tint(Theme.accent)
                 }
                 Spacer()
             }
@@ -130,12 +184,21 @@ struct DetailView: View {
 
     private func lineSection(_ line: PlayLine) -> some View {
         VStack(alignment: .leading, spacing: Theme.spacingM) {
-            SectionHeader(title: line.name, subtitle: "\(line.episodes.count) 集")
+            HStack {
+                SectionHeader(title: line.name, subtitle: "\(line.episodes.count) 集")
+                if line.episodes.count > 20 {
+                    Button(reversedEpisodes ? "正序" : "倒序") {
+                        reversedEpisodes.toggle()
+                    }
+                    .font(Theme.captionFont)
+                    .padding(.trailing, Theme.spacingL)
+                }
+            }
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 84, maximum: 140), spacing: Theme.spacingS)],
                       spacing: Theme.spacingS) {
-                ForEach(line.episodes) { episode in
+                ForEach(reversedEpisodes ? Array(line.episodes.reversed()) : line.episodes) { episode in
                     Button {
-                        Task { await play(episode) }
+                        Task { await play(episode, lineName: line.name) }
                     } label: {
                         HStack(spacing: 4) {
                             if resolvingEpisodeId == episode.id {
@@ -146,12 +209,16 @@ struct DetailView: View {
                                 .font(.subheadline)
                                 .lineLimit(1)
                         }
-                        .foregroundColor(Theme.primaryText)
+                        .foregroundColor(isLastWatched(episode) ? Theme.accent : Theme.primaryText)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 10)
                         .padding(.horizontal, 6)
                         .background(Theme.secondaryBackground)
                         .cornerRadius(8)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8)
+                                .stroke(Theme.accent, lineWidth: isLastWatched(episode) ? 1.5 : 0)
+                        )
                     }
                     .buttonStyle(.plain)
                     .disabled(resolvingEpisodeId != nil)
@@ -177,17 +244,56 @@ struct DetailView: View {
         }
     }
 
-    private func play(_ episode: PlayEpisode) async {
+    private func isLastWatched(_ episode: PlayEpisode) -> Bool {
+        historyRecord?.episodeTitle == episode.title
+    }
+
+    private func continueLabel(_ record: HistoryRecord) -> String {
+        let resume = resumePosition(forEpisodeTitle: record.episodeTitle)
+        return resume > 0
+            ? "继续 \(record.episodeTitle) \(PlayerView.formatTime(resume))"
+            : "继续 \(record.episodeTitle)"
+    }
+
+    /// 在全部线路里按集名找集（继续观看用，取第一条命中的线路）。
+    private func episode(matchingTitle title: String) -> (line: PlayLine, episode: PlayEpisode)? {
+        guard let detail else { return nil }
+        for line in detail.lines {
+            if let episode = line.episodes.first(where: { $0.title == title }) {
+                return (line, episode)
+            }
+        }
+        return nil
+    }
+
+    /// 解析失败的换线路候选：其他线路里同名集。
+    private func fallbackEpisode(for failed: (title: String, lineName: String))
+        -> (line: PlayLine, episode: PlayEpisode)? {
+        guard let detail else { return nil }
+        for line in detail.lines where line.name != failed.lineName {
+            if let episode = line.episodes.first(where: { $0.title == failed.title }) {
+                return (line, episode)
+            }
+        }
+        return nil
+    }
+
+    private func play(_ episode: PlayEpisode, lineName: String) async {
         resolvingEpisodeId = episode.id
         defer { resolvingEpisodeId = nil }
         do {
             let engine = EngineRegistry.shared.engine(for: source)
             let result = try await engine.play(config: source, episode: episode)
             AppLogger.shared.log("DETAIL", "解析播放地址成功: \(displayItem.title) \(episode.title) -> \(result.url)")
+            let resume = resumePosition(forEpisodeTitle: episode.title)
             store.recordHistory(item: displayItem, source: source, episodeTitle: episode.title)
-            presentation = PlayerPresentation(title: "\(displayItem.title) \(episode.title)", result: result)
+            presentation = PlayerPresentation(title: "\(displayItem.title) \(episode.title)",
+                                              result: result,
+                                              episodeTitle: episode.title,
+                                              resumePosition: resume)
         } catch {
             AppLogger.shared.log("DETAIL", "解析播放地址失败 \(episode.title): \(error.localizedDescription)")
+            failedEpisode = (episode.title, lineName)
             errorMessage = error.localizedDescription
         }
     }

@@ -273,23 +273,51 @@ final class AppStore: ObservableObject {
 
     // MARK: - 历史
 
+    /// 查某条目的历史记录（续播/选集记忆用）。
+    func historyRecord(itemId: String, sourceId: UUID) -> HistoryRecord? {
+        history.first { $0.sourceId == sourceId && $0.item.id == itemId }
+    }
+
     /// 记录/更新观看历史：同一源同一条目只保留一条，置顶并更新进度。
+    /// 同一集且未传进度时保留已有进度，避免点开播放就把续播点清零。
     func recordHistory(item: MediaItem,
                        source: SourceConfig,
                        episodeTitle: String,
                        positionSeconds: Double = 0,
                        durationSeconds: Double = 0) {
+        let existing = historyRecord(itemId: item.id, sourceId: source.id)
+        let keepProgress = existing?.episodeTitle == episodeTitle && positionSeconds == 0
+        let position = keepProgress ? (existing?.positionSeconds ?? 0) : positionSeconds
+        let duration = keepProgress ? (existing?.durationSeconds ?? 0) : durationSeconds
         history.removeAll { $0.sourceId == source.id && $0.item.id == item.id }
         history.insert(HistoryRecord(sourceId: source.id,
                                      sourceName: source.name,
                                      item: item,
                                      episodeTitle: episodeTitle,
-                                     positionSeconds: positionSeconds,
-                                     durationSeconds: durationSeconds),
+                                     positionSeconds: position,
+                                     durationSeconds: duration),
                        at: 0)
         if history.count > 200 {
             history.removeLast(history.count - 200)
         }
+        save()
+    }
+
+    /// 播放中回写进度（调用方节流，如每 5 秒一次）。只更新匹配集，避免串集。
+    func updateHistoryProgress(itemId: String,
+                               sourceId: UUID,
+                               episodeTitle: String,
+                               positionSeconds: Double,
+                               durationSeconds: Double) {
+        guard positionSeconds > 0,
+              let index = history.firstIndex(where: {
+                  $0.sourceId == sourceId && $0.item.id == itemId && $0.episodeTitle == episodeTitle
+              }) else { return }
+        history[index].positionSeconds = positionSeconds
+        if durationSeconds > 0 {
+            history[index].durationSeconds = durationSeconds
+        }
+        history[index].updatedAt = Date()
         save()
     }
 
