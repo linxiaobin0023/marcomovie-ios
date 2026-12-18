@@ -936,10 +936,10 @@ private final class JSRuntime {
         Promise.resolve(result).then(function(value) {
           __mm_done(callId, typeof value === 'string' ? value : JSON.stringify(value === undefined ? null : value));
         }, function(error) {
-          __mm_fail(callId, String(error && error.stack || error));
+          __mm_fail(callId, String((error && error.message || error) + '\n' + (error && error.stack || '')));
         });
       } catch (error) {
-        __mm_fail(callId, String(error && error.stack || error));
+        __mm_fail(callId, String((error && error.message || error) + '\n' + (error && error.stack || '')));
       }
     }
     """
