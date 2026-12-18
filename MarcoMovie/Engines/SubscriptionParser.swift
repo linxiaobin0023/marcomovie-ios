@@ -380,15 +380,48 @@ enum SubscriptionImporter {
               url.scheme == "http" || url.scheme == "https" else {
             throw EngineError.invalidConfig("订阅地址不是合法的 http(s) URL：\(urlString)")
         }
-        let text: String
+        var text: String
         do {
             text = try await HTTPClient.shared.getString(url: url)
         } catch {
             throw EngineError.network("订阅下载失败：\(error.localizedDescription)")
         }
+        // 个别订阅入口返回 HTML 跳转页（meta refresh / JS 跳转）：跟随一次。
+        if let target = Self.htmlRedirectTarget(in: text, base: url) {
+            AppLogger.shared.log("SUB", "订阅返回 HTML 跳转页，跟随 -> \(target.absoluteString)")
+            if let followed = try? await HTTPClient.shared.getString(url: target) {
+                text = followed
+            }
+        }
         let parsed = try SubscriptionParser.parse(text: text, baseURL: url, subscriptionId: subscriptionId)
         AppLogger.shared.log("SUB", "订阅解析完成 host=\(url.host ?? "-") sites=\(parsed.sites.count) lives=\(parsed.livesCount) parses=\(parsed.parsesCount)")
         return parsed
+    }
+
+    /// 从 HTML 跳转页提取目标：meta refresh、location.href/window.location 赋值。
+    static func htmlRedirectTarget(in text: String, base: URL) -> URL? {
+        let head = String(text.prefix(8192))
+        guard head.lowercased().contains("<html") || head.lowercased().contains("<!doctype") else {
+            return nil
+        }
+        let patterns = [
+            #"(?i)<meta[^>]+http-equiv\s*=\s*["']refresh["'][^>]+content\s*=\s*["'][^"']*url\s*=\s*([^"'>]+)"#,
+            #"(?i)(?:window\.)?location(?:\.href)?\s*=\s*["']([^"']+)["']"#,
+            #"(?i)location\.replace\(\s*["']([^"']+)["']"#,
+        ]
+        for pattern in patterns {
+            guard let regex = try? NSRegularExpression(pattern: pattern),
+                  let match = regex.firstMatch(in: head, range: NSRange(head.startIndex..., in: head)),
+                  match.numberOfRanges > 1,
+                  let range = Range(match.range(at: 1), in: head) else { continue }
+            let raw = head[range].trimmingCharacters(in: .whitespacesAndNewlines)
+            if let resolved = URL(string: raw, relativeTo: base)?.absoluteURL,
+               resolved.scheme == "http" || resolved.scheme == "https",
+               resolved != base {
+                return resolved
+            }
+        }
+        return nil
     }
 
     /// 把新解析的站点合并进现有源列表：

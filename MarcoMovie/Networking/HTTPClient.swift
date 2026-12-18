@@ -29,8 +29,11 @@ enum HTTPError: Error, LocalizedError {
 final class HTTPClient {
     static let shared = HTTPClient()
 
-    /// 统一 UA：部分源站按 UA 分流/拦截，桌面 UA 兼容性最好。
-    static let userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+    /// 统一 UA：TVBox/CatVod 生态常用 okhttp UA，订阅与采集接口按此分流。
+    static let userAgent = "okhttp/4.12.0"
+
+    /// 浏览器级 UA：脚本文件下载用（GitLab/GitHub 类托管对 okhttp UA 易 403）。
+    static let browserUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 
     private let session: URLSession
 

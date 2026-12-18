@@ -68,9 +68,19 @@ final class JSEngineTests: XCTestCase {
     }
     """
 
-    private func makeEngine(script: String, timeout: TimeInterval = 10) -> JSEngine {
+    private func makeEngine(script: String,
+                            modules: [String: String] = [:],
+                            timeout: TimeInterval = 10) -> JSEngine {
         JSEngine(
-            scriptLoader: { _ in script },
+            scriptLoader: { _ in
+                JSScriptSource(code: script, baseURL: URL(string: "https://fixture.local/spider.js"))
+            },
+            moduleLoader: { url in
+                guard let code = modules[url.absoluteString] else {
+                    throw EngineError.network("合成模块不存在：\(url.absoluteString)")
+                }
+                return code
+            },
             requestHandler: { request in
                 if request.url.contains("/home") {
                     XCTAssertEqual(request.headers["X-Test"], "1")
@@ -216,6 +226,72 @@ final class JSEngineTests: XCTestCase {
         let result = try JSEngine.parsePlayResult(json: json, config: config, episode: episode)
         XCTAssertEqual(result.url, "https://fixture.local/hd.m3u8")
         XCTAssertEqual(result.headers["Referer"], "https://fixture.local/")
+    }
+
+    /// ESM：相对 import 内联（命名/默认/命名空间）+ 依赖再 import + export default。
+    func testESMImportInlining() async throws {
+        let script = """
+        import { greeting, suffix as tail } from './lib/util.js';
+        import config from './lib/config.js';
+        import * as extra from './lib/extra.js';
+        function home(filter) {
+          return JSON.stringify({ class: [], list: [
+            { vod_id: '1', vod_name: greeting + tail + config.mark + extra.bonus }
+          ]});
+        }
+        export default { home: home };
+        """
+        let modules = [
+            "https://fixture.local/lib/util.js": """
+                import { base } from './base.js';
+                export const greeting = base + '你好';
+                export function suffix() { return ''; }
+                export const suffixText = '！';
+                """,
+            "https://fixture.local/lib/base.js": "export const base = 'ESM-';",
+            "https://fixture.local/lib/config.js": "export default { mark: '配置' };",
+            "https://fixture.local/lib/extra.js": "export const bonus = '加成';",
+        ]
+        // util 的 suffix 导出是函数，脚本里 tail 直接拼接会带函数源码；
+        // 改用 suffixText 验证 as 别名绑定。
+        let fixed = script.replacingOccurrences(of: "suffix as tail", with: "suffixText as tail")
+        let engine = makeEngine(script: fixed, modules: modules)
+        let home = try await engine.home(config: makeConfig())
+        XCTAssertEqual(home.items.count, 1)
+        XCTAssertEqual(home.items[0].title, "ESM-你好！配置加成")
+    }
+
+    /// export default 对象形态（无 import）。
+    func testExportDefaultSpider() async throws {
+        let script = """
+        const spider = {
+          home: function(filter) {
+            return { class: [], list: [{ vod_id: '9', vod_name: '默认导出条目' }] };
+          }
+        };
+        export default spider;
+        """
+        let engine = makeEngine(script: script)
+        let home = try await engine.home(config: makeConfig())
+        XCTAssertEqual(home.items[0].title, "默认导出条目")
+    }
+
+    /// 顶层 await：脚本加载期 await 异步初始化后才导出 spider。
+    func testTopLevelAwait() async throws {
+        let script = """
+        const mark = await new Promise(function(resolve) {
+          setTimeout(function() { resolve('await完成'); }, 50);
+        });
+        function home(filter) {
+          return JSON.stringify({ class: [], list: [
+            { vod_id: '1', vod_name: mark }
+          ]});
+        }
+        function __jsEvalReturn() { return { home: home }; }
+        """
+        let engine = makeEngine(script: script)
+        let home = try await engine.home(config: makeConfig())
+        XCTAssertEqual(home.items[0].title, "await完成")
     }
 
     func testScriptURLResolution() {

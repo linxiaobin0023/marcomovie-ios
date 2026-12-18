@@ -43,12 +43,22 @@ struct JSHTTPResponse {
 }
 
 typealias JSRequestHandler = (JSHTTPRequest) async throws -> JSHTTPResponse
-typealias JSScriptLoader = (SourceConfig) async throws -> String
+
+/// 脚本源码 + 其 URL（相对 import 按此解析；合成脚本可为 nil）。
+struct JSScriptSource {
+    var code: String
+    var baseURL: URL?
+}
+
+typealias JSScriptLoader = (SourceConfig) async throws -> JSScriptSource
+/// ESM 依赖模块下载（可注入以便单测 mock）。
+typealias JSModuleLoader = (URL) async throws -> String
 
 final class JSEngine: SourceEngine {
     let kind: SourceKind = .quickJS
 
     private let scriptLoader: JSScriptLoader
+    private let moduleLoader: JSModuleLoader
     private let requestHandler: JSRequestHandler
     private let callTimeout: TimeInterval
     private let localStoreDirectory: URL
@@ -57,11 +67,15 @@ final class JSEngine: SourceEngine {
     private let lock = NSLock()
 
     init(scriptLoader: JSScriptLoader? = nil,
+         moduleLoader: JSModuleLoader? = nil,
          requestHandler: JSRequestHandler? = nil,
          callTimeout: TimeInterval = 30,
          localStoreDirectory: URL? = nil) {
         self.scriptLoader = scriptLoader ?? { config in
             try await JSScriptCache.shared.load(config: config)
+        }
+        self.moduleLoader = moduleLoader ?? { url in
+            try await JSScriptCache.shared.loadModule(url: url)
         }
         self.requestHandler = requestHandler ?? { request in
             try await Self.defaultRequest(request)
@@ -189,7 +203,9 @@ final class JSEngine: SourceEngine {
         if config.isEngineReady == false {
             throw EngineError.notImplemented(kind: config.kind, integrationPath: "该源引擎待接入")
         }
-        let script = try await scriptLoader(config)
+        let source = try await scriptLoader(config)
+        // ESM 预处理：递归内联相对 import 依赖（JSC 不支持 import 语法）。
+        let script = try await JSModuleBundler.bundle(source: source, loader: moduleLoader)
         let runtime = runtime(for: config, script: script)
         return try await runtime.call(method: method, args: args, ext: config.ext ?? "", timeout: callTimeout)
     }
@@ -270,10 +286,21 @@ final class JSScriptCache {
         return lower.hasSuffix(".js") || lower.contains(".js?")
     }
 
-    func load(config: SourceConfig) async throws -> String {
+    func load(config: SourceConfig) async throws -> JSScriptSource {
         guard let urlString = Self.scriptURL(for: config), let url = URL(string: urlString) else {
             throw EngineError.invalidConfig("JS 源「\(config.name)」的 api 不是脚本地址：\(config.api)")
         }
+        let code = try await download(url: url, extraHeaders: config.headers, label: "源=\(config.name)")
+        return JSScriptSource(code: code, baseURL: url)
+    }
+
+    /// ESM 依赖模块下载（与主脚本同一缓存）。
+    func loadModule(url: URL) async throws -> String {
+        try await download(url: url, extraHeaders: [:], label: "模块 \(url.lastPathComponent)")
+    }
+
+    private func download(url: URL, extraHeaders: [String: String], label: String) async throws -> String {
+        let urlString = url.absoluteString
         let cacheFile = directory.appendingPathComponent("\(JSEngine.md5Hex(urlString)).js")
         let cached = try? String(contentsOf: cacheFile, encoding: .utf8)
         if let cached, let attrs = try? FileManager.default.attributesOfItem(atPath: cacheFile.path),
@@ -281,20 +308,212 @@ final class JSScriptCache {
            Date().timeIntervalSince(modified) < ttl {
             return cached
         }
+        // 脚本托管（GitLab/GitHub 等）对非浏览器 UA 易 403：浏览器 UA + 同源 Referer。
+        var headers = extraHeaders
+        if headers["User-Agent"] == nil { headers["User-Agent"] = HTTPClient.browserUserAgent }
+        if headers["Referer"] == nil, let scheme = url.scheme, let host = url.host {
+            headers["Referer"] = "\(scheme)://\(host)/"
+        }
         do {
-            let script = try await HTTPClient.shared.getString(url: url, headers: config.headers)
+            let script = try await HTTPClient.shared.getString(url: url, headers: headers)
             guard !script.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 throw EngineError.emptyResult("JS 脚本下载为空：\(urlString)")
             }
             try? script.write(to: cacheFile, atomically: true, encoding: .utf8)
-            AppLogger.shared.log("JS", "脚本已下载并缓存 源=\(config.name) \(script.count) 字符")
+            AppLogger.shared.log("JS", "脚本已下载并缓存 \(label) \(script.count) 字符")
             return script
         } catch {
             if let cached {
-                AppLogger.shared.log("JS", "脚本刷新失败，用旧缓存 源=\(config.name)：\(error.localizedDescription)")
+                AppLogger.shared.log("JS", "脚本刷新失败，用旧缓存 \(label)：\(error.localizedDescription)")
                 return cached
             }
-            throw EngineError.network("JS 脚本下载失败：\(error.localizedDescription)")
+            throw EngineError.network("JS 脚本下载失败（\(label)）：\(error.localizedDescription)")
+        }
+    }
+}
+
+// MARK: - ESM 模块打包（import 内联）
+//
+// 真实 CatVod JS spider 普遍是 ESM：import { Crypto } from './lib/cat.js'、
+// export default {...}、顶层 await。JavaScriptCore 不支持 import 语法，
+// 直接 evaluate 会 SyntaxError（自测实证：全部 JS 站 Unexpected EOF）。
+// 这里做够用的静态打包：
+//   - 递归下载相对/绝对 URL 的 import 依赖（带去重与深度/数量上限），
+//     每模块包进 IIFE，导出收集为对象，import 语句替换为绑定声明；
+//   - 支持 import {a, b as c} / import def / import def, {a} /
+//     import * as ns / import 'x' / export default / export 声明 /
+//     export {a, b as c}；
+//   - 顶层 await 由运行时 async IIFE 包裹承接（见 JSRuntime）。
+// 边界：不支持动态 import()、export * from、裸模块名（'crypto' 等非 URL 路径报错）、
+// re-export 链的活绑定语义（值拷贝，spider 场景够用）、
+// 字符串/注释里的 import 字样可能误匹配（要求行首 import，降低概率）。
+enum JSModuleBundler {
+
+    private static let importRegex = try! NSRegularExpression(
+        pattern: #"(?m)^[ \t]*import\s+(?:([^'";]+?)\s+from\s+)?['"]([^'"]+)['"]\s*;?"#)
+
+    static func bundle(source: JSScriptSource, loader: JSModuleLoader) async throws -> String {
+        var state = State(loader: loader)
+        let body = try await state.process(code: source.code, baseURL: source.baseURL, isEntry: true, depth: 0)
+        return body
+    }
+
+    private struct State {
+        let loader: JSModuleLoader
+        var moduleVars: [String: String] = [:]   // URL -> 模块变量名（去重）
+        var counter = 0
+
+        mutating func process(code: String, baseURL: URL?, isEntry: Bool, depth: Int) async throws -> String {
+            guard depth <= 8 else {
+                throw EngineError.parse("JS import 嵌套过深（>8 层），疑似循环依赖")
+            }
+            var text = code
+            // 逐个处理 import（每次替换后重新扫描，避免 range 失效）。
+            while let match = JSModuleBundler.importRegex.firstMatch(
+                in: text, range: NSRange(text.startIndex..., in: text)),
+                  let fullRange = Range(match.range, in: text),
+                  let pathRange = Range(match.range(at: 2), in: text) {
+                let clause = match.range(at: 1).location != NSNotFound
+                    ? Range(match.range(at: 1), in: text).map { String(text[$0]) } : nil
+                let path = String(text[pathRange])
+                guard let resolved = resolve(path: path, baseURL: baseURL) else {
+                    throw EngineError.parse("JS import 路径无法解析：\(path)（仅支持相对/绝对 URL）")
+                }
+                let moduleVar: String
+                if let existing = moduleVars[resolved.absoluteString] {
+                    moduleVar = existing
+                    text.replaceSubrange(fullRange, with: bindings(clause: clause, moduleVar: moduleVar))
+                } else {
+                    guard moduleVars.count < 32 else {
+                        throw EngineError.parse("JS import 模块过多（>32），疑似异常脚本")
+                    }
+                    counter += 1
+                    moduleVar = "__mm_mod\(counter)"
+                    moduleVars[resolved.absoluteString] = moduleVar
+                    let depCode: String
+                    do {
+                        depCode = try await loader(resolved)
+                    } catch {
+                        throw EngineError.network("JS 依赖模块下载失败 \(resolved.absoluteString)：\(error.localizedDescription)")
+                    }
+                    let depBody = try await process(code: depCode, baseURL: resolved, isEntry: false, depth: depth + 1)
+                    let wrapped = "var \(moduleVar) = (function() {\n\(depBody)\n})();\n"
+                    text.replaceSubrange(fullRange, with: wrapped + bindings(clause: clause, moduleVar: moduleVar))
+                }
+            }
+            return transformExports(text, isEntry: isEntry)
+        }
+
+        private func resolve(path: String, baseURL: URL?) -> URL? {
+            if path.hasPrefix("http://") || path.hasPrefix("https://") {
+                return URL(string: path)
+            }
+            guard path.hasPrefix("./") || path.hasPrefix("../") || path.hasPrefix("/"),
+                  let baseURL else { return nil }
+            return URL(string: path, relativeTo: baseURL)?.absoluteURL
+        }
+
+        /// import 子句 -> 绑定声明。
+        private func bindings(clause: String?, moduleVar: String) -> String {
+            guard let clause else { return "" }   // 副作用 import
+            var result: [String] = []
+            var rest = clause.trimmingCharacters(in: .whitespaces)
+            if rest.hasPrefix("*") {
+                // import * as ns
+                if let name = rest.split(separator: " ").last {
+                    result.append("var \(name) = \(moduleVar);")
+                }
+                return result.joined(separator: "\n")
+            }
+            if let braceStart = rest.firstIndex(of: "{"),
+               let braceEnd = rest.lastIndex(of: "}") {
+                let named = rest[rest.index(after: braceStart)..<braceEnd]
+                for item in named.split(separator: ",") {
+                    let parts = item.trimmingCharacters(in: .whitespaces)
+                        .split(separator: " ").map(String.init)
+                    if parts.count == 3, parts[1] == "as" {
+                        result.append("var \(parts[2]) = \(moduleVar).\(parts[0]);")
+                    } else if parts.count == 1, !parts[0].isEmpty {
+                        result.append("var \(parts[0]) = \(moduleVar).\(parts[0]);")
+                    }
+                }
+                rest = String(rest[..<braceStart]).trimmingCharacters(in: CharacterSet(charactersIn: " ,"))
+            }
+            if !rest.isEmpty {
+                result.append("var \(rest) = \(moduleVar).default;")
+            }
+            return result.joined(separator: "\n")
+        }
+
+        /// export 形态转译。入口：export default -> module.exports；
+        /// 依赖模块：收集导出并在末尾 return 导出对象。
+        private func transformExports(_ code: String, isEntry: Bool) -> String {
+            var text = code
+            var exported: [(local: String, name: String)] = []
+            var hasDefault = false
+
+            // export { a, b as c };
+            if let regex = try? NSRegularExpression(pattern: #"(?m)^[ \t]*export\s*\{([^}]*)\}\s*;?"#) {
+                var replacements: [(Range<String.Index>, String)] = []
+                regex.enumerateMatches(in: text, range: NSRange(text.startIndex..., in: text)) { match, _, _ in
+                    guard let match, let full = Range(match.range, in: text),
+                          let inner = Range(match.range(at: 1), in: text) else { return }
+                    var pairs: [String] = []
+                    for item in text[inner].split(separator: ",") {
+                        let parts = item.trimmingCharacters(in: .whitespaces)
+                            .split(separator: " ").map(String.init)
+                        if parts.count == 3, parts[1] == "as" {
+                            exported.append((parts[0], parts[2])); pairs.append("\(parts[2]): \(parts[0])")
+                        } else if parts.count == 1, !parts[0].isEmpty {
+                            exported.append((parts[0], parts[0])); pairs.append("\(parts[0]): \(parts[0])")
+                        }
+                    }
+                    replacements.append((full, isEntry ? "module.exports = {\(pairs.joined(separator: ", "))};" : ""))
+                }
+                for (range, replacement) in replacements.reversed() {
+                    text.replaceSubrange(range, with: replacement)
+                }
+            }
+            // export default function/class NAME -> 保留声明，记默认导出名
+            if let regex = try? NSRegularExpression(
+                pattern: #"(?m)^([ \t]*)export\s+default\s+((?:async\s+)?(?:function|class)\s+([A-Za-z_$][\w$]*))"#),
+               let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+               let nameRange = Range(match.range(at: 3), in: text) {
+                let name = String(text[nameRange])
+                text = regex.stringByReplacingMatches(
+                    in: text, range: NSRange(text.startIndex..., in: text), withTemplate: "$1$2")
+                if isEntry {
+                    text += "\nmodule.exports = \(name);"
+                } else {
+                    exported.append((name, "default")); hasDefault = true
+                }
+            } else if text.contains("export default") {
+                if isEntry {
+                    text = text.replacingOccurrences(of: "export default", with: "module.exports =")
+                } else {
+                    text = text.replacingOccurrences(of: "export default", with: "var __mm_default =")
+                    exported.append(("__mm_default", "default")); hasDefault = true
+                }
+            }
+            _ = hasDefault
+            // export 声明 -> 去前缀并收集名字
+            if let regex = try? NSRegularExpression(
+                pattern: #"(?m)^[ \t]*export\s+(?:async\s+)?(?:function|class|const|let|var)\s+([A-Za-z_$][\w$]*)"#) {
+                regex.enumerateMatches(in: text, range: NSRange(text.startIndex..., in: text)) { match, _, _ in
+                    if let match, let range = Range(match.range(at: 1), in: text) {
+                        exported.append((String(text[range]), String(text[range])))
+                    }
+                }
+                if let strip = try? NSRegularExpression(pattern: #"(?m)^([ \t]*)export\s+(?=(?:async\s+)?(?:function|class|const|let|var)\b)"#) {
+                    text = strip.stringByReplacingMatches(
+                        in: text, range: NSRange(text.startIndex..., in: text), withTemplate: "$1")
+                }
+            }
+            if !isEntry {
+                let pairs = exported.map { "\($0.name): \($0.local)" }.joined(separator: ", ")
+                text += "\nreturn {\(pairs)};"
+            }
+            return text
         }
     }
 }
@@ -354,8 +573,12 @@ private final class JSRuntime {
                 }
                 DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: timer)
 
-                do {
-                    try self.ensureContext()
+                self.prepareContext { [weak self] prepareResult in
+                    guard let self else { return }
+                    if case .failure(let error) = prepareResult {
+                        self.finish(callId: callId, result: .failure(error))
+                        return
+                    }
                     if !self.initialized {
                         self.invoke(method: "__mm_init", args: [ext], callId: callId + "-init") { [weak self] result in
                             guard let self else { return }
@@ -374,8 +597,6 @@ private final class JSRuntime {
                             self?.finish(callId: callId, result: result)
                         }
                     }
-                } catch {
-                    self.finish(callId: callId, result: .failure(error))
                 }
             }
         }
@@ -418,10 +639,17 @@ private final class JSRuntime {
 
     // MARK: 上下文创建与宿主桥
 
-    private func ensureContext() throws {
-        if context != nil { return }
+    /// 创建上下文、注入宿主桥、加载脚本。脚本包进 async IIFE：
+    /// 承接顶层 await；spider 解析在 IIFE 内完成，__mm_ready 置位后回调。
+    /// 必须在 queue 上调用；回调也在 queue 上。
+    private func prepareContext(completion: @escaping (Result<Void, Error>) -> Void) {
+        if context != nil {
+            completion(.success(()))
+            return
+        }
         guard let ctx = JSContext() else {
-            throw EngineError.parse("无法创建 JavaScriptCore 上下文")
+            completion(.failure(EngineError.parse("无法创建 JavaScriptCore 上下文")))
+            return
         }
         ctx.name = "MarcoMovie-\(config.name)"
         ctx.exceptionHandler = { [weak self] _, exception in
@@ -432,46 +660,92 @@ private final class JSRuntime {
             self?.lastException = stack.map { "\(message)\n\($0)" } ?? message
         }
         installBridge(ctx)
-        context = ctx
 
         lastException = nil
         _ = ctx.evaluateScript(Self.prelude, withSourceURL: URL(string: "marcomovie://js-prelude.js"))
         if let exception = lastException {
-            context = nil
-            throw EngineError.parse("JS 宿主桥初始化失败：\(exception)")
+            completion(.failure(EngineError.parse("JS 宿主桥初始化失败：\(exception)")))
+            return
         }
+        context = ctx
         lastException = nil
-        _ = ctx.evaluateScript(Self.preprocess(script),
+        _ = ctx.evaluateScript(Self.wrapScript(script),
                                withSourceURL: URL(string: "marcomovie://spider-\(config.id.uuidString).js"))
         if let exception = lastException {
+            // 同步抛出的多为 SyntaxError（打包后仍有不支持语法）。
             context = nil
             AppLogger.shared.log("JS", "脚本加载异常 源=\(config.name)：\(exception)")
-            throw EngineError.parse("JS 源「\(config.name)」脚本加载失败：\(exception)")
+            completion(.failure(EngineError.parse(
+                "JS 源「\(config.name)」脚本加载失败：\(exception)；\(Self.scriptDigest(script))")))
+            return
         }
-        lastException = nil
-        _ = ctx.evaluateScript("__mm_resolveSpider()")
-        if let exception = lastException {
-            context = nil
-            throw EngineError.parse("JS 源「\(config.name)」spider 导出解析失败：\(exception)")
-        }
-        AppLogger.shared.log("JS", "运行时就绪 源=\(config.name)")
+        pollReady(deadline: Date().addingTimeInterval(30), completion: completion)
     }
 
-    /// ESM 基础转译 + drpy 规则形态识别提示。
-    private static func preprocess(_ script: String) -> String {
-        var text = script
-        if text.contains("export default") {
-            text = text.replacingOccurrences(of: "export default", with: "module.exports =")
+    private func pollReady(deadline: Date, completion: @escaping (Result<Void, Error>) -> Void) {
+        guard let ctx = context else {
+            completion(.failure(EngineError.parse("JS 上下文未创建")))
+            return
         }
-        // export function/const/let/var/class → 去掉 export 前缀。
-        if let regex = try? NSRegularExpression(pattern: "(?m)^\\s*export\\s+(?=(function|const|let|var|class)\\b)") {
-            text = regex.stringByReplacingMatches(
-                in: text,
-                range: NSRange(text.startIndex..., in: text),
-                withTemplate: ""
-            )
+        if ctx.objectForKeyedSubscript("__mm_ready")?.toBool() == true {
+            AppLogger.shared.log("JS", "运行时就绪 源=\(config.name)")
+            completion(.success(()))
+            return
         }
-        return text
+        let loadError = ctx.objectForKeyedSubscript("__mm_loadError")
+        if let loadError, !loadError.isNull, !loadError.isUndefined {
+            let message = loadError.toString() ?? "未知错误"
+            context = nil
+            AppLogger.shared.log("JS", "脚本加载异常 源=\(config.name)：\(message)")
+            completion(.failure(EngineError.parse(
+                "JS 源「\(config.name)」脚本加载失败：\(message)；\(Self.scriptDigest(script))")))
+            return
+        }
+        guard Date() < deadline else {
+            context = nil
+            completion(.failure(EngineError.network(
+                "JS 源「\(config.name)」脚本加载超时（顶层 await 未完成）；\(Self.scriptDigest(script))")))
+            return
+        }
+        queue.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+            self?.pollReady(deadline: deadline, completion: completion)
+        }
+    }
+
+    /// 脚本摘要：长度 + 首尾各 200 字符（压平空白），供加载失败判读。
+    private static func scriptDigest(_ script: String) -> String {
+        func flat(_ text: Substring) -> String {
+            text.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        }
+        return "脚本 \(script.count) 字符，首：\(flat(script.prefix(200))) … 尾：\(flat(script.suffix(200)))"
+    }
+
+    /// async IIFE 包裹：顶层 await 可用；把 spider 相关全局提升到 globalThis
+    /// 供 __mm_resolveSpider 识别（IIFE 内声明不自动成为全局）。
+    private static func wrapScript(_ script: String) -> String {
+        """
+        globalThis.__mm_ready = false;
+        globalThis.__mm_loadError = null;
+        (async function() {
+          try {
+        \(script)
+            ;['init', 'home', 'category', 'search', 'detail', 'play', 'rule', 'spider', '__jsEvalReturn']
+              .forEach(function(name) {
+                try {
+                  var value = eval(name);
+                  if (value !== undefined && typeof globalThis[name] === 'undefined') {
+                    globalThis[name] = value;
+                  }
+                } catch (e) {}
+              });
+            __mm_resolveSpider();
+            globalThis.__mm_ready = true;
+          } catch (error) {
+            globalThis.__mm_loadError =
+              String((error && error.message || error) + '\n' + (error && error.stack || ''));
+          }
+        })();
+        """
     }
 
     private func installBridge(_ ctx: JSContext) {
