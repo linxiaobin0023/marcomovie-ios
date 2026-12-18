@@ -1323,6 +1323,626 @@ private final class JSRuntime {
       };
     }
 
+    // pdfh/pdfa/pd：CatVod 宿主桥 HTML 提取（规则以 && 分段，末段为 Text/Html/属性名提取，
+    // 前段为 jsoup/cheerio 风格选择器链）。JavaScriptCore 无 DOMParser，此为纯 JS 迷你解析器。
+    var __mm_voidTags = { area: 1, base: 1, br: 1, col: 1, embed: 1, hr: 1, img: 1, input: 1, link: 1, meta: 1, param: 1, source: 1, track: 1, wbr: 1 };
+    var __mm_rawTags = { script: 1, style: 1 };
+    var __mm_rcdataTags = { textarea: 1, title: 1 };
+    var __mm_blockTags = { address: 1, article: 1, aside: 1, blockquote: 1, dd: 1, div: 1, dl: 1, dt: 1, fieldset: 1, figcaption: 1, figure: 1, footer: 1, form: 1, h1: 1, h2: 1, h3: 1, h4: 1, h5: 1, h6: 1, header: 1, hr: 1, li: 1, main: 1, nav: 1, ol: 1, p: 1, pre: 1, section: 1, table: 1, td: 1, th: 1, tr: 1, ul: 1 };
+    // 末段若是已知标签名则按选择器处理（取外层 HTML）；title/style 等同名属性优先按属性提取，故不在此列。
+    var __mm_knownTags = { a: 1, abbr: 1, address: 1, article: 1, aside: 1, audio: 1, b: 1, blockquote: 1, body: 1, br: 1, button: 1, canvas: 1, caption: 1, code: 1, col: 1, colgroup: 1, datalist: 1, dd: 1, del: 1, details: 1, dfn: 1, dialog: 1, div: 1, dl: 1, dt: 1, em: 1, fieldset: 1, figcaption: 1, figure: 1, footer: 1, form: 1, h1: 1, h2: 1, h3: 1, h4: 1, h5: 1, h6: 1, head: 1, header: 1, hr: 1, html: 1, i: 1, iframe: 1, img: 1, input: 1, ins: 1, kbd: 1, label: 1, legend: 1, li: 1, link: 1, main: 1, map: 1, mark: 1, menu: 1, meta: 1, meter: 1, nav: 1, noscript: 1, object: 1, ol: 1, optgroup: 1, option: 1, output: 1, p: 1, picture: 1, pre: 1, progress: 1, q: 1, s: 1, samp: 1, script: 1, section: 1, select: 1, small: 1, source: 1, span: 1, strong: 1, sub: 1, summary: 1, sup: 1, svg: 1, table: 1, tbody: 1, td: 1, template: 1, textarea: 1, tfoot: 1, th: 1, thead: 1, time: 1, tr: 1, track: 1, u: 1, ul: 1, var: 1, video: 1, wbr: 1 };
+    var __mm_entities = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
+    var __mm_entityCodes = { nbsp: 160, iexcl: 161, cent: 162, pound: 163, curren: 164, yen: 165, brvbar: 166, sect: 167, uml: 168, copy: 169, ordf: 170, laquo: 171, not: 172, shy: 173, reg: 174, macr: 175, deg: 176, plusmn: 177, sup2: 178, sup3: 179, acute: 180, micro: 181, para: 182, middot: 183, cedil: 184, sup1: 185, ordm: 186, raquo: 187, frac14: 188, frac12: 189, frac34: 190, iquest: 191, times: 215, divide: 247, hellip: 8230, ndash: 8211, mdash: 8212, lsquo: 8216, rsquo: 8217, sbquo: 8218, ldquo: 8220, rdquo: 8221, bdquo: 8222, dagger: 8224, Dagger: 8225, bull: 8226, permil: 8240, prime: 8242, Prime: 8243, lsaquo: 8249, rsaquo: 8250, oline: 8254, frasl: 8260, euro: 8364, trade: 8482, larr: 8592, uarr: 8593, rarr: 8594, darr: 8595, harr: 8596, minus: 8722, lowast: 8727, radic: 8730, infin: 8734, cap: 8745, cup: 8746, ne: 8800, equiv: 8801, le: 8804, ge: 8805, spades: 9824, clubs: 9827, hearts: 9829, diams: 9830 };
+    for (var __mm_ek in __mm_entityCodes) {
+      __mm_entities[__mm_ek] = String.fromCharCode(__mm_entityCodes[__mm_ek]);
+    }
+
+    function __mm_decodeEntities(s) {
+      if (s.indexOf('&') < 0) return s;
+      return s.replace(/&(#x[0-9a-fA-F]+|#[0-9]+|[a-zA-Z][a-zA-Z0-9]*);/g, function(m, body) {
+        if (body.charAt(0) === '#') {
+          var code = (body.charAt(1) === 'x' || body.charAt(1) === 'X')
+            ? parseInt(body.slice(2), 16) : parseInt(body.slice(1), 10);
+          if (isNaN(code) || code <= 0) return m;
+          if (code > 0xFFFF && String.fromCodePoint) return String.fromCodePoint(code);
+          return String.fromCharCode(code);
+        }
+        var v = __mm_entities[body] !== undefined ? __mm_entities[body] : __mm_entities[body.toLowerCase()];
+        return v === undefined ? m : v;
+      });
+    }
+
+    var __mm_impliedClose = {
+      li: { li: 1 },
+      dt: { dt: 1, dd: 1 },
+      dd: { dt: 1, dd: 1 },
+      tr: { tr: 1, td: 1, th: 1 },
+      td: { td: 1, th: 1 },
+      th: { td: 1, th: 1 },
+      thead: { thead: 1, tbody: 1, tfoot: 1, tr: 1, td: 1, th: 1 },
+      tbody: { thead: 1, tbody: 1, tfoot: 1, tr: 1, td: 1, th: 1 },
+      tfoot: { thead: 1, tbody: 1, tfoot: 1, tr: 1, td: 1, th: 1 },
+      option: { option: 1 },
+      optgroup: { option: 1, optgroup: 1 },
+      a: { a: 1 },
+      button: { button: 1 }
+    };
+
+    function __mm_parseHtml(html) {
+      var root = { tag: '#root', attrs: {}, children: [], parent: null, _idx: 0 };
+      var stack = [root];
+      var seq = 1;
+      var i = 0;
+      var n = html.length;
+      var lower = null;
+      function top() { return stack[stack.length - 1]; }
+      function addText(text, raw) {
+        if (!text) return;
+        top().children.push({ tag: '#text', text: raw ? text : __mm_decodeEntities(text),
+                              attrs: {}, children: [], parent: top(), _idx: seq++ });
+      }
+      while (i < n) {
+        var lt = html.indexOf('<', i);
+        if (lt < 0) { addText(html.slice(i)); break; }
+        if (lt > i) addText(html.slice(i, lt));
+        var c1 = html.charAt(lt + 1);
+        if (c1 === '!') {
+          if (html.slice(lt, lt + 4) === '<!--') {
+            var endC = html.indexOf('-->', lt + 4);
+            i = endC < 0 ? n : endC + 3;
+          } else if (html.slice(lt, lt + 9) === '<![CDATA[') {
+            var endD = html.indexOf(']]>', lt + 9);
+            addText(endD < 0 ? html.slice(lt + 9) : html.slice(lt + 9, endD), true);
+            i = endD < 0 ? n : endD + 3;
+          } else {
+            var endB = html.indexOf('>', lt + 2);
+            i = endB < 0 ? n : endB + 1;
+          }
+          continue;
+        }
+        if (c1 === '?') {
+          var endQ = html.indexOf('>', lt + 2);
+          i = endQ < 0 ? n : endQ + 1;
+          continue;
+        }
+        if (c1 === '/') {
+          var endE = html.indexOf('>', lt + 2);
+          if (endE < 0) { i = n; break; }
+          var nameE = html.slice(lt + 2, endE).trim().split(/\\s+/)[0].toLowerCase();
+          for (var s = stack.length - 1; s > 0; s--) {
+            if (stack[s].tag === nameE) { stack.length = s; break; }
+          }
+          i = endE + 1;
+          continue;
+        }
+        if (!/[a-zA-Z]/.test(c1)) { addText('<'); i = lt + 1; continue; }
+        var j = lt + 1;
+        while (j < n && !/[\\s\\/>]/.test(html.charAt(j))) j++;
+        var tag = html.slice(lt + 1, j).toLowerCase();
+        var attrs = {};
+        var selfClose = false;
+        while (j < n) {
+          while (j < n && /\\s/.test(html.charAt(j))) j++;
+          if (j >= n) break;
+          var ch = html.charAt(j);
+          if (ch === '>') { j++; break; }
+          if (ch === '/') {
+            if (html.charAt(j + 1) === '>') { selfClose = true; j += 2; break; }
+            j++;
+            continue;
+          }
+          var aStart = j;
+          while (j < n && !/[\\s=\\/>]/.test(html.charAt(j))) j++;
+          var aName = html.slice(aStart, j).toLowerCase();
+          while (j < n && /\\s/.test(html.charAt(j))) j++;
+          var aVal = '';
+          if (html.charAt(j) === '=') {
+            j++;
+            while (j < n && /\\s/.test(html.charAt(j))) j++;
+            var q = html.charAt(j);
+            if (q === '"' || q === "'") {
+              var qEnd = html.indexOf(q, j + 1);
+              if (qEnd < 0) { aVal = html.slice(j + 1); j = n; }
+              else { aVal = html.slice(j + 1, qEnd); j = qEnd + 1; }
+            } else {
+              var vStart = j;
+              while (j < n && !/[\\s>]/.test(html.charAt(j))) j++;
+              aVal = html.slice(vStart, j);
+            }
+          }
+          if (aName && attrs[aName] === undefined) attrs[aName] = __mm_decodeEntities(aVal);
+        }
+        // 隐含闭合：<li> 未闭合又来 <li>、块级元素闭合 <p> 等。
+        var closers = __mm_impliedClose[tag];
+        while (stack.length > 1) {
+          var t = stack[stack.length - 1].tag;
+          if (closers && closers[t]) { stack.pop(); continue; }
+          if (t === 'p' && (__mm_blockTags[tag] || tag === 'p')) { stack.pop(); continue; }
+          if (t === 'head' && tag === 'body') { stack.pop(); continue; }
+          break;
+        }
+        var el = { tag: tag, attrs: attrs, children: [], parent: top(), _idx: seq++ };
+        top().children.push(el);
+        i = j;
+        if (selfClose || __mm_voidTags[tag]) continue;
+        if (__mm_rawTags[tag] || __mm_rcdataTags[tag]) {
+          if (!lower) lower = html.toLowerCase();
+          var idx = lower.indexOf('</' + tag, i);
+          var content = idx < 0 ? html.slice(i) : html.slice(i, idx);
+          if (content) {
+            el.children.push({ tag: '#text',
+                               text: __mm_rcdataTags[tag] ? __mm_decodeEntities(content) : content,
+                               attrs: {}, children: [], parent: el, _idx: seq++ });
+          }
+          if (idx < 0) { i = n; }
+          else {
+            var gt = html.indexOf('>', idx);
+            i = gt < 0 ? n : gt + 1;
+          }
+          continue;
+        }
+        stack.push(el);
+      }
+      return root;
+    }
+
+    function __mm_escapeText(s) {
+      return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    }
+    function __mm_escapeAttr(s) {
+      return __mm_escapeText(s).replace(/"/g, '&quot;');
+    }
+    function __mm_innerHtml(el) {
+      var parts = [];
+      for (var i = 0; i < el.children.length; i++) {
+        var c = el.children[i];
+        if (c.tag === '#text') parts.push(__mm_rawTags[el.tag] ? c.text : __mm_escapeText(c.text));
+        else parts.push(__mm_outerHtml(c));
+      }
+      return parts.join('');
+    }
+    function __mm_outerHtml(el) {
+      if (el.tag === '#text') return __mm_escapeText(el.text);
+      if (el.tag === '#root') return __mm_innerHtml(el);
+      var out = '<' + el.tag;
+      for (var k in el.attrs) out += ' ' + k + '="' + __mm_escapeAttr(el.attrs[k]) + '"';
+      out += '>';
+      if (__mm_voidTags[el.tag]) return out;
+      return out + __mm_innerHtml(el) + '</' + el.tag + '>';
+    }
+
+    function __mm_textOf(el, ownOnly) {
+      var parts = [];
+      function walk(node, isRoot) {
+        if (node.tag === '#text') { parts.push(node.text); return; }
+        if (!isRoot && __mm_rawTags[node.tag]) return;
+        var block = __mm_blockTags[node.tag] || node.tag === 'br';
+        if (block && !isRoot) parts.push(' ');
+        for (var i = 0; i < node.children.length; i++) {
+          var c = node.children[i];
+          if (ownOnly && c.tag !== '#text') continue;
+          walk(c, false);
+        }
+        if (block && !isRoot) parts.push(' ');
+      }
+      walk(el, true);
+      return parts.join('').replace(/[\\s\\u00a0\\u3000]+/g, ' ').trim();
+    }
+
+    function __mm_splitTopLevel(s, sep) {
+      var parts = [], buf = '', depthB = 0, depthP = 0, quote = '';
+      for (var i = 0; i < s.length; i++) {
+        var ch = s.charAt(i);
+        if (quote) { buf += ch; if (ch === quote) quote = ''; continue; }
+        if (ch === '"' || ch === "'") { quote = ch; buf += ch; continue; }
+        if (ch === '[') depthB++;
+        else if (ch === ']') depthB--;
+        else if (ch === '(') depthP++;
+        else if (ch === ')') depthP--;
+        if (ch === sep && depthB === 0 && depthP === 0) { parts.push(buf); buf = ''; continue; }
+        buf += ch;
+      }
+      parts.push(buf);
+      return parts;
+    }
+
+    function __mm_splitSelectorSteps(sel) {
+      var steps = [], buf = '', combinator = null, depthB = 0, depthP = 0, quote = '';
+      function flush(nextComb) {
+        var compound = buf.trim();
+        if (compound) steps.push({ combinator: combinator || ' ', compound: compound });
+        buf = '';
+        combinator = nextComb;
+      }
+      for (var i = 0; i < sel.length; i++) {
+        var ch = sel.charAt(i);
+        if (quote) { buf += ch; if (ch === quote) quote = ''; continue; }
+        if (ch === '"' || ch === "'") { quote = ch; buf += ch; continue; }
+        if (ch === '[') depthB++;
+        else if (ch === ']') depthB--;
+        else if (ch === '(') depthP++;
+        else if (ch === ')') depthP--;
+        if (depthB === 0 && depthP === 0) {
+          if (ch === '>' || ch === '+' || ch === '~') { flush(ch); continue; }
+          if (/\\s/.test(ch)) {
+            var k = i + 1;
+            while (k < sel.length && /\\s/.test(sel.charAt(k))) k++;
+            var nx = sel.charAt(k);
+            if (buf.trim() && nx && nx !== '>' && nx !== '+' && nx !== '~') flush(' ');
+            continue;
+          }
+        }
+        buf += ch;
+      }
+      flush(null);
+      return steps;
+    }
+
+    function __mm_parseAttrSelector(inner) {
+      var m = inner.match(/^\\s*([^\\s~|^$*!=\\]]+)\\s*(?:([~|^$*!]?=)\\s*(?:"([^"]*)"|'([^']*)'|([^\\s\\]]+?))\\s*([iIsS])?)?\\s*$/);
+      if (!m) return { type: 'attr', name: inner.trim().toLowerCase(), op: null, value: '', ci: false };
+      var value = m[3] !== undefined ? m[3] : (m[4] !== undefined ? m[4] : (m[5] || ''));
+      return { type: 'attr', name: m[1].toLowerCase(), op: m[2] || null, value: value,
+               ci: !!(m[6] && (m[6] === 'i' || m[6] === 'I')) };
+    }
+
+    function __mm_parseCompound(compound) {
+      var simples = [], i = 0, n = compound.length;
+      while (i < n) {
+        var ch = compound.charAt(i);
+        if (ch === '*') { simples.push({ type: 'tag', value: '*' }); i++; continue; }
+        if (ch === '.' || ch === '#') {
+          var j = i + 1;
+          while (j < n && !/[\\s.#\\[\\]:>+~*,()]/.test(compound.charAt(j))) j++;
+          simples.push({ type: ch === '.' ? 'class' : 'id', value: compound.slice(i + 1, j) });
+          i = j;
+          continue;
+        }
+        if (ch === '[') {
+          var end = i + 1, q = '';
+          while (end < n) {
+            var c = compound.charAt(end);
+            if (q) { if (c === q) q = ''; }
+            else if (c === '"' || c === "'") q = c;
+            else if (c === ']') break;
+            end++;
+          }
+          simples.push(__mm_parseAttrSelector(compound.slice(i + 1, end)));
+          i = end + 1;
+          continue;
+        }
+        if (ch === ':') {
+          var j2 = i + 1;
+          while (j2 < n && /[a-zA-Z-]/.test(compound.charAt(j2))) j2++;
+          var name = compound.slice(i + 1, j2).toLowerCase();
+          var arg = null;
+          if (compound.charAt(j2) === '(') {
+            var depth = 1, k = j2 + 1, q2 = '';
+            while (k < n && depth > 0) {
+              var c2 = compound.charAt(k);
+              if (q2) { if (c2 === q2) q2 = ''; }
+              else if (c2 === '"' || c2 === "'") q2 = c2;
+              else if (c2 === '(') depth++;
+              else if (c2 === ')') depth--;
+              k++;
+            }
+            arg = compound.slice(j2 + 1, k - 1);
+            i = k;
+          } else {
+            i = j2;
+          }
+          simples.push({ type: 'pseudo', name: name, arg: arg });
+          continue;
+        }
+        var j3 = i;
+        while (j3 < n && /[a-zA-Z0-9_-]/.test(compound.charAt(j3))) j3++;
+        if (j3 === i) { i++; continue; }
+        simples.push({ type: 'tag', value: compound.slice(i, j3).toLowerCase() });
+        i = j3;
+      }
+      return simples;
+    }
+
+    function __mm_elementChildren(el) {
+      return el.children.filter(function(c) { return c.tag !== '#text'; });
+    }
+    function __mm_siblingIndex(el, ofType) {
+      if (!el.parent) return 1;
+      var sibs = __mm_elementChildren(el.parent);
+      var idx = 0;
+      for (var i = 0; i < sibs.length; i++) {
+        if (ofType && sibs[i].tag !== el.tag) continue;
+        idx++;
+        if (sibs[i] === el) return idx;
+      }
+      return idx;
+    }
+    function __mm_siblingCount(el, ofType) {
+      if (!el.parent) return 1;
+      var sibs = __mm_elementChildren(el.parent);
+      if (!ofType) return sibs.length;
+      return sibs.filter(function(s) { return s.tag === el.tag; }).length;
+    }
+    function __mm_nthMatches(index, arg) {
+      var a = String(arg || '').replace(/\\s+/g, '').toLowerCase();
+      var coef, offset;
+      if (a === 'odd') { coef = 2; offset = 1; }
+      else if (a === 'even') { coef = 2; offset = 0; }
+      else {
+        var m = a.match(/^([+-]?\\d*)n([+-]\\d+)?$/);
+        if (m) {
+          coef = (m[1] === '' || m[1] === '+') ? 1 : (m[1] === '-' ? -1 : parseInt(m[1], 10));
+          offset = m[2] ? parseInt(m[2], 10) : 0;
+        } else {
+          coef = 0;
+          offset = parseInt(a, 10);
+          if (isNaN(offset)) return false;
+        }
+      }
+      if (coef === 0) return index === offset;
+      var diff = index - offset;
+      return diff % coef === 0 && diff / coef >= 0;
+    }
+    function __mm_unquote(s) {
+      var v = String(s || '').trim();
+      if (v.length >= 2 && ((v.charAt(0) === '"' && v.charAt(v.length - 1) === '"')
+          || (v.charAt(0) === "'" && v.charAt(v.length - 1) === "'"))) {
+        return v.slice(1, -1);
+      }
+      return v;
+    }
+
+    function __mm_matches(el, simples) {
+      for (var i = 0; i < simples.length; i++) {
+        var s = simples[i];
+        if (s.type === 'tag') {
+          if (s.value !== '*' && el.tag !== s.value) return false;
+        } else if (s.type === 'class') {
+          var cls = (el.attrs['class'] || '').split(/\\s+/);
+          if (cls.indexOf(s.value) < 0) return false;
+        } else if (s.type === 'id') {
+          if (el.attrs.id !== s.value) return false;
+        } else if (s.type === 'attr') {
+          var actual = el.attrs[s.name];
+          if (actual === undefined) {
+            if (s.op === '!=') continue;
+            return false;
+          }
+          if (!s.op) continue;
+          var a = s.ci ? actual.toLowerCase() : actual;
+          var v = s.ci ? s.value.toLowerCase() : s.value;
+          if (s.op === '=') { if (a !== v) return false; }
+          else if (s.op === '!=') { if (a === v) return false; }
+          else if (s.op === '*=') { if (a.indexOf(v) < 0) return false; }
+          else if (s.op === '^=') { if (a.slice(0, v.length) !== v) return false; }
+          else if (s.op === '$=') { if (a.slice(a.length - v.length) !== v) return false; }
+          else if (s.op === '~=') { if (a.split(/\\s+/).indexOf(v) < 0) return false; }
+          else if (s.op === '|=') { if (a !== v && a.slice(0, v.length + 1) !== v + '-') return false; }
+        } else if (s.type === 'pseudo') {
+          var name = s.name;
+          if (name === 'eq' || name === 'lt' || name === 'gt' || name === 'first' || name === 'last') {
+            continue; // 集合型伪类在 __mm_applySetPseudos 处理
+          } else if (name === 'first-child') {
+            if (__mm_siblingIndex(el, false) !== 1) return false;
+          } else if (name === 'last-child') {
+            if (__mm_siblingIndex(el, false) !== __mm_siblingCount(el, false)) return false;
+          } else if (name === 'only-child') {
+            if (__mm_siblingCount(el, false) !== 1) return false;
+          } else if (name === 'nth-child') {
+            if (!__mm_nthMatches(__mm_siblingIndex(el, false), s.arg)) return false;
+          } else if (name === 'first-of-type') {
+            if (__mm_siblingIndex(el, true) !== 1) return false;
+          } else if (name === 'last-of-type') {
+            if (__mm_siblingIndex(el, true) !== __mm_siblingCount(el, true)) return false;
+          } else if (name === 'nth-of-type') {
+            if (!__mm_nthMatches(__mm_siblingIndex(el, true), s.arg)) return false;
+          } else if (name === 'contains') {
+            if (__mm_textOf(el, false).indexOf(__mm_unquote(s.arg)) < 0) return false;
+          } else if (name === 'containsown') {
+            if (__mm_textOf(el, true).indexOf(__mm_unquote(s.arg)) < 0) return false;
+          } else if (name === 'has') {
+            if (__mm_selectFrom([el], s.arg || '').length === 0) return false;
+          } else if (name === 'not') {
+            if (__mm_matches(el, __mm_parseCompound((s.arg || '').trim()))) return false;
+          } else if (name === 'empty') {
+            if (__mm_elementChildren(el).length > 0 || __mm_textOf(el, false) !== '') return false;
+          } else if (name === 'parent') {
+            if (el.children.length === 0) return false;
+          }
+          // 未知伪类（如 :visible）忽略，不误杀。
+        }
+      }
+      return true;
+    }
+
+    function __mm_applySetPseudos(list, simples) {
+      var out = list;
+      for (var i = 0; i < simples.length; i++) {
+        var s = simples[i];
+        if (s.type !== 'pseudo') continue;
+        if (s.name === 'first') out = out.slice(0, 1);
+        else if (s.name === 'last') out = out.slice(-1);
+        else if (s.name === 'eq') {
+          var idx = parseInt(s.arg, 10);
+          if (isNaN(idx)) { out = []; continue; }
+          if (idx < 0) idx += out.length;
+          out = (idx >= 0 && idx < out.length) ? [out[idx]] : [];
+        } else if (s.name === 'lt') {
+          var ltN = parseInt(s.arg, 10);
+          out = isNaN(ltN) ? [] : out.filter(function(_, k) { return k < ltN; });
+        } else if (s.name === 'gt') {
+          var gtN = parseInt(s.arg, 10);
+          out = isNaN(gtN) ? [] : out.filter(function(_, k) { return k > gtN; });
+        }
+      }
+      return out;
+    }
+
+    function __mm_descendants(el, out) {
+      for (var i = 0; i < el.children.length; i++) {
+        var c = el.children[i];
+        if (c.tag === '#text') continue;
+        out.push(c);
+        __mm_descendants(c, out);
+      }
+    }
+
+    function __mm_selectFrom(current, selector) {
+      var groups = __mm_splitTopLevel(String(selector || ''), ',')
+        .map(function(g) { return g.trim(); })
+        .filter(function(g) { return g !== ''; });
+      if (groups.length === 0) return current;
+      if (groups.length > 1) {
+        var seenG = {}, merged = [];
+        groups.forEach(function(g) {
+          __mm_selectFrom(current, g).forEach(function(el) {
+            if (!seenG[el._idx]) { seenG[el._idx] = 1; merged.push(el); }
+          });
+        });
+        merged.sort(function(a, b) { return a._idx - b._idx; });
+        return merged;
+      }
+      var steps = __mm_splitSelectorSteps(groups[0]);
+      var list = current;
+      steps.forEach(function(step) {
+        var simples = __mm_parseCompound(step.compound);
+        var candidates = [];
+        list.forEach(function(el) {
+          if (step.combinator === '>') {
+            __mm_elementChildren(el).forEach(function(c) { candidates.push(c); });
+          } else if (step.combinator === '+' || step.combinator === '~') {
+            if (!el.parent) return;
+            var sibs = __mm_elementChildren(el.parent);
+            var pos = sibs.indexOf(el);
+            if (pos < 0) return;
+            if (step.combinator === '+') {
+              if (sibs[pos + 1]) candidates.push(sibs[pos + 1]);
+            } else {
+              for (var k = pos + 1; k < sibs.length; k++) candidates.push(sibs[k]);
+            }
+          } else {
+            __mm_descendants(el, candidates);
+          }
+        });
+        var seen = {}, filtered = [];
+        candidates.forEach(function(el) {
+          if (seen[el._idx]) return;
+          seen[el._idx] = 1;
+          if (__mm_matches(el, simples)) filtered.push(el);
+        });
+        list = __mm_applySetPseudos(filtered, simples);
+      });
+      return list;
+    }
+
+    function __mm_extract(el, extract) {
+      if (!el) return '';
+      if (!extract) return __mm_outerHtml(el);
+      var low = extract.toLowerCase();
+      if (low === 'text') return __mm_textOf(el, false);
+      if (low === 'owntext') return __mm_textOf(el, true);
+      if (low === 'html') return __mm_innerHtml(el);
+      var v = el.attrs[low];
+      return v === undefined ? '' : v;
+    }
+
+    function __mm_resolveRule(html, rule) {
+      var segments = String(rule === undefined || rule === null ? '' : rule).split('&&')
+        .map(function(s) { return s.trim(); })
+        .filter(function(s) { return s !== ''; });
+      var extract = null;
+      if (segments.length >= 2) {
+        var last = segments[segments.length - 1];
+        var low = last.toLowerCase();
+        if (low === 'text' || low === 'html' || low === 'owntext') {
+          extract = last;
+          segments.pop();
+        } else if (/^[a-zA-Z][a-zA-Z0-9_-]*$/.test(last) && !__mm_knownTags[low]) {
+          extract = last;
+          segments.pop();
+        }
+      } else if (segments.length === 1 && (segments[0] === 'Text' || segments[0] === 'Html')) {
+        extract = segments[0];
+        segments = [];
+      }
+      var root = __mm_parseHtml(html === undefined || html === null ? '' : String(html));
+      var current = [root];
+      for (var i = 0; i < segments.length; i++) {
+        current = __mm_selectFrom(current, segments[i]);
+      }
+      return { elements: current, extract: extract };
+    }
+
+    function pdfh(html, rule) {
+      try {
+        var r = __mm_resolveRule(html, rule);
+        if (r.elements.length === 0) return '';
+        return __mm_extract(r.elements[0], r.extract);
+      } catch (e) {
+        return '';
+      }
+    }
+
+    function pdfa(html, rule) {
+      try {
+        var r = __mm_resolveRule(html, rule);
+        return r.elements.map(function(el) {
+          return r.extract ? __mm_extract(el, r.extract) : __mm_outerHtml(el);
+        });
+      } catch (e) {
+        return [];
+      }
+    }
+
+    function __mm_normalizePath(path) {
+      var isAbs = path.charAt(0) === '/';
+      var trailing = /\\/$/.test(path) || /\\/\\.$/.test(path) || /\\/\\.\\.$/.test(path);
+      var out = [];
+      path.split('/').forEach(function(seg) {
+        if (seg === '' || seg === '.') return;
+        if (seg === '..') { out.pop(); return; }
+        out.push(seg);
+      });
+      var result = (isAbs ? '/' : '') + out.join('/');
+      if (trailing && result.charAt(result.length - 1) !== '/') result += '/';
+      if (!result && isAbs) result = '/';
+      return result;
+    }
+
+    function __mm_resolveUrl(value, base) {
+      if (!value) return '';
+      if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(value)) return value;
+      if (!base) return value;
+      var m = String(base).match(/^([a-zA-Z][a-zA-Z0-9+.-]*:)(\\/\\/[^/?#]*)?([^?#]*)/);
+      if (!m) return value;
+      var scheme = m[1];
+      var authority = m[2] || '';
+      var basePath = m[3] || '';
+      if (value.slice(0, 2) === '//') return scheme + value;
+      var path = value, suffix = '';
+      var hashIdx = path.indexOf('#');
+      if (hashIdx >= 0) { suffix = path.slice(hashIdx) + suffix; path = path.slice(0, hashIdx); }
+      var qIdx = path.indexOf('?');
+      if (qIdx >= 0) { suffix = path.slice(qIdx) + suffix; path = path.slice(0, qIdx); }
+      var merged;
+      if (path === '') {
+        merged = basePath;
+      } else if (path.charAt(0) === '/') {
+        merged = path;
+      } else {
+        var dir = basePath.replace(/[^/]*$/, '');
+        if (!dir && authority) dir = '/';
+        merged = dir + path;
+      }
+      return scheme + authority + __mm_normalizePath(merged) + suffix;
+    }
+
+    function pd(html, rule, baseUrl) {
+      var value = pdfh(html, rule);
+      if (!value) return '';
+      return __mm_resolveUrl(value.trim(), baseUrl ? String(baseUrl) : '');
+    }
+
     function __mm_resolveSpider() {
       var spider = null;
       if (typeof __jsEvalReturn === 'function') {

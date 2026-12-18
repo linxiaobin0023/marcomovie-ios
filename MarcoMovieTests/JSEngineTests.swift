@@ -358,6 +358,53 @@ final class JSEngineTests: XCTestCase {
         XCTAssertEqual(home.items[0].title, "await完成")
     }
 
+    /// pdfh/pdfa/pd 宿主桥：合成 HTML 覆盖 Text/属性提取、pdfa 列表、
+    /// pd 相对 URL 拼接（根相对/目录相对/../）与 :eq 选择器。
+    func testPdfhPdfaPdBridge() async throws {
+        let script = """
+        var html = '<ul class="list">'
+          + '<li class="item"><a href="/vod/1.html" title="第一部">'
+          + '<img data-original="https://img.example.com/1.jpg">'
+          + '<span class="name"> 第一部   电影 </span></a></li>'
+          + '<li class="item"><a href="detail/2.html" title="第二部">'
+          + '<span class="name">第二部</span></a></li>'
+          + '<li class="item"><a href="../vod/3.html">'
+          + '<span class="name">第三部</span></a></li>'
+          + '</ul>';
+        function home(filter) {
+          var items = pdfa(html, '.list li');
+          var values = [
+            pdfh(html, '.list .item:eq(0)&&.name&&Text'),
+            pdfh(html, '.item:eq(1)&&a&&title'),
+            pdfh(html, '.item.hot&&Text'),
+            pdfh(items[1], 'a&&href'),
+            String(items.length),
+            pd(html, '.item:eq(0)&&a&&href', 'https://example.com/dir/page.html'),
+            pd(html, '.item:eq(1)&&a&&href', 'https://example.com/dir/page.html'),
+            pd(html, '.item:eq(2)&&a&&href', 'https://example.com/dir/page.html'),
+            pdfh(html, '.item:eq(0)&&img&&data-original')
+          ];
+          return JSON.stringify({ class: [], list: values.map(function(v, i) {
+            return { vod_id: String(i), vod_name: v === '' ? '(空)' : v };
+          })});
+        }
+        function __jsEvalReturn() { return { home: home }; }
+        """
+        let engine = makeEngine(script: script)
+        let home = try await engine.home(config: makeConfig())
+        XCTAssertEqual(home.items.map(\.title), [
+            "第一部 电影",
+            "第二部",
+            "(空)",
+            "detail/2.html",
+            "3",
+            "https://example.com/vod/1.html",
+            "https://example.com/dir/detail/2.html",
+            "https://example.com/vod/3.html",
+            "https://img.example.com/1.jpg",
+        ])
+    }
+
     func testScriptURLResolution() {
         let byAPI = SourceConfig(name: "a", kind: .quickJS, api: "https://example.com/x.js")
         XCTAssertEqual(JSScriptCache.scriptURL(for: byAPI), "https://example.com/x.js")
