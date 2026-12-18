@@ -352,7 +352,7 @@ enum JSModuleBundler {
     private static let importRegex = try! NSRegularExpression(
         pattern: #"(?m)^[ \t]*import\s+(?:([^'";]+?)\s+from\s+)?['"]([^'"]+)['"]\s*;?"#)
 
-    static func bundle(source: JSScriptSource, loader: JSModuleLoader) async throws -> String {
+    static func bundle(source: JSScriptSource, loader: @escaping JSModuleLoader) async throws -> String {
         var state = State(loader: loader)
         let body = try await state.process(code: source.code, baseURL: source.baseURL, isEntry: true, depth: 0)
         return body
