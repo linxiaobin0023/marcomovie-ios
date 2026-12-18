@@ -72,6 +72,33 @@ final class HTTPClient {
         return try await getString(url: parsed, headers: headers, encoding: encoding)
     }
 
+    // MARK: - 原始请求（JS 宿主桥 req 用：不因状态码抛错）
+
+    /// 发送任意请求，返回 (数据, 状态码, 响应头)。仅传输层失败抛错。
+    func send(request: URLRequest) async throws -> (data: Data, status: Int, headers: [String: String]) {
+        var req = request
+        if req.value(forHTTPHeaderField: "User-Agent") == nil {
+            req.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
+        }
+        let start = Date()
+        do {
+            let (data, response) = try await session.data(for: req)
+            let elapsed = Int(Date().timeIntervalSince(start) * 1000)
+            let http = response as? HTTPURLResponse
+            var headers: [String: String] = [:]
+            if let http {
+                for (key, value) in http.allHeaderFields {
+                    headers[String(describing: key)] = String(describing: value)
+                }
+            }
+            AppLogger.shared.log("HTTP", "\(req.httpMethod ?? "GET") \(req.url?.absoluteString ?? "?") -> \(http?.statusCode ?? 0) \(data.count)B \(elapsed)ms")
+            return (data, http?.statusCode ?? 0, headers)
+        } catch {
+            AppLogger.shared.log("HTTP", "\(req.httpMethod ?? "GET") \(req.url?.absoluteString ?? "?") 失败: \(error.localizedDescription)")
+            throw HTTPError.transport(error.localizedDescription)
+        }
+    }
+
     // MARK: - POST 表单
 
     func postForm(url: URL, params: [String: String], headers: [String: String] = [:]) async throws -> Data {

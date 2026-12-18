@@ -1,25 +1,53 @@
+import UIKit
 import SwiftUI
 
-/// 源管理：列表 / 添加 / 编辑 / 删除 / 设为当前。
+/// 源管理：订阅导入/刷新/删除 + 源列表（切换当前源）/ 手动添加 / 编辑 / 删除。
 struct SourceListView: View {
     @EnvironmentObject private var store: AppStore
     @State private var editingSource: SourceConfig? = nil
     @State private var isAdding = false
+    @State private var isImporting = false
+    @State private var refreshingIds: Set<UUID> = []
+    @State private var errorMessage: String? = nil
+    @State private var noticeMessage: String? = nil
 
     var body: some View {
         Group {
-            if store.sources.isEmpty {
+            if store.sources.isEmpty && store.subscriptions.isEmpty {
                 EmptyStateView(title: "还没有内容源",
-                               message: "点右上角 + 添加你的第一个源。\nMarcoMovie 不内置任何内容源。",
+                               message: "导入订阅配置，或点右上角 + 手动添加。\nMarcoMovie 不内置任何内容源。",
                                systemImage: "antenna.radiowaves.left.and.right")
+                    .overlay(alignment: .bottom) {
+                        Button {
+                            isImporting = true
+                        } label: {
+                            Text("导入订阅")
+                                .font(.headline)
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 24)
+                                .padding(.vertical, 10)
+                                .background(Theme.accent)
+                                .cornerRadius(10)
+                        }
+                        .padding(.bottom, 48)
+                    }
             } else {
                 List {
-                    ForEach(store.sources) { source in
-                        sourceRow(source)
+                    if !store.subscriptions.isEmpty {
+                        Section("订阅") {
+                            ForEach(store.subscriptions) { subscription in
+                                subscriptionRow(subscription)
+                            }
+                        }
                     }
-                    .onDelete { offsets in
-                        for index in offsets {
-                            store.deleteSource(id: store.sources[index].id)
+                    Section("内容源（\(store.sources.count)）") {
+                        ForEach(store.sources) { source in
+                            sourceRow(source)
+                        }
+                        .onDelete { offsets in
+                            for index in offsets {
+                                store.deleteSource(id: store.sources[index].id)
+                            }
                         }
                     }
                 }
@@ -29,8 +57,17 @@ struct SourceListView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .navigationBarTrailing) {
-                Button {
-                    isAdding = true
+                Menu {
+                    Button {
+                        isImporting = true
+                    } label: {
+                        Label("导入订阅", systemImage: "square.and.arrow.down")
+                    }
+                    Button {
+                        isAdding = true
+                    } label: {
+                        Label("手动添加源", systemImage: "plus")
+                    }
                 } label: {
                     Image(systemName: "plus")
                 }
@@ -40,11 +77,121 @@ struct SourceListView: View {
             SourceEditView(source: nil)
                 .environmentObject(store)
         }
+        .sheet(isPresented: $isImporting) {
+            SubscriptionImportView()
+                .environmentObject(store)
+        }
         .sheet(item: $editingSource) { source in
             SourceEditView(source: source)
                 .environmentObject(store)
         }
+        .alert("出错了", isPresented: errorBinding) {
+            Button("好", role: .cancel) { errorMessage = nil }
+        } message: {
+            Text(errorMessage ?? "")
+        }
+        .alert("完成", isPresented: noticeBinding) {
+            Button("好", role: .cancel) { noticeMessage = nil }
+        } message: {
+            Text(noticeMessage ?? "")
+        }
     }
+
+    private var errorBinding: Binding<Bool> {
+        Binding(get: { errorMessage != nil },
+                set: { if !$0 { errorMessage = nil } })
+    }
+
+    private var noticeBinding: Binding<Bool> {
+        Binding(get: { noticeMessage != nil },
+                set: { if !$0 { noticeMessage = nil } })
+    }
+
+    // MARK: - 订阅行
+
+    private func subscriptionRow(_ subscription: SubscriptionRecord) -> some View {
+        let count = store.sources(ofSubscription: subscription.id).count
+        let isRefreshing = refreshingIds.contains(subscription.id)
+        return HStack(spacing: Theme.spacingM) {
+            Image(systemName: "antenna.radiowaves.left.and.right")
+                .foregroundColor(Theme.accent)
+            VStack(alignment: .leading, spacing: Theme.spacingXS) {
+                Text(subscription.name)
+                    .font(Theme.cardTitleFont)
+                    .foregroundColor(Theme.primaryText)
+                    .lineLimit(1)
+                Text("\(count) 个源 · 更新于 \(Self.dateText(subscription.updatedAt))")
+                    .font(Theme.captionFont)
+                    .foregroundColor(Theme.secondaryText)
+                Text(subscription.url)
+                    .font(Theme.captionFont)
+                    .foregroundColor(Theme.secondaryText)
+                    .lineLimit(1)
+            }
+            Spacer()
+            if isRefreshing {
+                ProgressView()
+            } else {
+                Button {
+                    Task { await refresh(subscription) }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .buttonStyle(.borderless)
+            }
+        }
+        .contextMenu {
+            Button {
+                Task { await refresh(subscription) }
+            } label: {
+                Label("刷新订阅", systemImage: "arrow.clockwise")
+            }
+            Button(role: .destructive) {
+                store.deleteSubscription(id: subscription.id)
+            } label: {
+                Label("删除订阅", systemImage: "trash")
+            }
+        }
+        .swipeActions(edge: .trailing) {
+            Button(role: .destructive) {
+                store.deleteSubscription(id: subscription.id)
+            } label: {
+                Label("删除", systemImage: "trash")
+            }
+            Button {
+                Task { await refresh(subscription) }
+            } label: {
+                Label("刷新", systemImage: "arrow.clockwise")
+            }
+            .tint(.blue)
+        }
+    }
+
+    private func refresh(_ subscription: SubscriptionRecord) async {
+        guard !refreshingIds.contains(subscription.id) else { return }
+        refreshingIds.insert(subscription.id)
+        defer { refreshingIds.remove(subscription.id) }
+        do {
+            let parsed = try await SubscriptionImporter.fetch(urlString: subscription.url,
+                                                              subscriptionId: subscription.id)
+            var record = subscription
+            record.spiderJar = parsed.spiderJar
+            record.siteCount = parsed.sites.count
+            record.updatedAt = Date()
+            store.applySubscription(record, parsed: parsed)
+            noticeMessage = "订阅「\(subscription.name)」已刷新，共 \(parsed.sites.count) 个源。"
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private static func dateText(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "MM-dd HH:mm"
+        return formatter.string(from: date)
+    }
+
+    // MARK: - 源行
 
     private func sourceRow(_ source: SourceConfig) -> some View {
         let isCurrent = store.currentSource?.id == source.id
@@ -57,17 +204,12 @@ struct SourceListView: View {
                         .font(Theme.cardTitleFont)
                         .foregroundColor(Theme.primaryText)
                         .lineLimit(1)
-                    Text(source.kind.displayName)
-                        .font(.caption2)
-                        .foregroundColor(Theme.secondaryText)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Theme.secondaryBackground)
-                        .cornerRadius(4)
+                    badge(source.kind.displayName)
+                    if !source.isEngineReady {
+                        badge("引擎待接入", accent: true)
+                    }
                     if !source.enabled {
-                        Text("已停用")
-                            .font(.caption2)
-                            .foregroundColor(Theme.accent)
+                        badge("已停用", accent: true)
                     }
                 }
                 Text(source.api)
@@ -118,6 +260,119 @@ struct SourceListView: View {
                 Label("编辑", systemImage: "pencil")
             }
             .tint(.orange)
+        }
+    }
+
+    private func badge(_ text: String, accent: Bool = false) -> some View {
+        Text(text)
+            .font(.caption2)
+            .foregroundColor(accent ? Theme.accent : Theme.secondaryText)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(Theme.secondaryBackground)
+            .cornerRadius(4)
+    }
+}
+
+// MARK: - 订阅导入
+
+/// 粘贴订阅 URL 导入 TVBox/CatVod 风格配置；同 URL 已存在则刷新该订阅。
+private struct SubscriptionImportView: View {
+    @EnvironmentObject private var store: AppStore
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var urlText = ""
+    @State private var isWorking = false
+    @State private var errorMessage: String? = nil
+    @State private var resultMessage: String? = nil
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("订阅地址") {
+                    TextField("https://…/config.json", text: $urlText, axis: .vertical)
+                        .textInputAutocapitalization(.never)
+                        .disableAutocorrection(true)
+                        .keyboardType(.URL)
+                        .lineLimit(1...3)
+                    Button {
+                        if let pasted = UIPasteboard.general.string {
+                            urlText = pasted.trimmingCharacters(in: .whitespacesAndNewlines)
+                        }
+                    } label: {
+                        Label("从剪贴板粘贴", systemImage: "doc.on.clipboard")
+                    }
+                }
+                Section {
+                    Button {
+                        Task { await importSubscription() }
+                    } label: {
+                        HStack {
+                            if isWorking {
+                                ProgressView()
+                            }
+                            Text(isWorking ? "导入中…" : "导入")
+                        }
+                    }
+                    .disabled(isWorking || urlText.trimmingCharacters(in: .whitespaces).isEmpty)
+                } footer: {
+                    Text("支持 TVBox / CatVod 风格 JSON 配置。HTTP 与 JS 源可直接使用，Python / CSP 源先保留条目、引擎后续接入。")
+                }
+                if let resultMessage {
+                    Section("结果") {
+                        Text(resultMessage)
+                            .font(Theme.bodyFont)
+                    }
+                }
+            }
+            .navigationTitle("导入订阅")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button("关闭") { dismiss() }
+                }
+            }
+            .alert("导入失败", isPresented: errorBinding) {
+                Button("好", role: .cancel) { errorMessage = nil }
+            } message: {
+                Text(errorMessage ?? "")
+            }
+        }
+    }
+
+    private var errorBinding: Binding<Bool> {
+        Binding(get: { errorMessage != nil },
+                set: { if !$0 { errorMessage = nil } })
+    }
+
+    private func importSubscription() async {
+        let urlString = urlText.trimmingCharacters(in: .whitespacesAndNewlines)
+        isWorking = true
+        defer { isWorking = false }
+        // 同 URL 已导入则复用订阅 id（等价刷新，保留源 id）。
+        let existing = store.subscriptions.first { $0.url == urlString }
+        let subscriptionId = existing?.id ?? UUID()
+        do {
+            let parsed = try await SubscriptionImporter.fetch(urlString: urlString,
+                                                              subscriptionId: subscriptionId)
+            let host = URL(string: urlString)?.host ?? "订阅"
+            let record = SubscriptionRecord(
+                id: subscriptionId,
+                url: urlString,
+                name: existing?.name ?? host,
+                spiderJar: parsed.spiderJar,
+                siteCount: parsed.sites.count,
+                updatedAt: Date(),
+                createdAt: existing?.createdAt ?? Date()
+            )
+            store.applySubscription(record, parsed: parsed)
+            let ready = parsed.sites.filter { $0.isEngineReady }.count
+            let pending = parsed.sites.count - ready
+            resultMessage = "导入成功：共 \(parsed.sites.count) 个源，可用 \(ready) 个"
+                + (pending > 0 ? "，引擎待接入 \(pending) 个（Python/CSP 等）。" : "。")
+            AppLogger.shared.log("SUB", "导入完成 url host=\(host) sites=\(parsed.sites.count) ready=\(ready)")
+        } catch {
+            errorMessage = error.localizedDescription
         }
     }
 }

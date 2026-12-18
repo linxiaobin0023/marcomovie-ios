@@ -18,6 +18,7 @@ final class AppStore: ObservableObject {
     static let shared = AppStore()
 
     @Published private(set) var sources: [SourceConfig] = []
+    @Published private(set) var subscriptions: [SubscriptionRecord] = []
     @Published private(set) var favorites: [FavoriteRecord] = []
     @Published private(set) var history: [HistoryRecord] = []
     @Published private(set) var downloads: [DownloadRecord] = []
@@ -43,14 +44,46 @@ final class AppStore: ObservableObject {
     private struct StoreFile: Codable {
         var version: Int
         var sources: [SourceConfig]
+        var subscriptions: [SubscriptionRecord]
         var favorites: [FavoriteRecord]
         var history: [HistoryRecord]
         var downloads: [DownloadRecord]
         var settings: AppSettings
         var currentSourceId: UUID?
+
+        init(version: Int,
+             sources: [SourceConfig],
+             subscriptions: [SubscriptionRecord],
+             favorites: [FavoriteRecord],
+             history: [HistoryRecord],
+             downloads: [DownloadRecord],
+             settings: AppSettings,
+             currentSourceId: UUID?) {
+            self.version = version
+            self.sources = sources
+            self.subscriptions = subscriptions
+            self.favorites = favorites
+            self.history = history
+            self.downloads = downloads
+            self.settings = settings
+            self.currentSourceId = currentSourceId
+        }
+
+        // 缺失字段回落默认值：旧版本 store.json（无 subscriptions）可直接升级。
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            version = try container.decodeIfPresent(Int.self, forKey: .version) ?? 1
+            sources = try container.decodeIfPresent([SourceConfig].self, forKey: .sources) ?? []
+            subscriptions = try container.decodeIfPresent([SubscriptionRecord].self, forKey: .subscriptions) ?? []
+            favorites = try container.decodeIfPresent([FavoriteRecord].self, forKey: .favorites) ?? []
+            history = try container.decodeIfPresent([HistoryRecord].self, forKey: .history) ?? []
+            downloads = try container.decodeIfPresent([DownloadRecord].self, forKey: .downloads) ?? []
+            settings = try container.decodeIfPresent(AppSettings.self, forKey: .settings) ?? AppSettings()
+            currentSourceId = try container.decodeIfPresent(UUID.self, forKey: .currentSourceId)
+        }
     }
 
-    private static let currentVersion = 1
+    private static let currentVersion = 2
     private let fileURL: URL
 
     private init() {
@@ -72,6 +105,7 @@ final class AppStore: ObservableObject {
             decoder.dateDecodingStrategy = .iso8601
             let file = try decoder.decode(StoreFile.self, from: data)
             sources = file.sources.sorted { $0.order < $1.order }
+            subscriptions = file.subscriptions
             favorites = file.favorites
             history = file.history
             downloads = file.downloads
@@ -86,6 +120,7 @@ final class AppStore: ObservableObject {
             try? FileManager.default.moveItem(at: fileURL, to: backup)
             AppLogger.shared.log("STORE", "store.json 损坏，已备份为 \(backup.lastPathComponent) 并重置: \(error.localizedDescription)")
             sources = []
+            subscriptions = []
             favorites = []
             history = []
             downloads = []
@@ -99,6 +134,7 @@ final class AppStore: ObservableObject {
     private func save() {
         let file = StoreFile(version: Self.currentVersion,
                              sources: sources,
+                             subscriptions: subscriptions,
                              favorites: favorites,
                              history: history,
                              downloads: downloads,
@@ -156,6 +192,57 @@ final class AppStore: ObservableObject {
 
     func source(byId id: UUID) -> SourceConfig? {
         sources.first { $0.id == id }
+    }
+
+    // MARK: - 订阅管理
+
+    func subscription(byId id: UUID) -> SubscriptionRecord? {
+        subscriptions.first { $0.id == id }
+    }
+
+    func sources(ofSubscription id: UUID) -> [SourceConfig] {
+        sources.filter { $0.subscriptionId == id }
+    }
+
+    /// 导入或刷新一条订阅：合并站点（保留已有源 id/enabled），
+    /// 当前源若被订阅更新移除则回落到第一个可用源。
+    func applySubscription(_ record: SubscriptionRecord, parsed: ParsedSubscription) {
+        if let index = subscriptions.firstIndex(where: { $0.id == record.id }) {
+            subscriptions[index] = record
+        } else {
+            subscriptions.append(record)
+        }
+        sources = SubscriptionImporter.merge(existing: sources,
+                                             subscriptionId: record.id,
+                                             newSites: parsed.sites)
+        if let currentId = currentSourceId,
+           !sources.contains(where: { $0.id == currentId }) {
+            currentSourceId = sources.first(where: { $0.enabled })?.id ?? sources.first?.id
+            // didSet 已 save，避免重复写。
+            AppLogger.shared.log("STORE", "订阅应用完成: \(record.name) sites=\(parsed.sites.count)（当前源已回落）")
+            return
+        }
+        if currentSourceId == nil {
+            currentSourceId = sources.first(where: { $0.enabled && $0.isEngineReady })?.id
+                ?? sources.first?.id
+            AppLogger.shared.log("STORE", "订阅应用完成: \(record.name) sites=\(parsed.sites.count)")
+            return
+        }
+        save()
+        AppLogger.shared.log("STORE", "订阅应用完成: \(record.name) sites=\(parsed.sites.count)")
+    }
+
+    /// 删除订阅及其全部站点；手动源不受影响。
+    func deleteSubscription(id: UUID) {
+        subscriptions.removeAll { $0.id == id }
+        sources.removeAll { $0.subscriptionId == id }
+        if let currentId = currentSourceId,
+           !sources.contains(where: { $0.id == currentId }) {
+            currentSourceId = sources.first(where: { $0.enabled })?.id ?? sources.first?.id
+        } else {
+            save()
+        }
+        AppLogger.shared.log("STORE", "删除订阅: \(id.uuidString)")
     }
 
     // MARK: - 收藏

@@ -46,7 +46,7 @@ marcomovie-ios/
 
 ### 路径一：GitHub Actions（推荐，无需 Mac）
 
-仓库的 `.github/workflows/build-ipa.yml` 在 `macos-14` runner 上完成：checkout → `brew install xcodegen` → `xcodegen generate` → 可选 SwiftLint（有则跑、无则跳过，永不让 CI 因它失败）→ 无签名 `xcodebuild`（输出 tee 到 `build.log`）→ 打包 `Payload` 为 `MarcoMovie.ipa` → 上传 artifact。
+仓库的 `.github/workflows/build-ipa.yml` 是极简外壳（`macos-latest` runner，GitHub App 无 workflows 权限、由仓库所有者手动维护一次），构建逻辑全部在 `scripts/ci-build.sh`：`brew install xcodegen` → `xcodegen generate` → 可选 SwiftLint（有则跑、无则跳过，永不让 CI 因它失败）→ 无签名 `xcodebuild`（输出 tee 到 `build.log`）→ 打包 `Payload` 为 `MarcoMovie.ipa` → 上传 artifact。注：`macos-14` runner 配置已不受支持（2026-12-18 实测 job 直接 cancelled），不要改回。
 
 - 触发方式：手动 `workflow_dispatch`，或 push 到 `main` 分支自动触发。
 - 取产物：仓库 Actions 页打开对应 run，在 Artifacts 里下载 `MarcoMovie-ipa`，解压得到 `MarcoMovie.ipa`。
@@ -80,12 +80,14 @@ ls -lh MarcoMovie.ipa
 
 ## 当前状态
 
-**Phase 0/1 骨架阶段**（详见 [ROADMAP.md](ROADMAP.md)）：
+**Phase 2a 阶段**（详见 [ROADMAP.md](ROADMAP.md)）：
 
 - 工程地基与 CI 已就绪：XcodeGen 工程定义、无签名构建流水线、调试模块与统一日志。
 - **HTTP CMS 引擎可运行**：可添加 HTTP 类内容源并拉取首页/分类/详情数据。
 - **AVPlayer 可播直链**：直链视频（含 HLS）可正常播放。
-- **其余引擎占位**：JS（QuickJS/drpy/WebView 源）、Python、CSP（dex2jar + Zero JVM + .so 模拟）等引擎已有接口占位，尚未接入真实运行时，分别在 Phase 2、Phase 3 落地。
+- **订阅配置导入**：源管理页粘贴 TVBox/CatVod 风格订阅 URL 导入，脏 JSON（注释/尾逗号/单引号/整体 Base64）容错修复；type 1/4 走 HTTP CMS、type 3 的 .js 走 JS 引擎，.py/CSP 源保留条目并标注「引擎待接入」；订阅可刷新（按 siteKey 保留源 id 与启用状态）、删除。
+- **JS 引擎可运行**（JavaScriptCore，系统框架零依赖）：CatVod JS spider 的 init/home/category/search/detail/play，宿主桥含 req 同步/异步、local 持久化、md5/sha/base64、sleep/setTimeout、fetch/URL 基础 polyfill；脚本远程加载 + 本地缓存（TTL 6 小时、刷新失败用旧缓存）；单次调用 30s 超时与异常隔离。drpy 规则形态脚本明确提示待 Phase 2b。
+- **其余引擎占位**：drpy（Node）、WebView、Python、CSP（dex2jar + Zero JVM + .so 模拟）等引擎已有接口占位，尚未接入真实运行时，分别在 Phase 2b、Phase 3 落地。
 - 下载、局域网服务、网盘/媒体库账号、弹幕/字幕/AI 等能力按路线图在 Phase 4、Phase 5 落地。
 
 四个关键技术点的验证状态：CSP 链路已在 VM 上完成合成预验证（dex → class 转换、动态加载、反射调用全通，并定位了 invokedynamic 缺 stackmap frame 的坑与 ASM 修复法）；后台保活、DLNA 单播发现、更新链三项已备好真机调试入口，待真机实测判定。

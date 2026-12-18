@@ -277,7 +277,8 @@ enum CmsParser {
                 episodes.append(PlayEpisode(
                     id: "\(itemId)-\(lineIndex)-\(episodes.count)",
                     title: title,
-                    urlHint: urlHint
+                    urlHint: urlHint,
+                    flag: name
                 ))
             }
             if !episodes.isEmpty {

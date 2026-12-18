@@ -2,12 +2,12 @@ import Foundation
 
 // MARK: - 占位引擎总览
 //
-// 除 HTTP CMS 外的五种源引擎目前均为占位实现：所有方法直接抛
+// 除 HTTP CMS 与 JS（JavaScriptCore，见 JSEngine.swift）外的引擎目前均为占位实现：所有方法直接抛
 // `EngineError.notImplemented`，并在错误里带上各自的集成路径，
 // UI 层可据此提示「该源类型尚未集成」而不是崩溃或空白。
 //
 // 阶段归属（大致对应 ROADMAP，具体以文档层 ROADMAP 为准）：
-// - Phase 2：QuickJS、Node drpy、WebView 引擎（JS 生态，见 ROADMAP）
+// - Phase 2：JS 已落地（Phase 2a）；Node drpy、WebView 引擎待接入（Phase 2b）
 // - Phase 3：Python、CSP jar 引擎（DEX 转译 + JVM + .so 模拟，最高风险）
 //
 // 每个引擎注释里写清集成路径；真正实现时替换对应类内部即可，
@@ -18,42 +18,6 @@ private enum Placeholder {
     static func fail<T>(kind: SourceKind, integrationPath: String) throws -> T {
         AppLogger.shared.log("ENGINE", "占位引擎被调用 kind=\(kind)，尚未集成")
         throw EngineError.notImplemented(kind: kind, integrationPath: integrationPath)
-    }
-}
-
-// MARK: - QuickJS（Phase 2）
-
-/// QuickJS JS 源引擎（占位）。
-///
-/// 集成路径：
-/// 1. 引入 QuickJS XCFramework（自编译 bellard/quickjs 或社区预编译包，
-///    需 arm64 真机 + 模拟器双架构，零第三方依赖原则下以 vendored XCFramework 形式入仓）。
-/// 2. 复用安卓版 MarcoMovie 的 js-host 宿主脚本：在 JS 上下文里注入与安卓一致的
-///    全局对象与工具函数（`req` 网络请求、`local` 本地存储、`console` 等），
-///    使现有 JS 源脚本（TVBox 系 `js` 源）零修改运行。
-/// 3. 宿主桥：`req(url, options)` 同步/异步语义需与安卓对齐——QuickJS 侧用
-///    Promise + 宿主侧 URLSession 回调 resolve；`local.get/set` 落到
-///    App 沙盒文件（按源隔离目录）。
-/// 4. 源脚本的 `home/category/search/detail/play` 导出函数结果（JSON 字符串）
-///    解析为本层模型；`config.ext` 作为脚本入参（ext 可能是 URL 或 JSON 字符串）。
-final class QuickJSEngine: SourceEngine {
-    let kind: SourceKind = .quickJS
-    private let path = "QuickJS XCFramework + 复用安卓 js-host 宿主脚本 + req/local 宿主桥（Phase 2）"
-
-    func home(config: SourceConfig) async throws -> (categories: [MediaCategory], items: [MediaItem]) {
-        try Placeholder.fail(kind: kind, integrationPath: path)
-    }
-    func category(config: SourceConfig, categoryId: String, page: Int) async throws -> [MediaItem] {
-        try Placeholder.fail(kind: kind, integrationPath: path)
-    }
-    func search(config: SourceConfig, keyword: String, page: Int) async throws -> [MediaItem] {
-        try Placeholder.fail(kind: kind, integrationPath: path)
-    }
-    func detail(config: SourceConfig, itemId: String) async throws -> MediaDetail {
-        try Placeholder.fail(kind: kind, integrationPath: path)
-    }
-    func play(config: SourceConfig, episode: PlayEpisode) async throws -> PlayResult {
-        try Placeholder.fail(kind: kind, integrationPath: path)
     }
 }
 

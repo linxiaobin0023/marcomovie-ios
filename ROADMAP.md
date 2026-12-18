@@ -26,7 +26,7 @@ CSP 预验证细节（VM、合成样本，未用任何真实源/插件）：小�
 **主要工作**
 
 - XcodeGen 工程定义（`project.yml`）：iOS 16+、arm64、SwiftUI、零第三方依赖；工程文件不入库。
-- CI（`.github/workflows/build-ipa.yml`）：`macos-14` runner，手动触发 + push `main` 触发；XcodeGen 生成工程；可选 SwiftLint（有则跑、无则跳过，永不阻塞 CI）；无签名构建并 tee `build.log`；打包 `MarcoMovie.ipa` 上传 artifact，失败时上传 `build.log`。
+- CI（`.github/workflows/build-ipa.yml` 极简外壳 + `scripts/ci-build.sh` 构建逻辑）：`macos-latest` runner（`macos-14` 已不受支持，2026-12-18 实测 cancelled），手动触发 + push `main` 触发；XcodeGen 生成工程；可选 SwiftLint（有则跑、无则跳过，永不阻塞 CI）；无签名构建并 tee `build.log`；打包 `MarcoMovie.ipa` 上传 artifact，失败时上传 `build.log`。2026-12-18 run #5 首次构建成功，artifact 728 KB。
 - `.gitignore`：DerivedData、build、IPA、生成的 `*.xcodeproj`、xcuserdata、.DS_Store 等。
 - 统一日志层（Logging）：`AppLogger` 写文件 + 界面显示 + 分享导出，`LogView`、`ShareSheet`。
 - 调试模块（Debug）：由验证套件迁入后台保活、DLNA 发现、更新链、环境信息四个工具，统一入口页「调试」；下载管理改名 `DebugDownloadManager`，后台 session identifier `app.marcomovie.ios.bgdownload`。
@@ -34,7 +34,7 @@ CSP 预验证细节（VM、合成样本，未用任何真实源/插件）：小�
 
 **验收标准（可测）**
 
-- [ ] GitHub Actions 手动触发一次，run 成功，artifact 中有 `MarcoMovie.ipa`，解压可见 `Payload/MarcoMovie.app`。
+- [x] GitHub Actions run 成功，artifact 中有 `MarcoMovie.ipa`（2026-12-18 run #5，728 KB）。
 - [ ] 故意引入一处编译错误推到测试分支，CI 失败且能下载到含报错原文的 `build.log`。
 - [ ] 本地 Mac 按 README 命令从零构建，产物与 CI 一致可安装。
 - [ ] IPA 导入 LiveContainer 能启动；「调试」页五个入口（保活/DLNA/更新链/环境信息/日志）均可打开，日志可导出分享。
@@ -42,7 +42,7 @@ CSP 预验证细节（VM、合成样本，未用任何真实源/插件）：小�
 
 **风险与备选**
 
-- runner 镜像/Xcode 版本漂移导致构建环境变化 → 固定 `macos-14`，升级时单独验证一次完整构建再合并。
+- runner 镜像/Xcode 版本漂移导致构建环境变化 → 用 `macos-latest` 并在 ci-build.sh 打印 Xcode 版本；镜像升级后首次构建单独核对日志。
 - LiveContainer 版本差异影响 guest 行为（后台模式、scheme 打开）→ 环境信息页记录容器路径与版本线索，真机问题先对版本再对代码。
 
 ## Phase 1 · 核心可用（HTTP 源 + 播放 + 收藏历史）
@@ -72,13 +72,13 @@ CSP 预验证细节（VM、合成样本，未用任何真实源/插件）：小�
 - AVPlayer 对部分编码/容器不支持 → 本阶段只承诺直链与 HLS；非常规格式在后续阶段评估播放内核扩展，不在本阶段降级承诺。
 - ATS 拦截明文 HTTP → App 内本地 HTTP 代理转发，或对源地址做 https 升级尝试，再评估。
 
-## Phase 2 · JS 生态（QuickJS + Node drpy + WebView 源）
+## Phase 2 · JS 生态（JS spider + Node drpy + WebView 源）
 
 **目标**：接入 JS 类内容源生态，覆盖 drpy 等主流 JS 源格式，与安卓版的 JS 源兼容面看齐。
 
-**主要工作**
+**Phase 2a 已完成（2026-12-18）**：订阅配置导入（TVBox/CatVod JSON、脏 JSON 容错、刷新/删除、.py/CSP 条目保留标注）+ JavaScriptCore JS 引擎（CatVod spider 约定、req/local/加解密宿主桥、脚本缓存、30s 超时与异常隔离），合成 spider 单元测试覆盖 home/category/search/detail/play 与宿主桥；真实源与真机待验。JS 运行时选系统 JavaScriptCore 而非内嵌 QuickJS：零依赖、无 JIT 问题，宿主桥语义与安卓对齐。
 
-- 内嵌 QuickJS 运行时：JS 引擎生命周期、宿主 API（网络请求、加解密、HTML 解析等常用能力）、超时与内存上限、异常隔离（单个源脚本崩溃不拖垮 App）。
+**主要工作（剩余 Phase 2b）**
 - Node/drpy 兼容层：drpy 规则格式解析与执行，常用 Node API 的 iOS 等价实现（纯本地，无 Node 进程）。
 - WebView 源：WKWebView 嗅探/解析类源的支持，页面加载、脚本注入、播放地址提取。
 - 引擎统一接口收口：HTTP/JS/WebView 三类源对上层呈现一致的首页/分类/详情/搜索/播放契约。

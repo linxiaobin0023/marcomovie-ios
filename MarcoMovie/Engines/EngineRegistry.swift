@@ -36,7 +36,7 @@ final class EngineRegistry {
         case .httpCms:
             return HttpCmsEngine()
         case .quickJS:
-            return QuickJSEngine()
+            return JSEngine()
         case .nodeDrpy:
             return NodeDrpyEngine()
         case .python:

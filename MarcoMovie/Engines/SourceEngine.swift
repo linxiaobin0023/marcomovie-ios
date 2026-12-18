@@ -4,7 +4,7 @@ import Foundation
 ///
 /// MarcoMovie 安卓版共六种源引擎，iOS 版一一对应：
 /// - `httpCms`  : HTTP T4 / MacCMS JSON 接口（`HttpCmsEngine`，已可运行）
-/// - `quickJS`  : QuickJS 执行 JS 源（占位，见 `PlaceholderEngines.swift`）
+/// - `quickJS`  : JavaScriptCore 执行 CatVod JS spider（`JSEngine`，Phase 2a 已可运行）
 /// - `nodeDrpy` : Node.js + drpy 源（占位）
 /// - `python`   : Python 源（占位）
 /// - `cspJar`   : CSP jar（安卓 DEX 插件，最高难度，占位）

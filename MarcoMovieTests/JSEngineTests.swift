@@ -1,0 +1,230 @@
+import XCTest
+@testable import MarcoMovie
+
+/// JS 引擎测试：合成 spider（数据写死 + mock req），不访问真实内容源。
+final class JSEngineTests: XCTestCase {
+
+    private var tempDir: URL!
+
+    override func setUpWithError() throws {
+        tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("JSEngineTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    }
+
+    override func tearDownWithError() throws {
+        try? FileManager.default.removeItem(at: tempDir)
+    }
+
+    /// 合成 spider：覆盖 req 同步/异步、local、md5/base64、Promise 返回。
+    private let syntheticSpider = """
+    function init(ext) {
+      local.set('ext', ext || '');
+      log('init ext=' + ext);
+    }
+    function home(filter) {
+      var res = req('https://fixture.local/home', { headers: { 'X-Test': '1' } });
+      var data = JSON.parse(res.content);
+      data.class = [{ type_id: '1', type_name: '电影' }];
+      data.list.push({
+        vod_id: 'md5-' + md5('abc'),
+        vod_name: '桥函数条目',
+        vod_remarks: base64Decode(base64Encode('HD'))
+      });
+      return JSON.stringify(data);
+    }
+    function category(tid, pg, filter, extend) {
+      return JSON.stringify({ list: [
+        { vod_id: tid + '-' + pg, vod_name: '分类条目', vod_pic: 'https://fixture.local/p.jpg' }
+      ]});
+    }
+    function search(wd, quick, pg) {
+      // 异步 req + Promise 返回形态。
+      return new Promise(function(resolve) {
+        req('https://fixture.local/search?wd=' + encodeURIComponent(wd), {
+          complete: function(res) { resolve(res.content); }
+        });
+      });
+    }
+    function detail(ids) {
+      return JSON.stringify({ list: [{
+        vod_id: ids[0],
+        vod_name: '合成详情',
+        vod_content: '简介',
+        vod_play_from: '线路A$$$线路B',
+        vod_play_url: '第1集$ep1#第2集$ep2$$$正片$ep3'
+      }]});
+    }
+    function play(flag, id, flags) {
+      return JSON.stringify({
+        parse: 0,
+        url: 'https://fixture.local/play/' + encodeURIComponent(flag) + '/' + id + '.m3u8',
+        header: { Referer: 'https://fixture.local/' }
+      });
+    }
+    function __jsEvalReturn() {
+      return { init: init, home: home, category: category,
+               search: search, detail: detail, play: play };
+    }
+    """
+
+    private func makeEngine(script: String, timeout: TimeInterval = 10) -> JSEngine {
+        JSEngine(
+            scriptLoader: { _ in script },
+            requestHandler: { request in
+                if request.url.contains("/home") {
+                    XCTAssertEqual(request.headers["X-Test"], "1")
+                    let body = #"{"list":[{"vod_id":"100","vod_name":"首页条目","vod_pic":"https://fixture.local/a.jpg"}]}"#
+                    return JSHTTPResponse(status: 200, headers: [:], body: Data(body.utf8))
+                }
+                if request.url.contains("/search") {
+                    let body = #"{"list":[{"vod_id":"200","vod_name":"搜索结果"}]}"#
+                    return JSHTTPResponse(status: 200, headers: [:], body: Data(body.utf8))
+                }
+                return JSHTTPResponse(status: 404, headers: [:], body: Data())
+            },
+            callTimeout: timeout,
+            localStoreDirectory: tempDir
+        )
+    }
+
+    private func makeConfig() -> SourceConfig {
+        SourceConfig(name: "合成JS源",
+                     kind: .quickJS,
+                     api: "https://fixture.local/spider.js",
+                     ext: "ext-value")
+    }
+
+    func testHomeCategorySearchDetailPlay() async throws {
+        let engine = makeEngine(script: syntheticSpider)
+        let config = makeConfig()
+
+        let home = try await engine.home(config: config)
+        XCTAssertEqual(home.categories.count, 1)
+        XCTAssertEqual(home.categories[0].name, "电影")
+        XCTAssertEqual(home.items.count, 2)
+        XCTAssertEqual(home.items[0].title, "首页条目")
+        // md5('abc') 已知值 + base64 往返。
+        XCTAssertEqual(home.items[1].id, "md5-900150983cd24fb0d6963f7d28e17f72")
+        XCTAssertEqual(home.items[1].remarks, "HD")
+
+        let category = try await engine.category(config: config, categoryId: "1", page: 2)
+        XCTAssertEqual(category.count, 1)
+        XCTAssertEqual(category[0].id, "1-2")
+
+        let search = try await engine.search(config: config, keyword: "测试", page: 1)
+        XCTAssertEqual(search.count, 1)
+        XCTAssertEqual(search[0].title, "搜索结果")
+
+        let detail = try await engine.detail(config: config, itemId: "100")
+        XCTAssertEqual(detail.item.title, "合成详情")
+        XCTAssertEqual(detail.lines.count, 2)
+        XCTAssertEqual(detail.lines[0].episodes.count, 2)
+        XCTAssertEqual(detail.lines[0].episodes[0].flag, "线路A")
+
+        let play = try await engine.play(config: config, episode: detail.lines[0].episodes[0])
+        XCTAssertEqual(play.url, "https://fixture.local/play/%E7%BA%BF%E8%B7%AFA/ep1.m3u8")
+        XCTAssertEqual(play.headers["Referer"], "https://fixture.local/")
+        XCTAssertEqual(play.format, "m3u8")
+    }
+
+    func testModuleExportsSpider() async throws {
+        let script = """
+        module.exports = {
+          home: function(filter) {
+            return { class: [], list: [{ vod_id: '1', vod_name: 'exports条目' }] };
+          }
+        };
+        """
+        let engine = makeEngine(script: script)
+        let home = try await engine.home(config: makeConfig())
+        XCTAssertEqual(home.items.count, 1)
+        XCTAssertEqual(home.items[0].title, "exports条目")
+    }
+
+    func testLocalStoragePersistsAcrossRuntimes() async throws {
+        let script = """
+        function home(filter) {
+          var count = parseInt(local.get('count') || '0') + 1;
+          local.set('count', String(count));
+          return JSON.stringify({ class: [], list: [
+            { vod_id: String(count), vod_name: '计数' }
+          ]});
+        }
+        function __jsEvalReturn() { return { home: home }; }
+        """
+        let config = makeConfig()
+        let first = try await makeEngine(script: script).home(config: config)
+        XCTAssertEqual(first.items[0].id, "1")
+        // 新引擎实例（新运行时）读同一 local 文件，计数继续。
+        let second = try await makeEngine(script: script).home(config: config)
+        XCTAssertEqual(second.items[0].id, "2")
+    }
+
+    func testSpiderExceptionThrowsReadableError() async {
+        let script = """
+        function home(filter) { throw new Error('合成异常'); }
+        function __jsEvalReturn() { return { home: home }; }
+        """
+        let engine = makeEngine(script: script)
+        do {
+            _ = try await engine.home(config: makeConfig())
+            XCTFail("应抛错")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("合成异常"),
+                          "错误应带 JS 异常信息：\(error.localizedDescription)")
+        }
+    }
+
+    func testCallTimeout() async {
+        let script = """
+        function home(filter) {
+          return new Promise(function(resolve) {
+            setTimeout(function() { resolve('{}'); }, 5000);
+          });
+        }
+        function __jsEvalReturn() { return { home: home }; }
+        """
+        let engine = makeEngine(script: script, timeout: 1)
+        let start = Date()
+        do {
+            _ = try await engine.home(config: makeConfig())
+            XCTFail("应超时抛错")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("超时"),
+                          "应为超时错误：\(error.localizedDescription)")
+            XCTAssertLessThan(Date().timeIntervalSince(start), 4)
+        }
+    }
+
+    func testDrpyRuleScriptReportsPending() async {
+        let script = "var rule = { title: '合成规则', host: 'https://fixture.local' };"
+        let engine = makeEngine(script: script)
+        do {
+            _ = try await engine.home(config: makeConfig())
+            XCTFail("应抛错")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("drpy"),
+                          "应提示 drpy 待接入：\(error.localizedDescription)")
+        }
+    }
+
+    func testPlayResultArrayURL() throws {
+        let config = makeConfig()
+        let episode = PlayEpisode(id: "e1", title: "第1集", urlHint: "ep1", flag: "线路A")
+        let json = #"{"parse":0,"url":["高清","https://fixture.local/hd.m3u8","标清","https://fixture.local/sd.m3u8"],"header":"{\"Referer\":\"https://fixture.local/\"}"}"#
+        let result = try JSEngine.parsePlayResult(json: json, config: config, episode: episode)
+        XCTAssertEqual(result.url, "https://fixture.local/hd.m3u8")
+        XCTAssertEqual(result.headers["Referer"], "https://fixture.local/")
+    }
+
+    func testScriptURLResolution() {
+        let byAPI = SourceConfig(name: "a", kind: .quickJS, api: "https://example.com/x.js")
+        XCTAssertEqual(JSScriptCache.scriptURL(for: byAPI), "https://example.com/x.js")
+        let byExt = SourceConfig(name: "b", kind: .quickJS, api: "csp_JS",
+                                 ext: "https://example.com/y.js")
+        XCTAssertEqual(JSScriptCache.scriptURL(for: byExt), "https://example.com/y.js")
+        let none = SourceConfig(name: "c", kind: .quickJS, api: "csp_JS")
+        XCTAssertNil(JSScriptCache.scriptURL(for: none))
+    }
+}

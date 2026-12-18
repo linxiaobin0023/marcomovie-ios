@@ -1,0 +1,414 @@
+import Foundation
+
+// MARK: - 订阅配置导入（TVBox / CatVod 风格 JSON 配置）
+//
+// 配置形态（通行格式）：
+// {
+//   "spider": "https://…/spider.jar",        // CSP 源共用 jar（可带 ;md5;… 后缀）
+//   "sites": [
+//     { "key": "xxx", "name": "示例", "type": 1, "api": "https://…/provide/vod",
+//       "searchable": 1, "quickSearch": 1, "filterable": 0 },
+//     { "key": "yyy", "name": "JS源", "type": 3, "api": "https://…/spider.js", "ext": "…" },
+//     { "key": "zzz", "name": "CSP源", "type": 3, "api": "csp_XPath", "ext": "…" }
+//   ],
+//   "lives": [...], "parses": [...]          // 本阶段只识别存在，不处理直播与解析
+// }
+//
+// type 映射：
+// - 1（JSON CMS）/ 4（T4 JSON）→ httpCms 引擎
+// - 3 且 api 以 .js 结尾       → JS 引擎（JavaScriptCore）
+// - 3 且 api 以 .py 结尾       → python（引擎待接入，条目保留）
+// - 3 其余（csp_ 类名等）       → cspJar（引擎待接入，条目保留，jar 取 site.jar 或顶层 spider）
+// - 0（XML CMS）/ 其他未知 type → httpCms + enginePending（保留条目，明确标注）
+//
+// 脏 JSON 容错：BOM、// 与 /* */ 注释、尾逗号、单引号字符串、整体 Base64 编码。
+
+/// 订阅解析结果。
+struct ParsedSubscription {
+    var spiderJar: String?
+    var sites: [SourceConfig]
+    var livesCount: Int
+    var parsesCount: Int
+}
+
+enum SubscriptionParser {
+
+    /// 解析订阅配置文本。`baseURL` 为订阅地址，用于解析相对 api/ext/jar。
+    /// `subscriptionId` 写入每个源的 subscriptionId。
+    static func parse(text: String, baseURL: URL?, subscriptionId: UUID) throws -> ParsedSubscription {
+        let root = try parseJSONObject(text: text)
+        let spiderJar = resolveURL(cleanJar(stringValue(root["spider"])), base: baseURL)
+        let livesCount = (root["lives"] as? [Any])?.count ?? 0
+        let parsesCount = (root["parses"] as? [Any])?.count ?? 0
+
+        guard let rawSites = root["sites"] as? [Any] else {
+            throw EngineError.parse("订阅配置里没有 sites 数组（不是 TVBox/CatVod 风格配置？）")
+        }
+        var sites: [SourceConfig] = []
+        var seenKeys = Set<String>()
+        for (index, element) in rawSites.enumerated() {
+            guard let dict = element as? [String: Any] else { continue }
+            guard let site = parseSite(dict: dict,
+                                       index: index,
+                                       baseURL: baseURL,
+                                       spiderJar: spiderJar,
+                                       subscriptionId: subscriptionId) else {
+                continue
+            }
+            // 同 key 重复时保留第一个，避免刷新合并时互相覆盖。
+            if let key = site.siteKey {
+                if seenKeys.contains(key) { continue }
+                seenKeys.insert(key)
+            }
+            sites.append(site)
+        }
+        if sites.isEmpty {
+            throw EngineError.parse("订阅配置的 sites 为空或全部无法识别")
+        }
+        return ParsedSubscription(spiderJar: spiderJar,
+                                  sites: sites,
+                                  livesCount: livesCount,
+                                  parsesCount: parsesCount)
+    }
+
+    private static func parseSite(dict: [String: Any],
+                                  index: Int,
+                                  baseURL: URL?,
+                                  spiderJar: String?,
+                                  subscriptionId: UUID) -> SourceConfig? {
+        let key = stringValue(dict["key"]) ?? "site-\(index)"
+        let name = stringValue(dict["name"]) ?? key
+        let type = intValue(dict["type"]) ?? 3
+        let rawAPI = stringValue(dict["api"]) ?? ""
+        let api = resolveURL(rawAPI, base: baseURL) ?? rawAPI
+        let ext = extString(dict["ext"], base: baseURL)
+        let siteJar = resolveURL(cleanJar(stringValue(dict["jar"])), base: baseURL)
+
+        let kind: SourceKind
+        var jar: String? = nil
+        var pending = false
+        let apiLower = api.lowercased()
+        switch type {
+        case 1, 4:
+            kind = .httpCms
+        case 3 where apiLower.hasSuffix(".js") || apiLower.contains(".js?"):
+            kind = .quickJS
+        case 3 where apiLower.hasSuffix(".py") || apiLower.contains(".py?"):
+            kind = .python
+            pending = true
+        case 3:
+            kind = .cspJar
+            jar = siteJar ?? spiderJar
+            pending = true
+        default:
+            // type 0（XML CMS）等暂未支持：保留条目并标注。
+            kind = .httpCms
+            pending = true
+        }
+
+        var headers: [String: String] = [:]
+        if let headerDict = dict["header"] as? [String: Any] {
+            for (k, v) in headerDict {
+                if let value = stringValue(v) { headers[k] = value }
+            }
+        }
+
+        return SourceConfig(
+            name: name,
+            kind: kind,
+            api: api,
+            ext: ext,
+            jar: jar,
+            headers: headers,
+            enabled: true,
+            order: index,
+            siteKey: key,
+            subscriptionId: subscriptionId,
+            siteType: type,
+            searchable: boolValue(dict["searchable"]),
+            quickSearch: boolValue(dict["quickSearch"]),
+            filterable: boolValue(dict["filterable"]),
+            enginePending: pending
+        )
+    }
+
+    // MARK: - 脏 JSON 修复与解析
+
+    /// 修复常见脏 JSON 后解析为根对象。整体 Base64、根为数组（sites 本体）也兼容。
+    static func parseJSONObject(text: String) throws -> [String: Any] {
+        var candidate = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if candidate.hasPrefix("\u{FEFF}") {
+            candidate = String(candidate.dropFirst())
+        }
+        // 整体 Base64 编码的配置（TVBox 生态常见）。
+        if !candidate.hasPrefix("{") && !candidate.hasPrefix("[") {
+            let compact = candidate.components(separatedBy: .whitespacesAndNewlines).joined()
+            if let data = Data(base64Encoded: compact),
+               let decoded = String(data: data, encoding: .utf8),
+               decoded.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("{") {
+                candidate = decoded
+            }
+        }
+        // 先按标准 JSON 试，失败再修复重试，错误信息保留原始原因。
+        if let root = try? jsonRoot(candidate) {
+            return root
+        }
+        let repaired = repairDirtyJSON(candidate)
+        do {
+            return try jsonRoot(repaired)
+        } catch {
+            throw EngineError.parse("订阅配置不是合法 JSON（修复注释/尾逗号/单引号后仍失败）：\(error.localizedDescription)")
+        }
+    }
+
+    private static func jsonRoot(_ text: String) throws -> [String: Any] {
+        guard let data = text.data(using: .utf8) else {
+            throw EngineError.parse("配置文本编码异常")
+        }
+        let object = try JSONSerialization.jsonObject(with: data)
+        if let dict = object as? [String: Any] {
+            return dict
+        }
+        if let array = object as? [Any] {
+            return ["sites": array]
+        }
+        throw EngineError.parse("配置根节点不是对象")
+    }
+
+    /// 状态机修复：去注释（//、/* */，字符串内不处理）、单引号字符串转双引号、
+    /// 去尾逗号。只做这三类确定性修复，不猜测其他结构。
+    static func repairDirtyJSON(_ input: String) -> String {
+        var output = ""
+        output.reserveCapacity(input.count)
+        var index = input.startIndex
+        let end = input.endIndex
+
+        func peek(_ offset: Int) -> Character? {
+            var i = index
+            for _ in 0..<offset {
+                if i >= end { return nil }
+                i = input.index(after: i)
+            }
+            return i < end ? input[i] : nil
+        }
+
+        while index < end {
+            let ch = input[index]
+            // 双引号字符串：原样拷贝（含转义）。
+            if ch == "\"" {
+                output.append(ch)
+                index = input.index(after: index)
+                while index < end {
+                    let c = input[index]
+                    output.append(c)
+                    index = input.index(after: index)
+                    if c == "\\", index < end {
+                        output.append(input[index])
+                        index = input.index(after: index)
+                    } else if c == "\"" {
+                        break
+                    }
+                }
+                continue
+            }
+            // 单引号字符串：转双引号，内部双引号转义，\' 还原为 '。
+            if ch == "'" {
+                output.append("\"")
+                index = input.index(after: index)
+                while index < end {
+                    let c = input[index]
+                    index = input.index(after: index)
+                    if c == "\\", index < end {
+                        let next = input[index]
+                        index = input.index(after: index)
+                        if next == "'" {
+                            output.append("'")
+                        } else {
+                            output.append("\\")
+                            output.append(next)
+                        }
+                    } else if c == "'" {
+                        break
+                    } else if c == "\"" {
+                        output.append("\\\"")
+                    } else {
+                        output.append(c)
+                    }
+                }
+                output.append("\"")
+                continue
+            }
+            // 注释。
+            if ch == "/", peek(1) == "/" {
+                while index < end, input[index] != "\n" {
+                    index = input.index(after: index)
+                }
+                continue
+            }
+            if ch == "/", peek(1) == "*" {
+                index = input.index(after: index)
+                index = input.index(after: index)
+                while index < end {
+                    if input[index] == "*", peek(1) == "/" {
+                        index = input.index(after: index)
+                        index = input.index(after: index)
+                        break
+                    }
+                    index = input.index(after: index)
+                }
+                output.append(" ")
+                continue
+            }
+            // 尾逗号：逗号后（跳过空白）紧跟 } 或 ] 则丢弃逗号。
+            if ch == "," {
+                var look = input.index(after: index)
+                while look < end, input[look].isWhitespace {
+                    look = input.index(after: look)
+                }
+                if look < end, input[look] == "}" || input[look] == "]" {
+                    index = input.index(after: index)
+                    continue
+                }
+            }
+            output.append(ch)
+            index = input.index(after: index)
+        }
+        return output
+    }
+
+    // MARK: - 标量容错（与 CmsParser 同口径）
+
+    static func stringValue(_ value: Any?) -> String? {
+        guard let value else { return nil }
+        if CFGetTypeID(value as CFTypeRef) == CFBooleanGetTypeID() {
+            return (value as? Bool) == true ? "true" : "false"
+        }
+        if let string = value as? String {
+            let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        if let number = value as? NSNumber {
+            return number.stringValue
+        }
+        return nil
+    }
+
+    static func intValue(_ value: Any?) -> Int? {
+        if let number = value as? NSNumber,
+           CFGetTypeID(value as CFTypeRef) != CFBooleanGetTypeID() {
+            return number.intValue
+        }
+        if let string = value as? String {
+            return Int(string.trimmingCharacters(in: .whitespaces))
+        }
+        return nil
+    }
+
+    static func boolValue(_ value: Any?) -> Bool? {
+        guard let value else { return nil }
+        if CFGetTypeID(value as CFTypeRef) == CFBooleanGetTypeID() {
+            return value as? Bool
+        }
+        if let number = value as? NSNumber {
+            return number.intValue != 0
+        }
+        if let string = value as? String {
+            switch string.trimmingCharacters(in: .whitespaces).lowercased() {
+            case "1", "true", "yes": return true
+            case "0", "false", "no": return false
+            default: return nil
+            }
+        }
+        return nil
+    }
+
+    /// ext 可能是字符串、对象或数组：对象/数组序列化为 JSON 字符串传给引擎；
+    /// 字符串若是相对路径则按订阅地址解析。
+    private static func extString(_ value: Any?, base: URL?) -> String? {
+        guard let value else { return nil }
+        if let string = value as? String {
+            let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { return nil }
+            return resolveURL(trimmed, base: base) ?? trimmed
+        }
+        if JSONSerialization.isValidJSONObject(value),
+           let data = try? JSONSerialization.data(withJSONObject: value),
+           let text = String(data: data, encoding: .utf8) {
+            return text
+        }
+        return stringValue(value)
+    }
+
+    /// spider/jar 字段可能带 ";md5;<hash>" 后缀，剥掉只留 URL。
+    private static func cleanJar(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let cleaned = raw.components(separatedBy: ";").first?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return (cleaned?.isEmpty == false) ? cleaned : nil
+    }
+
+    /// 相对地址按订阅 URL 解析；已是 http(s) 或非路径形态（csp_ 类名、JSON 串）原样返回。
+    static func resolveURL(_ raw: String?, base: URL?) -> String? {
+        guard let raw, !raw.isEmpty else { return nil }
+        if raw.hasPrefix("http://") || raw.hasPrefix("https://") {
+            return raw
+        }
+        guard let base,
+              raw.hasPrefix("./") || raw.hasPrefix("../") || raw.hasPrefix("/") else {
+            return raw
+        }
+        return URL(string: raw, relativeTo: base)?.absoluteString ?? raw
+    }
+}
+
+// MARK: - 订阅导入服务
+
+/// 抓取 + 解析订阅；合并策略为纯函数便于单测。
+enum SubscriptionImporter {
+
+    /// 下载订阅配置并解析。失败抛 EngineError（可读文案）。
+    static func fetch(urlString: String, subscriptionId: UUID) async throws -> ParsedSubscription {
+        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed),
+              url.scheme == "http" || url.scheme == "https" else {
+            throw EngineError.invalidConfig("订阅地址不是合法的 http(s) URL：\(urlString)")
+        }
+        let text: String
+        do {
+            text = try await HTTPClient.shared.getString(url: url)
+        } catch {
+            throw EngineError.network("订阅下载失败：\(error.localizedDescription)")
+        }
+        let parsed = try SubscriptionParser.parse(text: text, baseURL: url, subscriptionId: subscriptionId)
+        AppLogger.shared.log("SUB", "订阅解析完成 host=\(url.host ?? "-") sites=\(parsed.sites.count) lives=\(parsed.livesCount) parses=\(parsed.parsesCount)")
+        return parsed
+    }
+
+    /// 把新解析的站点合并进现有源列表：
+    /// - 同订阅内 siteKey 相同的源保留原 id 与 enabled 状态（收藏/历史/当前源不失效）；
+    /// - 订阅里已消失的源移除；手动添加的源与其它订阅的源不受影响；
+    /// - 新源按订阅内顺序排在现有源之后（order 重新编号保持相对序）。
+    static func merge(existing: [SourceConfig],
+                      subscriptionId: UUID,
+                      newSites: [SourceConfig]) -> [SourceConfig] {
+        let others = existing.filter { $0.subscriptionId != subscriptionId }
+        let oldByKey = Dictionary(
+            existing.filter { $0.subscriptionId == subscriptionId }
+                .compactMap { source in source.siteKey.map { ($0, source) } },
+            uniquingKeysWith: { first, _ in first }
+        )
+        var merged = others
+        for site in newSites {
+            var next = site
+            if let key = site.siteKey, let old = oldByKey[key] {
+                next.id = old.id
+                next.enabled = old.enabled
+            }
+            merged.append(next)
+        }
+        for index in merged.indices {
+            merged[index].order = index
+        }
+        return merged
+    }
+}
