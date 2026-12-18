@@ -6,6 +6,8 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
     func application(_ application: UIApplication,
                      didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         AppLogger.shared.log("APP", "MarcoMovie 启动")
+        // CI 配置兼容自测：仅启动参数带 -MMConfigTest 时动作，正常启动无影响。
+        ConfigTestRunner.startIfRequested()
         return true
     }
 

@@ -42,7 +42,7 @@ enum SubscriptionParser {
         let parsesCount = (root["parses"] as? [Any])?.count ?? 0
 
         guard let rawSites = root["sites"] as? [Any] else {
-            throw EngineError.parse("订阅配置里没有 sites 数组（不是 TVBox/CatVod 风格配置？）")
+            throw EngineError.parse("订阅配置里没有 sites 数组（不是 TVBox/CatVod 风格配置？）响应摘要：\(snippet(text))")
         }
         var sites: [SourceConfig] = []
         var seenKeys = Set<String>()
@@ -157,7 +157,7 @@ enum SubscriptionParser {
         do {
             return try jsonRoot(repaired)
         } catch {
-            throw EngineError.parse("订阅配置不是合法 JSON（修复注释/尾逗号/单引号后仍失败）：\(error.localizedDescription)")
+            throw EngineError.parse("订阅配置不是合法 JSON（修复注释/尾逗号/单引号后仍失败）：\(error.localizedDescription)；响应摘要：\(snippet(text))")
         }
     }
 
@@ -274,6 +274,13 @@ enum SubscriptionParser {
             index = input.index(after: index)
         }
         return output
+    }
+
+    /// 响应前 200 字符摘要（压平空白），供非 JSON/加密格式的错误判读。
+    static func snippet(_ text: String) -> String {
+        let flat = text.components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }.joined(separator: " ")
+        return String(flat.prefix(200))
     }
 
     // MARK: - 标量容错（与 CmsParser 同口径）

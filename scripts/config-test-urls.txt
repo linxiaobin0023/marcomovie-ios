@@ -1,0 +1,10 @@
+# CI 配置兼容自测的订阅列表：每行一个 URL，# 开头为注释。
+# 模拟器阶段逐份导入并试跑站点，结果以 CONFIGTEST 行打印到 CI 日志（报告型）。
+# 牛虎单仓
+https://raw.githubusercontent.com/niubihu1/tvbox/main/1.json
+# 潇洒
+https://cnb.cool/fish2035/xs/-/git/raw/main/api.json
+# 摸鱼儿
+http://fish.y456y.com
+# 王二小
+http://tvbox.xn--4kq62z5rby2qupq9ub.top/

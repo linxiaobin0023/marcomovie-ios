@@ -78,6 +78,58 @@ if [ -n "$SIM_UDID" ]; then
     CODE_SIGNING_ALLOWED=NO > sim-test.log 2>&1
   echo "SIMTEST unit test exit: $?"
   grep -E "Test Suite|tests? (passed|failed)|error:" sim-test.log | tail -n 30
+  echo "== Config compatibility test (report-only) =="
+  # 逐份订阅：带 -MMConfigTest 参数启动 App，App 自动导入并试跑站点，
+  # 结果写容器 Documents/config-test.json；轮询 done=true（上限 10 分钟/份）。
+  CONTAINER=$(xcrun simctl get_app_container "$SIM_UDID" app.marcomovie.ios data)
+  echo "CONFIGTEST container: $CONTAINER"
+  if [ -n "$CONTAINER" ] && [ -f scripts/config-test-urls.txt ]; then
+    while IFS= read -r CFG_URL || [ -n "$CFG_URL" ]; do
+      case "$CFG_URL" in ''|'#'*) continue ;; esac
+      echo "CONFIGTEST === $CFG_URL ==="
+      rm -f "$CONTAINER/Documents/config-test.json"
+      xcrun simctl terminate "$SIM_UDID" app.marcomovie.ios 2>/dev/null
+      xcrun simctl launch "$SIM_UDID" app.marcomovie.ios -MMConfigTest "$CFG_URL"
+      echo "CONFIGTEST launch exit: $?"
+      WAITED=0
+      while [ "$WAITED" -lt 600 ]; do
+        if [ -f "$CONTAINER/Documents/config-test.json" ] && \
+           grep -q '"done":true' "$CONTAINER/Documents/config-test.json"; then
+          break
+        fi
+        sleep 10
+        WAITED=$((WAITED + 10))
+      done
+      echo "CONFIGTEST waited ${WAITED}s"
+      if [ -f "$CONTAINER/Documents/config-test.json" ]; then
+        python3 - "$CONTAINER/Documents/config-test.json" <<'PYEOF' || cat "$CONTAINER/Documents/config-test.json"
+import json, sys
+r = json.load(open(sys.argv[1], encoding="utf-8"))
+if r.get("importError"):
+    print("CONFIGTEST import failed:", r["importError"])
+print(f"CONFIGTEST summary total={r['totalSites']} tested={r['tested']} "
+      f"ok={r['ok']} failed={r['failed']} skipped={r['skipped']} done={r['done']}")
+for s in r["results"]:
+    if s["status"] == "skipped":
+        continue
+    line = f"CONFIGTEST [{s['status']}] {s['name']} engine={s['engine']}"
+    if s.get("itemCount") is not None:
+        line += f" items={s['itemCount']}"
+    if s.get("elapsedMs") is not None:
+        line += f" elapsed={s['elapsedMs']}ms"
+    if s.get("message"):
+        line += f" error={s['message'][:300]}"
+    print(line)
+PYEOF
+      else
+        echo "CONFIGTEST no report file (app crash or launch arg not received?)"
+        tail -n 30 "$CONTAINER/Documents/marcomovie.log" 2>/dev/null || true
+      fi
+      xcrun simctl terminate "$SIM_UDID" app.marcomovie.ios 2>/dev/null
+    done < scripts/config-test-urls.txt
+  else
+    echo "CONFIGTEST skipped: no container or urls file"
+  fi
   xcrun simctl shutdown "$SIM_UDID" 2>/dev/null
 else
   echo "SIMTEST no simulator available"
