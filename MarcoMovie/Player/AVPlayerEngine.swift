@@ -84,7 +84,7 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
 
         let options: [String: Any]? = result.headers.isEmpty
             ? nil
-            : [AVURLAssetHTTPHeaderFieldsKey: result.headers]
+            : ["AVURLAssetHTTPHeaderFieldsKey": result.headers]
         let asset = AVURLAsset(url: url, options: options)
         let item = AVPlayerItem(asset: asset)
         observe(item: item)
