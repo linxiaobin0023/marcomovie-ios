@@ -492,8 +492,8 @@ private final class JSRuntime {
             guard let self else { return }
             self.queue.async {
                 AppLogger.shared.log("JS", "spider 异常 源=\(self.config.name)：\(message)")
-                self.invokeCallbacks.removeValue(forKey: callId)?
-                    .failure(EngineError.parse("JS 源「\(self.config.name)」执行异常：\(message)"))
+                self.invokeCallbacks.removeValue(forKey: callId)?(
+                    .failure(EngineError.parse("JS 源「\(self.config.name)」执行异常：\(message)")))
             }
         }
         ctx.setObject(failBlock, forKeyedSubscript: "__mm_fail" as NSString)
