@@ -38,7 +38,7 @@ enum SubscriptionParser {
     /// `subscriptionId` 写入每个源的 subscriptionId。
     static func parse(text: String, baseURL: URL?, subscriptionId: UUID) throws -> ParsedSubscription {
         let root = try parseJSONObject(text: text)
-        let spiderJar = resolveURL(cleanJar(stringValue(root["spider"])), base: baseURL)
+        let spiderJar = CspJarReference(stringValue(root["spider"]), base: baseURL)
         let livesCount = (root["lives"] as? [Any])?.count ?? 0
         let parsesCount = (root["parses"] as? [Any])?.count ?? 0
 
@@ -66,7 +66,7 @@ enum SubscriptionParser {
         if sites.isEmpty {
             throw EngineError.parse("订阅配置的 sites 为空或全部无法识别")
         }
-        return ParsedSubscription(spiderJar: spiderJar,
+        return ParsedSubscription(spiderJar: spiderJar?.address,
                                   sites: sites,
                                   livesCount: livesCount,
                                   parsesCount: parsesCount)
@@ -75,7 +75,7 @@ enum SubscriptionParser {
     private static func parseSite(dict: [String: Any],
                                   index: Int,
                                   baseURL: URL?,
-                                  spiderJar: String?,
+                                  spiderJar: CspJarReference?,
                                   subscriptionId: UUID) -> SourceConfig? {
         let key = stringValue(dict["key"]) ?? "site-\(index)"
         let name = stringValue(dict["name"]) ?? key
@@ -83,10 +83,9 @@ enum SubscriptionParser {
         let rawAPI = stringValue(dict["api"]) ?? ""
         let api = resolveURL(rawAPI, base: baseURL) ?? rawAPI
         let ext = extString(dict["ext"], base: baseURL)
-        let siteJar = resolveURL(cleanJar(stringValue(dict["jar"])), base: baseURL)
 
         let kind: SourceKind
-        var jar: String? = nil
+        var jar: CspJarReference?
         var pending = false
         let apiLower = api.lowercased()
         let extLower = (ext ?? "").lowercased()
@@ -104,7 +103,7 @@ enum SubscriptionParser {
             kind = .python
         case 3:
             kind = .cspJar
-            jar = siteJar ?? spiderJar
+            jar = CspJarReference(stringValue(dict["jar"]), base: baseURL) ?? spiderJar
         default:
             // type 0（XML CMS）等暂未支持：保留条目并标注。
             kind = .httpCms
@@ -123,7 +122,8 @@ enum SubscriptionParser {
             kind: kind,
             api: api,
             ext: ext,
-            jar: jar,
+            jar: jar?.address,
+            jarMD5: jar?.md5,
             headers: headers,
             enabled: true,
             order: index,
@@ -349,14 +349,6 @@ enum SubscriptionParser {
             return text
         }
         return stringValue(value)
-    }
-
-    /// spider/jar 字段可能带 ";md5;<hash>" 后缀，剥掉只留 URL。
-    private static func cleanJar(_ raw: String?) -> String? {
-        guard let raw else { return nil }
-        let cleaned = raw.components(separatedBy: ";").first?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return (cleaned?.isEmpty == false) ? cleaned : nil
     }
 
     /// 相对地址按订阅 URL 解析；已是 http(s) 或非路径形态（csp_ 类名、JSON 串）原样返回。

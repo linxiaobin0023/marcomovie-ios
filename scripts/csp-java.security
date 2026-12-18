@@ -1057,7 +1057,7 @@ jdk.quic.tls.keyLimits=AES/GCM/NoPadding 2^23, \
 # Note: This property is currently used by the JDK Reference implementation.
 # It is not guaranteed to be examined and used by other implementations.
 #
-crypto.policy=crypto.policydir-tbd
+crypto.policy=unlimited
 
 #
 # The policy for the XML Signature secure validation mode. Validation of

@@ -105,9 +105,16 @@ targets:
           - "$(inherited)"
           - "$(SRCROOT)/Vendor/OpenJDK/OpenJDK.xcframework/ios-arm64/Headers"
           - "$(SRCROOT)/Vendor/OpenJDK/OpenJDK.xcframework/ios-arm64_x86_64-simulator/Headers"
-        OTHER_LDFLAGS:
+        # HotSpot 通过符号名绑定 JNI。仅调用 loadfunctions() 会漏掉 DNS、
+        # NetworkInterface 等 26 个符号，要求链接器保留本平台的整个 JVM 静态库。
+        "OTHER_LDFLAGS[sdk=iphoneos*]":
           - "$(inherited)"
           - "-lc++"
+          - "-Wl,-export_dynamic,-force_load,$(BUILT_PRODUCTS_DIR)/libdevice.a"
+        "OTHER_LDFLAGS[sdk=iphonesimulator*]":
+          - "$(inherited)"
+          - "-lc++"
+          - "-Wl,-export_dynamic,-force_load,$(BUILT_PRODUCTS_DIR)/libsim.a"
         # 上游示例工程要求：debug dylib 会让静态 JVM 符号/启动路径出问题。
         ENABLE_DEBUG_DYLIB: NO
         # END CSP JVM

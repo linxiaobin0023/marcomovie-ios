@@ -92,6 +92,7 @@ final class AppStore: ObservableObject {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         fileURL = dir.appendingPathComponent("store.json")
         load()
+        CspEngine.shared.scheduleImports(for: sources, restore: true)
     }
 
     private func load() {
@@ -159,6 +160,7 @@ final class AppStore: ObservableObject {
     // MARK: - 源管理
 
     func addSource(_ source: SourceConfig) {
+        CspEngine.shared.scheduleImports(for: [source])
         var newSource = source
         if sources.contains(where: { $0.order == newSource.order }) {
             newSource.order = (sources.map { $0.order }.max() ?? -1) + 1
@@ -175,13 +177,19 @@ final class AppStore: ObservableObject {
 
     func updateSource(_ source: SourceConfig) {
         guard let index = sources.firstIndex(where: { $0.id == source.id }) else { return }
-        sources[index] = source
+        let old = sources[index]
+        var updated = source
+        if old.kind == .cspJar { CspEngine.shared.release(sourceID: old.id) }
+        if updated.jar != old.jar { updated.jarMD5 = nil }
+        CspEngine.shared.scheduleImports(for: [updated])
+        sources[index] = updated
         sources.sort { $0.order < $1.order }
         save()
         AppLogger.shared.log("STORE", "更新源: \(source.name)")
     }
 
     func deleteSource(id: UUID) {
+        if source(byId: id)?.kind == .cspJar { CspEngine.shared.release(sourceID: id) }
         sources.removeAll { $0.id == id }
         if currentSourceId == id {
             currentSourceId = sources.first?.id // didSet 触发 save
@@ -212,6 +220,7 @@ final class AppStore: ObservableObject {
     /// 导入或刷新一条订阅：合并站点（保留已有源 id/enabled），
     /// 当前源若被订阅更新移除则回落到第一个可用源。
     func applySubscription(_ record: SubscriptionRecord, parsed: ParsedSubscription) {
+        releaseCspSources(subscriptionId: record.id)
         if let index = subscriptions.firstIndex(where: { $0.id == record.id }) {
             subscriptions[index] = record
         } else {
@@ -220,6 +229,7 @@ final class AppStore: ObservableObject {
         sources = SubscriptionImporter.merge(existing: sources,
                                              subscriptionId: record.id,
                                              newSites: parsed.sites)
+        CspEngine.shared.scheduleImports(for: sources(ofSubscription: record.id))
         if let currentId = currentSourceId,
            !sources.contains(where: { $0.id == currentId }) {
             currentSourceId = sources.first(where: { $0.enabled })?.id ?? sources.first?.id
@@ -239,6 +249,7 @@ final class AppStore: ObservableObject {
 
     /// 删除订阅及其全部站点；手动源不受影响。
     func deleteSubscription(id: UUID) {
+        releaseCspSources(subscriptionId: id)
         subscriptions.removeAll { $0.id == id }
         sources.removeAll { $0.subscriptionId == id }
         if let currentId = currentSourceId,
@@ -248,6 +259,12 @@ final class AppStore: ObservableObject {
             save()
         }
         AppLogger.shared.log("STORE", "删除订阅: \(id.uuidString)")
+    }
+
+    private func releaseCspSources(subscriptionId: UUID) {
+        for site in sources(ofSubscription: subscriptionId) where site.kind == .cspJar {
+            CspEngine.shared.release(sourceID: site.id)
+        }
     }
 
     // MARK: - 收藏

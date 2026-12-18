@@ -124,51 +124,12 @@ PYEOF
 # dex2jar 的 Dex2jar.to(Path) 内部走 zipfs FileSystem
 # (FileSystems.newFileSystem jar:)，缺 jdk.zipfs 时 iOS 上
 # convertDex 抛 IOException: cant find zipfs support；
-# OkHttp TaskRunner 静态初始化要 java/util/logging/Logger，
-# 缺 java.logging 时 homeContent 抛 NoClassDefFoundError
-# (均 2026-12-18 模拟器实测)。jdk.unsupported(sun.misc.Unsafe)
-# 为插件常用、Nucleus jdk-mobile 默认模块面，一并补齐。
-# 三者只依赖 java.base，把构建 JDK 的 jmod 类提取合并；
-# zipfs 另以 classpath services 注册 provider。java.logging 是
-# java.* 包，app classloader 定义会抛 SecurityException:
-# Prohibited package name（2026-12-19 模拟器实测），单独打
-# build/logging.jar 由 JvmBridge 以 -Xbootclasspath/a 挂载。
+# java.logging 和 jdk.unsupported 由 iOS postbuild 装入 bootstrap。
 JDK_DIR="$(cd "$(dirname "$JAVAC")/.." && pwd)"
-for mod in jdk.zipfs java.logging jdk.unsupported; do
-  if [ ! -f "$JDK_DIR/jmods/$mod.jmod" ]; then
-    echo "HOSTJAR ERROR: 缺 $JDK_DIR/jmods/$mod.jmod（需完整 JDK，非 JRE）" >&2
-    exit 1
-  fi
-done
-mkdir -p "$WORK/logging-classes"
-python3 - "$WORK/classes" "$WORK/logging-classes" "$JDK_DIR" <<'PYEOF'
-import os, sys, zipfile
-classes, logging_classes, jdk = sys.argv[1], sys.argv[2], sys.argv[3]
-for mod in ('jdk.zipfs', 'java.logging', 'jdk.unsupported'):
-    dest_root = logging_classes if mod == 'java.logging' else classes
-    z = zipfile.ZipFile(os.path.join(jdk, 'jmods', mod + '.jmod'))
-    count = 0
-    for name in z.namelist():
-        if not name.startswith('classes/') or name.endswith('/'):
-            continue
-        rel = name[len('classes/'):]
-        if rel == 'module-info.class':
-            continue
-        dest = os.path.join(dest_root, rel)
-        if os.path.exists(dest):
-            continue
-        os.makedirs(os.path.dirname(dest), exist_ok=True)
-        with open(dest, 'wb') as f:
-            f.write(z.read(name))
-        count += 1
-    print(f'HOSTJAR {mod} classes={count}')
-svc = os.path.join(classes, 'META-INF/services/java.nio.file.spi.FileSystemProvider')
-os.makedirs(os.path.dirname(svc), exist_ok=True)
-existing = open(svc).read() if os.path.exists(svc) else ''
-if 'jdk.nio.zipfs.ZipFileSystemProvider' not in existing:
-    with open(svc, 'a') as f:
-        f.write('jdk.nio.zipfs.ZipFileSystemProvider\n')
-PYEOF
+"$JDK_DIR/bin/jmod" extract --dir "$WORK/zipfs" "$JDK_DIR/jmods/jdk.zipfs.jmod"
+cp -R "$WORK/zipfs/classes/jdk" "$WORK/classes/"
+mkdir -p "$WORK/classes/META-INF/services"
+echo 'jdk.nio.zipfs.ZipFileSystemProvider' >> "$WORK/classes/META-INF/services/java.nio.file.spi.FileSystemProvider"
 
 # ---- java.home 运行时数据文件 staging（ios-tools java_bundle 无）----
 # lib/tzdb.dat 缺失时 java.time 初始化抛 Error: FileNotFoundException
@@ -177,10 +138,9 @@ PYEOF
 # scripts/csp-xcode-postbuild.sh 装入 bundle lib/ 对应位置。
 mkdir -p build
 cp "$JDK_DIR/lib/tzdb.dat" build/tzdb.dat
-cp "$JDK_DIR/lib/security/cacerts" build/cacerts
-echo "HOSTJAR staged build/tzdb.dat build/cacerts"
+cp "$JDK_DIR/lib/security/"{cacerts,public_suffix_list.dat,blocked.certs} build/
+cp "$JDK_DIR/conf/security/policy/unlimited/"default_*.policy build/
+echo "HOSTJAR staged tzdb, JCE policy and TLS data"
 
-"$JAR_TOOL" cf build/logging.jar -C "$WORK/logging-classes" .
-echo "HOSTJAR OK build/logging.jar $(du -h build/logging.jar | cut -f1)"
 "$JAR_TOOL" cf "$OUT" -C "$WORK/classes" .
 echo "HOSTJAR OK $OUT $(du -h "$OUT" | cut -f1) classes=$("$JAR_TOOL" tf "$OUT" | grep -c '\.class$')"

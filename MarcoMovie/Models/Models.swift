@@ -36,6 +36,8 @@ struct SourceConfig: Identifiable, Codable, Equatable {
     var ext: String?
     /// CSP JAR 地址（kind == .cspJar 时使用）。
     var jar: String?
+    /// 订阅明确指定的内容校验值。旧版 store.json 缺失此字段时按无固定版本处理。
+    var jarMD5: String?
     /// 该源请求时附加的自定义请求头。
     var headers: [String: String]
     var enabled: Bool
@@ -62,6 +64,7 @@ struct SourceConfig: Identifiable, Codable, Equatable {
          api: String,
          ext: String? = nil,
          jar: String? = nil,
+         jarMD5: String? = nil,
          headers: [String: String] = [:],
          enabled: Bool = true,
          order: Int = 0,
@@ -78,6 +81,7 @@ struct SourceConfig: Identifiable, Codable, Equatable {
         self.api = api
         self.ext = ext
         self.jar = jar
+        self.jarMD5 = jarMD5
         self.headers = headers
         self.enabled = enabled
         self.order = order
@@ -91,7 +95,7 @@ struct SourceConfig: Identifiable, Codable, Equatable {
     }
 
     /// 引擎是否已接入（enginePending 为 true 时 UI 标注「引擎待接入」）。
-    var isEngineReady: Bool { enginePending != true }
+    var isEngineReady: Bool { kind == .cspJar || enginePending != true }
 }
 
 /// 一条订阅配置（TVBox/CatVod 风格 JSON 配置地址）。

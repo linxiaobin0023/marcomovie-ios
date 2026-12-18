@@ -46,7 +46,7 @@ final class EngineRegistry {
             return PythonEngine() // CI 降级（未拉到 Python XCFramework）时的占位
             #endif
         case .cspJar:
-            return CspEngine()
+            return CspEngine.shared
         case .webView:
             return WebViewEngine()
         }

@@ -8,8 +8,10 @@ import org.json.JSONObject;
 
 import java.io.File;
 import java.io.OutputStream;
+import java.lang.reflect.Field;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.util.Map;
 
 /**
  * 桌面 JVM 验证入口：本地 HTTP 服务 + 合成 spider jar，
@@ -107,6 +109,18 @@ public class TestMain {
         String handle = SpiderHost.createSpider(jarToLoad, payload);
         check("createSpider handle", handle != null
                 && handle.startsWith("spider-"), handle);
+        check("optional Init excluded", "[]".equals(SpiderHost.missingClassReport("", "")), "");
+
+        Field registry = SpiderHost.class.getDeclaredField("LOADERS");
+        registry.setAccessible(true);
+        Map<?, ?> loaders = (Map<?, ?>) registry.get(null);
+        String jarPath = new File(jarToLoad).getCanonicalPath();
+        ClassLoader loader = (ClassLoader) loaders.get(jarPath);
+        String sibling = SpiderHost.createSpider(jarToLoad, payload);
+        check("share loader", loader != null && loader == loaders.get(jarPath), "");
+        SpiderHost.destroySpider(sibling, "");
+        String resource = "com/github/catvod/spider/Synthetic.class";
+        check("loader live until last destroy", loader.getResource(resource) != null, "");
 
         String home = SpiderHost.invokeSpider(handle,
                 "{\"method\":\"homeContent\",\"args\":[true]}");
@@ -160,10 +174,25 @@ public class TestMain {
 
         String report = SpiderHost.missingClassReport("", "");
         System.out.println("missingClassReport: " + report);
-        check("missing report has WebView",
-                report.contains("android.webkit.WebView"), report);
+        JSONArray missing = new JSONArray(report);
+        check("missing report has WebView once", missing.length() == 1
+                && "android.webkit.WebView".equals(missing.getJSONObject(0).getString("name"))
+                && missing.getJSONObject(0).getInt("count") == 1, report);
 
         check("destroy", "ok".equals(SpiderHost.destroy(handle, "")), "");
+        check("last destroy closes loader", !loaders.containsKey(jarPath)
+                && loader.getResource(resource) == null, "");
+        SpiderHost.resetMissingReport("", "");
+        boolean createFailed = false;
+        try {
+            SpiderHost.createSpider(jarToLoad, "com.github.catvod.spider.Missing");
+        } catch (RuntimeException e) {
+            createFailed = e.getCause() instanceof ClassNotFoundException;
+        }
+        check("failed create removes loader", createFailed && !loaders.containsKey(jarPath), "");
+        missing = new JSONArray(SpiderHost.missingClassReport("", ""));
+        check("failed create counted once", missing.length() == 1
+                && missing.getJSONObject(0).getInt("count") == 1, missing.toString());
         boolean unknownThrew = false;
         try {
             SpiderHost.invokeSpider(handle,
@@ -183,5 +212,8 @@ public class TestMain {
                 && parsed.optJSONObject("d").optInt("e") == 2, parsed.toString());
         check("org.json roundtrip", new JSONObject(parsed.toString())
                 .optJSONArray("c").optString(1).equals("x"), "");
+        check("org.json getString coercion", "1.5".equals(parsed.getString("b"))
+                && "1".equals(parsed.getJSONArray("c").getString(0))
+                && "true".equals(parsed.getJSONArray("c").getString(2)), "");
     }
 }

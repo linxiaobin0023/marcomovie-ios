@@ -1,170 +1,169 @@
 import Foundation
 
-/// CI / 本地 CSP JVM 自测模式（正式保留，调试入口）。
-///
-/// 启动参数带 `-MMCspTest <jar 路径或 URL> [api] [ext]` 时
-/// （CI 用 simctl launch 传参，api 默认 csp_Douban），App 启动后自动：
-/// JVM 点火 + ping → jar 落盘（URL 下载 / 本地路径拷贝，模拟器可读宿主路径）
-/// → 清单探查 → dex 转换 → createSpider → homeContent → 结果解析，
-/// 增量写 Documents/csp-test.json，并以 CSPTEST 前缀打日志。
-/// 无此参数时完全不动作，正常使用行为不变。
+/// -MMCspTest <jar 路径或 URL> [api] [ext]。导入、缓存、调用均复用生产引擎。
+/// 自测只记录数量和播放类型，避免将订阅参数及播放地址写入报告。
 enum CspTestRunner {
-
     private struct Report: Codable {
         var jar: String
         var api: String
-        var startedAt: String
-        var done: Bool
-        var ok: Bool
-        var stage: String
+        var startedAt = ISO8601DateFormatter().string(from: Date())
+        var done = false
+        var ok = false
+        var stage = "jvm-start"
         var error: String?
         var ping: String?
+        var md5: String?
         var dexEntries: [String]?
         var nativeLibraries: [String]?
+        var cacheHit: Bool?
         var convertStats: String?
         var convertMs: Int?
         var homeMs: Int?
         var categoryCount: Int?
         var itemCount: Int?
         var firstTitles: [String]?
-        var homeJSONLength: Int?
+        var categoryItems: Int?
+        var searchItems: Int?
+        var lines: Int?
+        var episodes: Int?
+        var playParse: Int?
+        var playDirect: Bool?
+        var playFormat: String?
+        var probeCode: String?
         var missingClasses: [String]?
         var elapsedMs: Int?
     }
 
     static func startIfRequested() {
         let args = ProcessInfo.processInfo.arguments
-        guard let index = args.firstIndex(of: "-MMCspTest"),
-              index + 1 < args.count else { return }
+        guard let index = args.firstIndex(of: "-MMCspTest"), index + 1 < args.count else { return }
         let jar = args[index + 1]
         let api = index + 2 < args.count ? args[index + 2] : "csp_Douban"
         let ext = index + 3 < args.count ? args[index + 3] : nil
-        AppLogger.shared.log("CSPTEST", "自测模式启动 jar=\(jar) api=\(api)")
         Task.detached(priority: .userInitiated) {
             await run(jarSpec: jar, api: api, ext: ext)
         }
     }
 
-    private static var reportURL: URL {
-        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-            .appendingPathComponent("csp-test.json")
-    }
-
     private static func run(jarSpec: String, api: String, ext: String?) async {
-        let t0 = Date()
-        try? FileManager.default.removeItem(at: reportURL)
-        var report = Report(
-            jar: jarSpec, api: api,
-            startedAt: ISO8601DateFormatter().string(from: Date()),
-            done: false, ok: false, stage: "start")
+        let start = Date()
+        let runtime = NativeJvmRuntime.shared
+        let engine = CspEngine.shared
+        let remote = jarSpec.hasPrefix("http://") || jarSpec.hasPrefix("https://")
+        let localFile = URL(fileURLWithPath: jarSpec)
+        let config = SourceConfig(name: api, kind: .cspJar, api: api, ext: ext,
+                                  jar: remote ? jarSpec : localFile.absoluteString)
+        var report = Report(jar: remote ? "remote" : localFile.lastPathComponent, api: api)
         write(report)
-
-        let runtime = NativeJvmRuntime()
         do {
-            // 1) JVM 点火 + ping
-            report.stage = "jvm-start"
-            write(report)
-            try runtime.ensureStarted()
-            report.ping = try runtime.ping()
-            AppLogger.shared.log("CSPTEST", "JVM 点火 ok ping=\(report.ping ?? "-")")
-
-            // 2) jar 落盘
+            report.ping = try await CspWorker.run(timeout: 20, stage: "点火") { try runtime.ping() }
+            guard report.ping == "ok" else { throw EngineError.parse("JVM ping 异常") }
             report.stage = "jar-fetch"
             write(report)
-            let dir = FileManager.default.urls(
-                for: .documentDirectory, in: .userDomainMask).first!
-                .appendingPathComponent("csp-test", isDirectory: true)
-            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            let jarFile = dir.appendingPathComponent("spider.jar")
-            let convertedJar = dir.appendingPathComponent("converted.jar")
-            try? FileManager.default.removeItem(at: jarFile)
-            try? FileManager.default.removeItem(at: convertedJar)
-            if jarSpec.hasPrefix("http://") || jarSpec.hasPrefix("https://") {
-                guard let url = URL(string: jarSpec) else {
-                    throw EngineError.invalidConfig("jar URL 不合法：\(jarSpec)")
+            let data: Data
+            if remote {
+                guard let url = URL(string: jarSpec) else { throw EngineError.invalidConfig("jar URL 不合法") }
+                let (bytes, response) = try await URLSession.shared.data(from: url)
+                guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+                    throw EngineError.network("jar 下载失败")
                 }
-                let (data, response) = try await URLSession.shared.data(from: url)
-                if let http = response as? HTTPURLResponse, http.statusCode != 200 {
-                    throw EngineError.network("jar 下载 HTTP \(http.statusCode)")
-                }
-                try data.write(to: jarFile, options: .atomic)
+                data = bytes
             } else {
-                try FileManager.default.copyItem(
-                    at: URL(fileURLWithPath: jarSpec), to: jarFile)
+                data = try Data(contentsOf: localFile)
             }
-            let jarData = try Data(contentsOf: jarFile)
-            let manifest = try DexConversionPipeline.probeManifest(jarData: jarData)
+            let md5 = DexConversionPipeline.md5Hex(of: data)
+            let manifest = try DexConversionPipeline.probeManifest(jarData: data)
+            report.md5 = md5
             report.dexEntries = manifest.dexEntries
             report.nativeLibraries = manifest.nativeLibraries
-            AppLogger.shared.log(
-                "CSPTEST",
-                "jar 就绪 bytes=\(jarData.count) dex=\(manifest.dexEntries) "
-                    + "native=\(manifest.nativeLibraries)")
-
-            // 3) dex 转换（Zero 解释，耗时量级十几秒到数分钟）
+            report.cacheHit = try DexConversionPipeline.cached(md5: md5) != nil
             report.stage = "convert"
             write(report)
-            let convertStart = Date()
-            report.convertStats = try runtime.convertDexReturningStats(
-                jarFile: jarFile, dexEntries: manifest.dexEntries,
-                outputJar: convertedJar)
-            report.convertMs = Int(Date().timeIntervalSince(convertStart) * 1000)
-            AppLogger.shared.log(
-                "CSPTEST",
-                "转换完成 \(report.convertMs ?? -1)ms stats=\(report.convertStats ?? "-")")
-
-            // 4) 实例化 + home
-            report.stage = "create"
-            write(report)
-            let className = CspEngine.spiderClassName(api: api)
-            let handle = try runtime.createSpider(
-                convertedJar: convertedJar, className: className, ext: ext)
-            AppLogger.shared.log("CSPTEST", "createSpider ok handle=\(handle) class=\(className)")
-
+            let prepared = try await engine.prepareJar(config: config, data: data)
+            let meta = try DexConversionPipeline.readMeta(convertedJar: prepared.convertedJar)
+            report.convertStats = meta.convertStats
+            report.convertMs = report.cacheHit == true ? 0 : meta.conversionSeconds.map { Int($0 * 1000) }
             report.stage = "home"
             write(report)
             let homeStart = Date()
-            let homeJSON = try runtime.invokeSpider(
-                handle: handle, method: "homeContent", argsJSON: "[true]")
+            let home = try await engine.home(config: config)
             report.homeMs = Int(Date().timeIntervalSince(homeStart) * 1000)
-            report.homeJSONLength = homeJSON.count
-            let home = try CspResultParser.parseHome(json: homeJSON)
             report.categoryCount = home.categories.count
             report.itemCount = home.items.count
             report.firstTitles = home.items.prefix(5).map { $0.title }
-            runtime.destroySpider(handle: handle)
-            AppLogger.shared.log(
-                "CSPTEST",
-                "home 完成 \(report.homeMs ?? -1)ms categories=\(home.categories.count) "
-                    + "items=\(home.items.count) first=\(report.firstTitles ?? [])")
-            if home.items.isEmpty && home.categories.isEmpty {
-                report.error = "home 返回空（json 长度 \(homeJSON.count)）: "
-                    + String(homeJSON.prefix(500))
-            } else {
-                report.ok = true
+            guard let category = home.categories.first, let item = home.items.first else {
+                throw EngineError.emptyResult("home 缺少分类或条目")
             }
+            let synthetic = api == "csp_Synthetic"
+            if synthetic {
+                guard item.remarks?.contains("remote=ok") == true else {
+                    throw EngineError.network("合成 spider 未收到本地 HTTP 响应")
+                }
+                report.stage = "category"
+                write(report)
+                let page = try await engine.category(config: config, categoryId: category.id, page: 2)
+                report.categoryItems = page.count
+                guard page.first?.id == "v1-2" else { throw EngineError.parse("分类参数或分页异常") }
+                report.stage = "search"
+                write(report)
+                let matches = try await engine.search(config: config, keyword: "合成", page: 1)
+                report.searchItems = matches.count
+                guard matches.first?.title == "搜索:合成" else { throw EngineError.parse("搜索结果异常") }
+            }
+            report.stage = "detail"
+            write(report)
+            let detail = try await engine.detail(config: config, itemId: item.id)
+            report.lines = detail.lines.count
+            report.episodes = detail.lines.reduce(0) { $0 + $1.episodes.count }
+            guard let episode = detail.lines.first?.episodes.first, !episode.urlHint.isEmpty else {
+                throw EngineError.emptyResult("detail 没有可选剧集")
+            }
+            report.stage = "play"
+            write(report)
+            let json = try await engine.playerContent(config: config, episode: episode)
+            let root = try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any]
+            let parse = (root?["parse"] as? NSNumber)?.intValue ?? (root?["parse"] as? String).flatMap(Int.init)
+            report.playParse = parse
+            if parse == 1 {
+                guard !synthetic, let url = root?["url"] as? String, !url.isEmpty else {
+                    throw EngineError.emptyResult("play 待嗅探地址为空或与合成预期不符")
+                }
+                report.playDirect = false
+            } else {
+                let result = try CspResultParser.parsePlay(json: json, episode: episode)
+                guard parse == nil || parse == 0, let url = URL(string: result.url),
+                      let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme),
+                      url.host != nil else { throw EngineError.parse("play 未返回有效 HTTP 地址") }
+                report.playFormat = result.format
+                report.probeCode = result.headers["X-Probe-Code"]
+                if synthetic && (report.probeCode != "200" || result.url != episode.urlHint) {
+                    throw EngineError.parse("合成 spider 播放探测失败")
+                }
+                report.playDirect = true
+            }
+            report.ok = true
         } catch {
-            report.error = error.localizedDescription
-            AppLogger.shared.log(
-                "CSPTEST", "失败 stage=\(report.stage) 错误=\(error.localizedDescription)")
+            report.error = error.localizedDescription.replacingOccurrences(
+                of: #"https?://\S+"#, with: "[URL]", options: .regularExpression)
         }
-
-        report.missingClasses = runtime.missingClassReport()
-        if let missing = report.missingClasses, !missing.isEmpty {
-            AppLogger.shared.log("CSPTEST", "missingClassReport: \(missing.joined(separator: "; "))")
-        }
-        report.elapsedMs = Int(Date().timeIntervalSince(t0) * 1000)
+        engine.release(sourceID: config.id)
+        report.missingClasses = await runtime.missingClassReportWithTimeout()
+        report.elapsedMs = Int(Date().timeIntervalSince(start) * 1000)
         report.done = true
         write(report)
-        AppLogger.shared.log(
-            "CSPTEST",
-            "完成 ok=\(report.ok) stage=\(report.stage) elapsed=\(report.elapsedMs ?? -1)ms")
     }
 
     private static func write(_ report: Report) {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        guard let data = try? encoder.encode(report) else { return }
-        try? data.write(to: reportURL, options: .atomic)
+        let url = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("csp-test.json")
+        do {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            try encoder.encode(report).write(to: url, options: .atomic)
+            AppLogger.shared.log("CSPTEST", "api=\(report.api) stage=\(report.stage) "
+                + "ping=\(report.ping ?? "-") done=\(report.done) ok=\(report.ok) \(report.error ?? "")")
+        } catch {
+            AppLogger.shared.log("CSPTEST", "写报告失败：\(error.localizedDescription)")
+        }
     }
 }

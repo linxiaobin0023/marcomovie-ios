@@ -3,33 +3,49 @@ import Foundation
 
 /// CSP jar 导入时转换管线（CSP 线 C，设计见 DESIGN.md §3）。
 ///
-/// 本文件只含不依赖 JVM 的部分：缓存目录布局、md5、jar 清单探查
-/// （解析 zip 中央目录判定 dex 数量 / 是否含 .so / assets），
-/// 这样导入阶段就能标注 needsNative 与多 dex，不必等 JVM 点火。
-/// 真正的 dex2jar + ASM frame 修复经 `JvmRuntime.convertDex` 在 JVM 内执行。
+/// 同一订阅的多个站点可共享一份插件。手动添加的源也接受 ;md5; 后缀。
+struct CspJarReference: Hashable {
+    let address: String
+    let md5: String?
 
-/// 一个 jar 的转换状态（UI 徽标与导入进度用）。
-enum CspConversionState: Equatable {
-    case notStarted
-    case downloading
-    case converting
-    case ready(needsNative: Bool)
-    case failed(String)
+    init?(_ raw: String?, base: URL? = nil, md5: String? = nil) {
+        guard let raw else { return nil }
+        let marker = raw.range(of: ";md5;", options: [.backwards, .caseInsensitive])
+        let path = marker.map { String(raw[..<$0.lowerBound]) } ?? raw
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        address = URL(string: trimmed, relativeTo: base)?.absoluteString ?? trimmed
+        let suffix = marker.map { String(raw[$0.upperBound...]) }
+        self.md5 = (suffix ?? md5)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    init?(_ config: SourceConfig) {
+        self.init(config.jar, md5: config.jarMD5)
+    }
 }
 
 /// jar 清单探查结果。
 struct CspJarManifest: Equatable {
     /// dex 条目名（classes.dex、classes2.dex…），按名排序。
     var dexEntries: [String]
-    /// arm64 .so 条目名（lib/arm64-v8a/*.so）。
+    /// 包括 assets/ 下的保护库及所有 ABI 的 .so。
     var nativeLibraries: [String]
     /// 是否含 assets/ 条目。
     var hasAssets: Bool
 
     var needsNative: Bool { !nativeLibraries.isEmpty }
+
+    func requirePureJava() throws {
+        guard !needsNative else {
+            throw EngineError.invalidConfig(
+                "CSP needsNative：插件含 \(nativeLibraries.count) 个 Android 原生库（\(nativeLibraries.prefix(2).joined(separator: "、"))），当前仅支持纯 Java 插件")
+        }
+    }
 }
 
 enum DexConversionPipeline {
+    static let converterVersion = "dex2jar-2.4+asm-frames-v2"
+    typealias PreparedJar = (convertedJar: URL, manifest: CspJarManifest)
 
     // MARK: - 缓存布局
     //
@@ -48,15 +64,62 @@ enum DexConversionPipeline {
     }
 
     static func jarDirectory(md5: String) throws -> URL {
+        guard md5.utf8.count == 32, md5.allSatisfy({ $0.isASCII && $0.isHexDigit }) else {
+            throw EngineError.invalidConfig("CSP jar 的 MD5 应为 32 位十六进制数")
+        }
         let dir = try cacheRoot().appendingPathComponent(md5, isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
     }
 
-    static func isConverted(md5: String) -> Bool {
-        guard let dir = try? jarDirectory(md5: md5) else { return false }
-        return FileManager.default.fileExists(
-            atPath: dir.appendingPathComponent("converted.jar").path)
+    static func readMeta(convertedJar: URL) throws -> CspJarMeta {
+        let path = convertedJar.deletingLastPathComponent().appendingPathComponent("meta.json")
+        return try JSONDecoder().decode(CspJarMeta.self, from: Data(contentsOf: path))
+    }
+
+    /// 未指定 MD5 的订阅用 URL 摘要记录最后一次成功导入的版本，启动时无需重新下载。
+    static func versionFile(address: String) throws -> URL {
+        try cacheRoot().appendingPathComponent("url-" + md5Hex(of: Data(address.utf8)))
+    }
+
+    static func cached(md5: String) throws -> PreparedJar? {
+        let jar = try jarDirectory(md5: md5).appendingPathComponent("converted.jar")
+        guard let meta = try? readMeta(convertedJar: jar), meta.md5 == md5,
+              meta.converterVersion == converterVersion,
+              let size = try? jar.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+              size > 0, size == meta.convertedBytes else { return nil }
+        let manifest = CspJarManifest(dexEntries: meta.dexEntries,
+                                      nativeLibraries: meta.nativeLibraries,
+                                      hasAssets: meta.hasAssets)
+        try manifest.requirePureJava()
+        return (jar, manifest)
+    }
+
+    /// 在 CspWorker 上执行，SpiderHost 原子提交 converted.jar，再提交可用标记 meta.json。
+    static func convert(_ data: Data, md5: String, manifest: CspJarManifest,
+                        runtime: JvmRuntime) throws -> PreparedJar {
+        let dir = try jarDirectory(md5: md5)
+        let input = dir.appendingPathComponent("spider.jar")
+        let output = dir.appendingPathComponent("converted.jar")
+        try data.write(to: input, options: .atomic)
+        let start = Date()
+        let raw = try runtime.convertDex(jarFile: input, dexEntries: manifest.dexEntries, outputJar: output)
+        guard var values = try JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any],
+              let count = values["classCount"] as? Int, count > 0 else {
+            throw EngineError.parse("CSP 转换结果没有 Java 类")
+        }
+        values.removeValue(forKey: "output")
+        let stats = String(decoding: try JSONSerialization.data(withJSONObject: values), as: UTF8.self)
+        guard let size = try output.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > 0 else {
+            throw EngineError.parse("CSP 转换未生成有效的 jar 文件")
+        }
+        let meta = CspJarMeta(md5: md5, convertedBytes: size, dexEntries: manifest.dexEntries,
+                              nativeLibraries: manifest.nativeLibraries, hasAssets: manifest.hasAssets,
+                              converterVersion: converterVersion, convertedAt: Date(),
+                              conversionSeconds: Date().timeIntervalSince(start), convertStats: stats)
+        try JSONEncoder().encode(meta).write(to: dir.appendingPathComponent("meta.json"), options: .atomic)
+        AppLogger.shared.log("CSP", "jar 转换完成 md5=\(md5) dex=\(manifest.dexEntries.count)")
+        return (output, manifest)
     }
 
     // MARK: - md5（与 TVBox 配置 ;md5; 后缀语义一致，作缓存键）
@@ -72,13 +135,12 @@ enum DexConversionPipeline {
         let names = try zipEntryNames(jarData)
         // dex 只认根目录条目（classes.dex / classes2.dex…）。
         let dex = names.filter { name in
-            !name.contains("/") && name.hasPrefix("classes") && name.hasSuffix(".dex")
-        }.sorted()
-        let natives = names.filter {
-            $0.hasPrefix("lib/arm64-v8a/") && $0.hasSuffix(".so")
-        }.sorted()
+            name.hasPrefix("classes") && name.hasSuffix(".dex")
+                && name.dropFirst(7).dropLast(4).allSatisfy { $0.isASCII && $0.isNumber }
+        }.sorted { $0.compare($1, options: .numeric) == .orderedAscending }
+        let natives = names.filter { $0.lowercased().hasSuffix(".so") }.sorted()
         let assets = names.contains { $0.hasPrefix("assets/") }
-        guard !dex.isEmpty else {
+        guard !dex.isEmpty || !natives.isEmpty else {
             throw EngineError.parse("jar 内无 classes.dex，不是 CSP 插件 jar")
         }
         return CspJarManifest(dexEntries: dex, nativeLibraries: natives, hasAssets: assets)
@@ -133,7 +195,7 @@ enum DexConversionPipeline {
 /// 转换元数据（meta.json 内容，Codable 落盘）。
 struct CspJarMeta: Codable, Equatable {
     var md5: String
-    var sourceURL: String
+    var convertedBytes: Int
     var dexEntries: [String]
     var nativeLibraries: [String]
     var hasAssets: Bool
@@ -141,4 +203,5 @@ struct CspJarMeta: Codable, Equatable {
     var converterVersion: String
     var convertedAt: Date?
     var conversionSeconds: Double?
+    var convertStats: String?
 }

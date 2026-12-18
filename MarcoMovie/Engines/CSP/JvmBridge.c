@@ -200,27 +200,32 @@ static char *exception_to_string(JNIEnv *env) {
     return out;
 }
 
-bool mm_jvm_is_started(void) { return g_vm != NULL; }
+bool mm_jvm_is_started(void) { return g_vm != NULL && g_hostClass != NULL; }
 
 bool mm_jvm_start(const char *javaHome, const char *hostJar, const char *workDir,
                   char *errBuf, int errBufLen) {
     pthread_mutex_lock(&g_lock);
-    if (g_vm) { pthread_mutex_unlock(&g_lock); return true; }
+    if (g_vm) {
+        bool ready = g_hostClass != NULL;
+        if (!ready) set_err(errBuf, errBufLen, "SpiderHost 加载失败，请检查 host.jar 后重启应用");
+        pthread_mutex_unlock(&g_lock);
+        return ready;
+    }
     char optHome[1024], optClasspath[1024], optUserHome[1024], optTmp[1024];
-    char optBootClasspath[1024];
+    char optModules[1024];
     snprintf(optHome, sizeof(optHome), "-Djava.home=%s", javaHome);
     snprintf(optClasspath, sizeof(optClasspath), "-Djava.class.path=%s", hostJar);
-    // java.logging 模块不在镜像内（只有 java.base），类单独打
-    // logging.jar 随 bundle 分发；java.* 包只能由 bootstrap
-    // classloader 定义，必须走 bootclasspath append，放普通
-    // classpath 会抛 SecurityException: Prohibited package name
-    // （2026-12-19 模拟器 homeContent 实测，OkHttp TaskRunner）。
-    snprintf(optBootClasspath, sizeof(optBootClasspath),
-             "-Xbootclasspath/a:%s/logging.jar", javaHome);
+    // logging 和 Unsafe 使用 java.base 内部 API，需由 bootstrap 加载。
+    // 使用展开目录避免 ios-tools 在 bootstrap 阶段打开额外 ZIP 时崩溃。
+    snprintf(optModules, sizeof(optModules),
+             "--patch-module=java.base=%s/lib/csp-modules", javaHome);
     snprintf(optUserHome, sizeof(optUserHome), "-Duser.home=%s", workDir);
     snprintf(optTmp, sizeof(optTmp), "-Djava.io.tmpdir=%s/tmp", workDir);
     JavaVMOption options[] = {
-        {optHome, NULL}, {optClasspath, NULL}, {optBootClasspath, NULL},
+        {optHome, NULL}, {optClasspath, NULL}, {optModules, NULL},
+        {"--add-exports=java.base/java.util.logging=ALL-UNNAMED", NULL},
+        {"--add-opens=java.base/sun.misc=ALL-UNNAMED", NULL},
+        {"--add-opens=java.base/sun.reflect=ALL-UNNAMED", NULL},
         {optUserHome, NULL}, {optTmp, NULL},
         {"-Xms32m", NULL}, {"-Xmx256m", NULL}, {"-Xss2m", NULL},
         // Zero 纯解释：关分层编译。CodeCache 大小与点火无关
@@ -265,14 +270,17 @@ bool mm_jvm_start(const char *javaHome, const char *hostJar, const char *workDir
         return false;
     }
     jclass cls = (*env)->FindClass(env, "com/marcomovie/host/SpiderHost");
-    if (!cls) {
+    if (cls) {
+        g_hostClass = (jclass)(*env)->NewGlobalRef(env, cls);
+        (*env)->DeleteLocalRef(env, cls);
+    }
+    if (!g_hostClass) {
         char *e = exception_to_string(env);
         set_err(errBuf, errBufLen, e ? e : "SpiderHost class not found");
         free(e);
         pthread_mutex_unlock(&g_lock);
         return false;
     }
-    g_hostClass = (jclass)(*env)->NewGlobalRef(env, cls);
     pthread_mutex_unlock(&g_lock);
     return true;
 }
@@ -289,6 +297,9 @@ char *mm_jvm_call_host(const char *method, const char *arg1, const char *arg2,
             return NULL;
         }
         attached = true;
+    } else if (rc != JNI_OK || !env) {
+        set_err(errBuf, errBufLen, "GetEnv failed");
+        return NULL;
     }
     char *result = NULL;
     // 本地引用帧：单次调用内创建的 jstring/异常对象统一释放，
@@ -307,12 +318,14 @@ char *mm_jvm_call_host(const char *method, const char *arg1, const char *arg2,
             free(e);
         } else {
             jstring j1 = utf8_to_jstring(env, arg1 ? arg1 : "");
-            jstring j2 = utf8_to_jstring(env, arg2 ? arg2 : "");
-            jstring jr = (jstring)(*env)->CallStaticObjectMethod(env, g_hostClass, mid, j1, j2);
+            jstring j2 = j1 ? utf8_to_jstring(env, arg2 ? arg2 : "") : NULL;
+            jstring jr = j2 ? (jstring)(*env)->CallStaticObjectMethod(env, g_hostClass, mid, j1, j2) : NULL;
             if ((*env)->ExceptionCheck(env)) {
                 char *e = exception_to_string(env);
                 set_err(errBuf, errBufLen, e ? e : "Java exception");
                 free(e);
+            } else if (!j2) {
+                set_err(errBuf, errBufLen, "JNI 参数内存不足");
             } else {
                 result = jr ? jstring_to_utf8(env, jr) : strdup("");
             }

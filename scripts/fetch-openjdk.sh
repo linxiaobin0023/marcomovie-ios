@@ -10,6 +10,7 @@
 #       */Headers/jni.h 等                JNI 头文件（两切片相同）
 #   Vendor/OpenJDK/java_bundle-device/    java.home 形态：release + lib/modules
 #   Vendor/OpenJDK/java_bundle-simulator/   （jimage，仅 java.base 一个模块）
+#   Vendor/OpenJDK/{java.logging,jdk.unsupported}.jmod  OkHttp / Gson 所需的 JDK 27 类
 #   Vendor/OpenJDK/java.base-{device,simulator}/java.base/
 #                                         仅 --with-exploded 时下载的展开式
 #                                         java.base（7666 文件，见下方警告）
@@ -62,7 +63,7 @@ for arg in "$@"; do
   case "$arg" in
     --device-only) DEVICE_ONLY=1 ;;
     --with-exploded) WITH_EXPLODED=1 ;;
-    *) echo "未知参数：$arg（支持 --device-only / --with-exploded）" >&2; exit 2 ;;
+    *) echo "未知参数：${arg}（支持 --device-only / --with-exploded）" >&2; exit 2 ;;
   esac
 done
 if [ "$DEVICE_ONLY" = 1 ]; then
@@ -115,7 +116,7 @@ for entry in "${ASSETS[@]}"; do
     java.base-simulator.zip)   out="$DEST/java.base-simulator";   probe="$out/java.base/module-info.class" ;;
   esac
   if [ -f "$probe" ]; then
-    echo "已解包 $out，跳过"
+    echo "已解包 ${out}，跳过"
   else
     echo "解包 $file -> $out"
     mkdir -p "$out"
@@ -127,6 +128,30 @@ for entry in "${ASSETS[@]}"; do
     esac
   fi
 done
+
+# 本机编译 host 的 JDK 17 日志类依赖已移除的 SharedSecrets.getJavaAWTAccess。
+# iOS java.base 为 27。仅提取与其内部 API 匹配的日志和反射类，校验后缓存。
+LOGGING_SHA=991e30a3b4093befa52f976658387e7c7b0b771488330ff92669e813949c1276
+UNSUPPORTED_SHA=1b28d90d1ec1d97249632ae6285c9176a792040fbf8a33dc4a42cea46b8cd7af
+modules_match() {
+  [ -f "$1/java.logging.jmod" ] && [ "$(sha256_of "$1/java.logging.jmod")" = "$LOGGING_SHA" ] &&
+    [ -f "$1/jdk.unsupported.jmod" ] && [ "$(sha256_of "$1/jdk.unsupported.jmod")" = "$UNSUPPORTED_SHA" ]
+}
+if ! modules_match "$DEST"; then
+  TMP_DIR="$(mktemp -d "$DEST/.downloads/modules.XXXXXX")"
+  trap 'rm -rf "$TMP_DIR"' EXIT
+  echo "提取 OpenJDK 27.0.1.1 的 java.logging 和 jdk.unsupported 模块"
+  curl -fsSL --retry 2 -o "$TMP_DIR/jdk.tar.gz" \
+    https://download.java.net/java/GA/jdk27.0.1.1/c3a705caf5044be8aa0b09e62be69b20/4/GPL/openjdk-27.0.1.1_macos-aarch64_bin.tar.gz
+  if [ "$(sha256_of "$TMP_DIR/jdk.tar.gz")" != ba98a8271a715587b25048096380d6d8ccfb38fb2edcd005cd40feb7e60189cc ]; then
+    echo "OpenJDK 27 archive sha256 校验失败" >&2
+    exit 1
+  fi
+  tar -xzf "$TMP_DIR/jdk.tar.gz" -C "$TMP_DIR" ./jdk-27.0.1.1.jdk/Contents/Home/jmods/{java.logging,jdk.unsupported}.jmod
+  JMOD_DIR="$TMP_DIR/jdk-27.0.1.1.jdk/Contents/Home/jmods"
+  modules_match "$JMOD_DIR" || { echo "OpenJDK jmod 校验失败" >&2; exit 1; }
+  mv "$JMOD_DIR/"*.jmod "$DEST/"
+fi
 
 echo "完成："
 du -sh "$DEST/OpenJDK.xcframework" "$DEST"/java_bundle-* 2>/dev/null || true

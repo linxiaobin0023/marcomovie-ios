@@ -17,30 +17,27 @@ import Foundation
 /// 资源布局（scripts/csp-xcode-postbuild.sh 安装，java.home = App 根）：
 ///   <App>.app/lib/modules + release  ← Vendor/OpenJDK/java_bundle-<平台>
 ///   <App>.app/host.jar               ← build/host.jar
-/// HotSpot boot path 按可执行文件相对路径探测 lib/modules，
-/// java.home 子目录布局会 Failed setting boot class path（模拟器实测）。
+/// HotSpot 自身探测 lib/lib/modules，Java 类库按 java.home 读取 lib/modules。
 final class NativeJvmRuntime: JvmRuntime {
-    private let queue = DispatchQueue(label: "app.marcomovie.csp.jvm")
+    static let shared = NativeJvmRuntime()
+    private init() {}
+
+    // CspWorker 串行执行 JNI。配置状态还可由自测从队列外读取。
     private let startLock = NSLock()
     private var configured = false
-    private var workDir: URL?
 
     var isStarted: Bool {
-        #if MM_CSP_JVM
-        return mm_jvm_is_started()
-        #else
-        return false
-        #endif
+        startLock.withLock { configured }
     }
 
     func start(javaHome: URL, hostJar: URL, workDir: URL) throws {
         #if MM_CSP_JVM
         startLock.lock()
         defer { startLock.unlock() }
-        if isStarted && configured { return }
+        if configured { return }
         try FileManager.default.createDirectory(
             at: workDir.appendingPathComponent("tmp"), withIntermediateDirectories: true)
-        if !isStarted {
+        if !mm_jvm_is_started() {
             var err = [CChar](repeating: 0, count: 2048)
             let ok = mm_jvm_start(javaHome.path, hostJar.path, workDir.path, &err, Int32(err.count))
             guard ok else {
@@ -48,13 +45,8 @@ final class NativeJvmRuntime: JvmRuntime {
             }
             AppLogger.shared.log("CSP", "JVM 点火成功 java.home=\(javaHome.path)")
         }
-        self.workDir = workDir
-        if !configured {
-            // configure 必须在点火后、任何 Spider 调用前执行一次：
-            // 设置沙盒 workDir（Prefers/Path/Environment 落盘根）与 androidId 指纹。
-            _ = try rawCallHost("configure", workDir.path, Self.androidId())
-            configured = true
-        }
+        _ = try rawCallHost("configure", workDir.path, Self.androidId())
+        configured = true
         #else
         throw EngineError.notImplemented(
             kind: .cspJar,
@@ -65,20 +57,18 @@ final class NativeJvmRuntime: JvmRuntime {
     /// 确保 JVM 已点火并 configure：从 bundle 取 java.home 与 host.jar，
     /// workDir 为沙盒 Application Support/csp。
     func ensureStarted() throws {
-        if isStarted && configured { return }
+        if isStarted { return }
         guard let resource = Bundle.main.resourceURL else {
             throw EngineError.parse("bundle resourceURL 为空")
         }
         let javaHome = resource
         let hostJar = resource.appendingPathComponent("host.jar")
         #if MM_CSP_JVM
-        guard FileManager.default.fileExists(
-            atPath: javaHome.appendingPathComponent("lib/modules").path) else {
-            throw EngineError.parse(
-                "bundle 内缺 lib/modules（csp-xcode-postbuild 未安装 java_bundle？）")
-        }
-        guard FileManager.default.fileExists(atPath: hostJar.path) else {
-            throw EngineError.parse("bundle 内缺 host.jar（先跑 scripts/build-host-jar.sh）")
+        for path in ["lib/lib/modules", "lib/modules", "host.jar", "conf/security/java.security",
+                     "lib/csp-modules/java/util/logging/Logger.class", "lib/csp-modules/sun/misc/Unsafe.class"] {
+            guard FileManager.default.fileExists(atPath: javaHome.appendingPathComponent(path).path) else {
+                throw EngineError.parse("CSP 运行时缺少 \(path)，请检查构建资源")
+            }
         }
         #endif
         let support = try FileManager.default.url(
@@ -96,17 +86,15 @@ final class NativeJvmRuntime: JvmRuntime {
     // MARK: - SpiderHost 调用
 
     /// 不经 ensureStarted 的原始调用（configure 阶段用，避免递归）。
-    /// 调用方须保证 JVM 已点火；内部走串行队列。
+    /// 调用方须保证 JVM 已点火，并由 CspWorker 串行执行。
     private func rawCallHost(_ method: String, _ arg1: String, _ arg2: String) throws -> String {
         #if MM_CSP_JVM
-        return try queue.sync {
-            var err = [CChar](repeating: 0, count: 8192)
-            guard let raw = mm_jvm_call_host(method, arg1, arg2, &err, Int32(err.count)) else {
-                throw EngineError.parse("CSP 调用 \(method) 失败：\(String(cString: err))")
-            }
-            defer { free(raw) }
-            return String(cString: raw)
+        var err = [CChar](repeating: 0, count: 8192)
+        guard let raw = mm_jvm_call_host(method, arg1, arg2, &err, Int32(err.count)) else {
+            throw EngineError.parse("CSP 调用 \(method) 失败：\(String(cString: err))")
         }
+        defer { free(raw) }
+        return String(cString: raw)
         #else
         throw EngineError.notImplemented(kind: .cspJar, integrationPath: "MM_CSP_JVM 未开启")
         #endif
@@ -117,14 +105,7 @@ final class NativeJvmRuntime: JvmRuntime {
         return try rawCallHost(method, arg1, arg2)
     }
 
-    func convertDex(jarFile: URL, dexEntries: [String], outputJar: URL) throws {
-        _ = try convertDexReturningStats(
-            jarFile: jarFile, dexEntries: dexEntries, outputJar: outputJar)
-    }
-
-    /// 同 convertDex，额外返回 SpiderHost 的 JSON 统计字符串（自测/日志用）。
-    func convertDexReturningStats(
-        jarFile: URL, dexEntries: [String], outputJar: URL) throws -> String {
+    func convertDex(jarFile: URL, dexEntries: [String], outputJar: URL) throws -> String {
         // 契约：convertDex(spiderJarPath, {"output":…, "dexEntries":[…]})
         let payload = Self.convertDexPayload(output: outputJar.path, dexEntries: dexEntries)
         return try callHost("convertDex", jarFile.path, payload)
@@ -145,12 +126,30 @@ final class NativeJvmRuntime: JvmRuntime {
     }
 
     func destroySpider(handle: String) {
-        _ = try? callHost("destroySpider", handle, "")
+        do {
+            _ = try callHost("destroySpider", handle, "")
+        } catch {
+            AppLogger.shared.log("CSP", "释放实例失败：\(error.localizedDescription)")
+        }
     }
 
     func missingClassReport() -> [String] {
-        guard let text = try? callHost("missingClassReport", "", "") else { return [] }
-        return Self.parseMissingClassReport(text)
+        guard isStarted else { return [] }
+        do {
+            return Self.parseMissingClassReport(try rawCallHost("missingClassReport", "", ""))
+        } catch {
+            return ["缺失统计读取失败：\(error.localizedDescription)"]
+        }
+    }
+
+    func missingClassReportWithTimeout() async -> [String] {
+        do {
+            return try await CspWorker.run(timeout: 3, stage: "缺失统计") {
+                self.missingClassReport()
+            }
+        } catch {
+            return [error.localizedDescription]
+        }
     }
 
     // MARK: - payload 构造（纯函数，单测覆盖契约形状）

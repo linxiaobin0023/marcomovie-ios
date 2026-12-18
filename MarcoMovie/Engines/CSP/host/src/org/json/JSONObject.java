@@ -149,9 +149,7 @@ public class JSONObject {
     }
 
     public String getString(String name) throws JSONException {
-        Object v = get(name);
-        if (v instanceof String) return (String) v;
-        throw typeError(name, v, "String");
+        return String.valueOf(get(name));
     }
 
     public JSONArray getJSONArray(String name) throws JSONException {

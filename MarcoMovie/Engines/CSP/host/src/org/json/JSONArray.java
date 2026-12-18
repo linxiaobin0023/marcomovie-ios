@@ -110,9 +110,7 @@ public class JSONArray {
     }
 
     public String getString(int index) throws JSONException {
-        Object v = get(index);
-        if (v instanceof String) return (String) v;
-        throw JSONObject.typeError(String.valueOf(index), v, "String");
+        return String.valueOf(get(index));
     }
 
     public JSONArray getJSONArray(int index) throws JSONException {

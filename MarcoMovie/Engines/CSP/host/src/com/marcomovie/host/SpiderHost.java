@@ -8,11 +8,14 @@ import com.googlecode.d2j.dex.Dex2jar;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import org.objectweb.asm.ClassReader;
+import org.objectweb.asm.ClassVisitor;
 import org.objectweb.asm.ClassWriter;
+import org.objectweb.asm.Opcodes;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.net.URL;
 import java.net.URLClassLoader;
@@ -69,7 +72,7 @@ import java.util.zip.ZipEntry;
  * 线程安全，但不保证插件方法并发安全。
  * 隔离：一个 converted.jar 一个 URLClassLoader（父=host loader，
  * 能看到 android.* / org.json / okhttp3 垫片），同 jar 多源共享 loader、
- * 每源一个 Spider 实例；loader 不主动关闭（源删除后靠 GC，JVM 永不销毁）。
+ * 每源一个 Spider 实例；最后一个句柄销毁时关闭 loader，JVM 永不销毁。
  */
 public final class SpiderHost {
 
@@ -80,19 +83,27 @@ public final class SpiderHost {
     private static final class SpiderEntry {
         final Spider spider;
         final String className;
-        final String jarPath;
+        final TrackingClassLoader loader;
 
-        SpiderEntry(Spider spider, String className, String jarPath) {
+        SpiderEntry(Spider spider, String className, TrackingClassLoader loader) {
             this.spider = spider;
             this.className = className;
-            this.jarPath = jarPath;
+            this.loader = loader;
         }
     }
 
     /** 记录缺失类的插件 loader（父=host loader）。 */
     private static final class TrackingClassLoader extends URLClassLoader {
-        TrackingClassLoader(URL[] urls, ClassLoader parent) {
-            super(urls, parent);
+        final String jarPath;
+
+        TrackingClassLoader(String jarPath) throws IOException {
+            super(new URL[] {new File(jarPath).toURI().toURL()}, SpiderHost.class.getClassLoader());
+            this.jarPath = jarPath;
+        }
+
+        Class<?> optionalInit() throws ClassNotFoundException {
+            // 宿主主动探查可选入口，不计入插件缺失类统计；其依赖仍走下方跟踪。
+            return super.loadClass("com.github.catvod.spider.Init", false);
         }
 
         @Override protected Class<?> loadClass(String name, boolean resolve)
@@ -108,11 +119,7 @@ public final class SpiderHost {
 
     private static final ConcurrentHashMap<String, SpiderEntry> SPIDERS =
             new ConcurrentHashMap<String, SpiderEntry>();
-    private static final ConcurrentHashMap<String, TrackingClassLoader> LOADERS =
-            new ConcurrentHashMap<String, TrackingClassLoader>();
-    /** 已调用过插件 Init.init 的 jar（每 jar 一次）。 */
-    private static final Set<String> INITED_JARS =
-            Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
+    private static final Map<String, TrackingClassLoader> LOADERS = new HashMap<>();
     private static final ConcurrentHashMap<String, AtomicInteger> MISSING =
             new ConcurrentHashMap<String, AtomicInteger>();
     private static final AtomicLong HANDLE_SEQ = new AtomicLong(0);
@@ -135,7 +142,8 @@ public final class SpiderHost {
         return "ok";
     }
 
-    public static String createSpider(String convertedJar, String payload) {
+    public static synchronized String createSpider(String convertedJar, String payload) {
+        TrackingClassLoader loader = null;
         try {
             String className;
             String ext = "";
@@ -161,13 +169,11 @@ public final class SpiderHost {
                         "createSpider: converted jar 不存在: " + convertedJar);
             }
             String jarKey = jarFile.getCanonicalPath();
-            TrackingClassLoader loader = LOADERS.get(jarKey);
-            if (loader == null) {
-                TrackingClassLoader created = new TrackingClassLoader(
-                        new URL[] {jarFile.toURI().toURL()},
-                        SpiderHost.class.getClassLoader());
-                TrackingClassLoader raced = LOADERS.putIfAbsent(jarKey, created);
-                loader = raced != null ? raced : created;
+            loader = LOADERS.get(jarKey);
+            boolean firstUse = loader == null;
+            if (firstUse) {
+                loader = new TrackingClassLoader(jarKey);
+                LOADERS.put(jarKey, loader);
             }
             Class<?> clazz = Class.forName(className, true, loader);
             Object instance = clazz.getDeclaredConstructor().newInstance();
@@ -186,13 +192,27 @@ public final class SpiderHost {
             HostContext context = new HostContext(spiderWorkDir,
                     assets.isDirectory() ? assets : null, loader);
             HostApplication application = new HostApplication(context);
-            initPlugin(loader, jarKey, application);
+            if (firstUse) initPlugin(loader, application);
             spider.init(application, ext == null ? "" : ext);
             String handle = "spider-" + HANDLE_SEQ.incrementAndGet();
-            SPIDERS.put(handle, new SpiderEntry(spider, className, jarKey));
+            SPIDERS.put(handle, new SpiderEntry(spider, className, loader));
             return handle;
         } catch (Throwable t) {
+            if (loader != null) closeIfUnused(loader);
             throw wrap("createSpider", t);
+        }
+    }
+
+    // create / destroy 持同一把锁，直接以存活句柄为准，避免维护第二份引用计数。
+    private static void closeIfUnused(TrackingClassLoader loader) {
+        for (SpiderEntry entry : SPIDERS.values()) {
+            if (entry.loader == loader) return;
+        }
+        LOADERS.remove(loader.jarPath);
+        try {
+            loader.close();
+        } catch (IOException e) {
+            System.err.println("W/SpiderHost: 关闭插件 jar 失败: " + e);
         }
     }
 
@@ -203,23 +223,20 @@ public final class SpiderHost {
      * TVBox 宿主同样在加载 jar 时调它。每 jar 只调一次，失败只记录不阻断
      * 建源（无 Init 的 jar 或 init 内部降级失败时 Spider 可能仍可用）。
      */
-    private static void initPlugin(ClassLoader loader, String jarKey,
-                                   HostApplication application) {
-        if (!INITED_JARS.add(jarKey)) return;
+    private static void initPlugin(TrackingClassLoader loader, HostApplication application) {
         try {
-            Class<?> initClass = Class.forName(
-                    "com.github.catvod.spider.Init", true, loader);
+            Class<?> initClass = loader.optionalInit();
             java.lang.reflect.Method init = initClass.getMethod(
                     "init", android.content.Context.class);
             init.invoke(null, application);
-            System.err.println("I/SpiderHost: Init.init ok jar=" + jarKey);
+            System.err.println("I/SpiderHost: Init.init ok jar=" + loader.jarPath);
         } catch (ClassNotFoundException | NoSuchMethodException e) {
             // 无 Init 的 jar：正常路径，不记缺失统计
         } catch (Throwable t) {
             Throwable cause = t instanceof java.lang.reflect.InvocationTargetException
                     && t.getCause() != null ? t.getCause() : t;
             recordLinkage(cause);
-            System.err.println("W/SpiderHost: Init.init 失败 jar=" + jarKey
+            System.err.println("W/SpiderHost: Init.init 失败 jar=" + loader.jarPath
                     + ": " + cause);
         }
     }
@@ -292,7 +309,7 @@ public final class SpiderHost {
         return list;
     }
 
-    public static String destroySpider(String handle, String arg2) {
+    public static synchronized String destroySpider(String handle, String arg2) {
         SpiderEntry entry = SPIDERS.remove(handle);
         if (entry != null) {
             try {
@@ -301,6 +318,8 @@ public final class SpiderHost {
                 recordLinkage(t);
                 System.err.println("W/SpiderHost: destroy 异常 "
                         + entry.className + ": " + t);
+            } finally {
+                closeIfUnused(entry.loader);
             }
         }
         return "ok";
@@ -378,7 +397,7 @@ public final class SpiderHost {
                         File tmpJar = File.createTempFile(
                                 "mm-dex2jar-", ".jar", parent);
                         try {
-                            Dex2jar.from(dexBytes).to(tmpJar.toPath());
+                            Dex2jar.from(new CompatibleDexReader(dexBytes)).to(tmpJar.toPath());
                             dexCount++;
                             JarFile converted = new JarFile(tmpJar);
                             try {
@@ -468,7 +487,19 @@ public final class SpiderHost {
                 }
             }
         };
-        reader.accept(writer, ClassReader.EXPAND_FRAMES);
+        // 部分 DEX 035 已含接口默认方法。dex2jar 按版本写成 Java 6，
+        // JVM 会将带代码的接口桥接方法拒为非法修饰符。
+        ClassVisitor visitor = writer;
+        if ((reader.getAccess() & Opcodes.ACC_INTERFACE) != 0) {
+            visitor = new ClassVisitor(Opcodes.ASM9, writer) {
+                @Override public void visit(int version, int access, String name, String signature,
+                                            String superName, String[] interfaces) {
+                    super.visit(Math.max(version, Opcodes.V1_8), access, name, signature,
+                            superName, interfaces);
+                }
+            };
+        }
+        reader.accept(visitor, ClassReader.EXPAND_FRAMES);
         return writer.toByteArray();
     }
 
@@ -521,12 +552,13 @@ public final class SpiderHost {
     private static void recordLinkage(Throwable t) {
         Throwable current = t;
         while (current != null) {
-            if (current instanceof NoClassDefFoundError) {
+            // ClassNotFoundException 在 loader 中已记录（含插件自行捕获的探针）。
+            // JVM 将它包成 NoClassDefFoundError 时仍是同一次查找。
+            if (current instanceof NoClassDefFoundError
+                    && !(current.getCause() instanceof ClassNotFoundException)) {
                 String msg = current.getMessage();
                 recordMissing("class",
                         msg == null ? "?" : msg.replace('/', '.'));
-            } else if (current instanceof ClassNotFoundException) {
-                recordMissing("class", current.getMessage());
             } else if (current instanceof NoSuchMethodError) {
                 recordMissing("method", current.getMessage());
             } else if (current instanceof NoSuchFieldError) {

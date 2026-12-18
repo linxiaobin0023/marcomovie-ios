@@ -1,13 +1,27 @@
 #!/bin/bash
-# MarcoMovie 本地 Mac 构建（VM 侧运行）：rsync 代码到用户 Mac，远程跑
-# scripts/ci-build.sh（构建+单测+配置自测）。
+# MarcoMovie 本地 Mac 构建。Mac 本机在当前目录执行，VM 通过 rsync/SSH 远程运行。
+# MM_LOCAL_BUILD=1 强制使用当前目录，=0 强制通过 SSH（Mac 可用此方式指定另一台 Mac）。
 # 用法: bash scripts/mac-build.sh [--sim-tests] [--pull-ipa]
 #   默认只打真机 IPA、不跑模拟器（防弹窗），且不把 IPA 拉回 VM
 #   （经 Tailscale 代理拉 23MB 极慢）；--sim-tests 开单测+配置自测；
 #   --pull-ipa 才把 IPA 拉回 build/MarcoMovie.ipa。
 # 前置: Mac 已开远程登录、Tailscale 已连、公钥已加入 authorized_keys。
 set -uo pipefail
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/.." || exit 1
+SIM_TESTS=0
+PULL_IPA=0
+for arg in "$@"; do
+  case "$arg" in
+    --sim-tests) SIM_TESTS=1 ;;
+    --pull-ipa) PULL_IPA=1 ;;
+    *) echo "unknown arg: $arg (支持 --sim-tests --pull-ipa)" >&2; exit 2 ;;
+  esac
+done
+if [ "${MM_LOCAL_BUILD:-}" = 1 ] || { [ -z "${MM_LOCAL_BUILD:-}" ] && [ "$(uname -s)" = Darwin ]; }; then
+  export PATH="$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+  export MM_SIM_TESTS=$SIM_TESTS
+  exec bash scripts/ci-build.sh
+fi
 T0=$(date +%s)
 MAC_USER="${MM_MAC_USER:-bing}"
 MAC_HOST="${MM_MAC_HOST:-100.127.206.37}"
@@ -22,15 +36,6 @@ exec ssh -o IdentitiesOnly=yes -i "$HOME/.ssh/id_ed25519" -o StrictHostKeyChecki
 EOF
 chmod +x "$SSH_WRAPPER"
 trap 'rm -f "$SSH_WRAPPER"' EXIT
-SIM_TESTS=0
-PULL_IPA=0
-for arg in "$@"; do
-  case "$arg" in
-    --sim-tests) SIM_TESTS=1 ;;
-    --pull-ipa) PULL_IPA=1 ;;
-    *) echo "unknown arg: $arg (支持 --sim-tests --pull-ipa)" >&2; exit 2 ;;
-  esac
-done
 
 echo "== rsync -> $MAC_USER@$MAC_HOST:~/$REMOTE_DIR =="
 rsync -az --delete \
