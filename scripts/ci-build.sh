@@ -120,6 +120,18 @@ for s in r["results"]:
     if s.get("message"):
         line += f" error={s['message'][:300]}"
     print(line)
+# 同时发 GitHub annotation（公开 API 可读，无需登录看日志）
+def esc(t):
+    return str(t).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+parts = [f"total={r['totalSites']} tested={r['tested']} ok={r['ok']} failed={r['failed']} skipped={r['skipped']}"]
+if r.get("importError"):
+    parts.append("importError=" + str(r["importError"])[:500])
+for s in r["results"]:
+    if s["status"] in ("failed", "error", "timeout"):
+        parts.append(f"FAIL {s['name']} [{s['engine']}] {str(s.get('message') or '')[:200]}")
+    elif s["status"] == "ok":
+        parts.append(f"OK {s['name']} items={s.get('itemCount')}")
+print("::notice title=CONFIGTEST::" + esc(" | ".join(parts)[:3000]))
 PYEOF
       else
         echo "CONFIGTEST no report file (app crash or launch arg not received?)"
