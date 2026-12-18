@@ -342,15 +342,60 @@ final class JSScriptCache {
 //     每模块包进 IIFE，导出收集为对象，import 语句替换为绑定声明；
 //   - 支持 import {a, b as c} / import def / import def, {a} /
 //     import * as ns / import 'x' / export default / export 声明 /
-//     export {a, b as c}；
+//     export {a, b as c} / 再导出 export {a} from 'x'、export * as ns
+//     from 'x'、export * from 'x'；行中形态（压缩单行脚本的
+//     `;export{...}`、`}export{...}`）同样转译；
 //   - 顶层 await 由运行时 async IIFE 包裹承接（见 JSRuntime）。
-// 边界：不支持动态 import()、export * from、裸模块名（'crypto' 等非 URL 路径报错）、
+// 边界：不支持动态 import()、import 断言（with {type:...}）、
+// 裸模块名（'crypto' 等非 URL 路径报错）、
 // re-export 链的活绑定语义（值拷贝，spider 场景够用）、
-// 字符串/注释里的 import 字样可能误匹配（要求行首 import，降低概率）。
+// 字符串/注释里恰好写成合法 import/export 语句形态的可能误匹配
+// （语句边界 + 合法形态双重约束降低概率）。
 enum JSModuleBundler {
 
-    private static let importRegex = try! NSRegularExpression(
-        pattern: #"(?m)^[ \t]*import\s+(?:([^'";]+?)\s+from\s+)?['"]([^'"]+)['"]\s*;?"#)
+    // 语句边界：行首 / 分号 / 右花括号 / 换行。压缩单行脚本（cat.js 类依赖）
+    // 的 import/export 出现在行中（`;export{...}`、`}export{...}`），
+    // 只锚行首会漏转译 -> SyntaxError: Unexpected keyword 'export'。
+    // 前置边界 + 后接合法形态双重约束，避免误伤对象键 export: / 动态
+    // import() / import.meta；字符串/注释里恰好写成合法语句形态的仍可能
+    // 误匹配（已知边界）。捕获组 1 恒为边界前缀，替换时原样保留。
+    private static let boundary = #"(^|[;}\r\n])[ \t]*"#
+    private static let identifier = #"[A-Za-z_$][\w$]*"#
+
+    /// 组 2 = import 子句（副作用 import 时缺省），组 3 = 路径。
+    private static let importRegex = try! NSRegularExpression(pattern:
+        boundary + #"import[ \t]*(?:(\*[ \t]*as[ \t]+"# + identifier
+        + #"|\{[^}]*\}|"# + identifier
+        + #"(?:[ \t]*,[ \t]*(?:\{[^}]*\}|\*[ \t]*as[ \t]+"# + identifier
+        + #"))?)[ \t]*from[ \t]*)?['"]([^'"]+)['"][ \t]*;?"#)
+
+    /// export { a, b as c } from 'p'：组 2 = 名单，组 3 = 路径。
+    private static let reexportListRegex = try! NSRegularExpression(pattern:
+        boundary + #"export[ \t]*\{([^}]*)\}[ \t]*from[ \t]*['"]([^'"]+)['"][ \t]*;?"#)
+    /// export * as ns from 'p'：组 2 = 名字，组 3 = 路径。
+    private static let reexportStarAsRegex = try! NSRegularExpression(pattern:
+        boundary + #"export[ \t]*\*[ \t]*as[ \t]+("# + identifier
+        + #")[ \t]+from[ \t]*['"]([^'"]+)['"][ \t]*;?"#)
+    /// export * from 'p'：组 2 = 路径。
+    private static let reexportStarRegex = try! NSRegularExpression(pattern:
+        boundary + #"export[ \t]*\*[ \t]*from[ \t]*['"]([^'"]+)['"][ \t]*;?"#)
+
+    /// export { a, b as c };（不含 from，再导出已在 rewriteReExports 处理）：组 2 = 名单。
+    private static let exportListRegex = try! NSRegularExpression(pattern:
+        boundary + #"export[ \t]*\{([^}]*)\}(?![ \t]*from[ \t]*['"])[ \t]*;?"#)
+    /// export default function/class NAME：组 2 = 缩进，组 3 = 声明，组 4 = 名字。
+    private static let exportDefaultNamedRegex = try! NSRegularExpression(pattern:
+        #"(^|[;}\r\n])([ \t]*)export[ \t]+default[ \t]+((?:async[ \t]+)?(?:function(?:[ \t]*\*[ \t]*|[ \t]+)|class[ \t]+)("#
+        + identifier + #"))"#)
+    /// export default <表达式>：组 2 = 缩进。
+    private static let exportDefaultExprRegex = try! NSRegularExpression(pattern:
+        #"(^|[;}\r\n])([ \t]*)export[ \t]+default(?=[ \t\r\n(\[{+\-!~'"`0-9A-Za-z_$])"#)
+    /// export 声明：组 2 = 声明名。
+    private static let exportDeclRegex = try! NSRegularExpression(pattern:
+        boundary + #"export[ \t]+(?:async[ \t]+)?(?:function(?:[ \t]*\*[ \t]*|[ \t]+)|class[ \t]+|const[ \t]+|let[ \t]+|var[ \t]+)("#
+        + identifier + #")"#)
+    private static let exportStripRegex = try! NSRegularExpression(pattern:
+        boundary + #"export[ \t]+(?=(?:async[ \t]+)?(?:function|class|const|let|var)\b)"#)
 
     static func bundle(source: JSScriptSource, loader: @escaping JSModuleLoader) async throws -> String {
         var state = State(loader: loader)
@@ -362,33 +407,37 @@ enum JSModuleBundler {
         let loader: JSModuleLoader
         var moduleVars: [String: String] = [:]   // URL -> 模块变量名（去重）
         var counter = 0
+        var reexportCounter = 0
 
         mutating func process(code: String, baseURL: URL?, isEntry: Bool, depth: Int) async throws -> String {
             guard depth <= 8 else {
                 throw EngineError.parse("JS import 嵌套过深（>8 层），疑似循环依赖")
             }
-            var text = code
-            // 逐个处理 import（每次替换后重新扫描，避免 range 失效）。
-            while let match = JSModuleBundler.importRegex.firstMatch(
-                in: text, range: NSRange(text.startIndex..., in: text)),
+            let rewritten = rewriteReExports(code)
+            var text = rewritten.text
+            // 逐个处理 import；扫描跳过刚插入的依赖体（已递归处理），
+            // 避免依赖体字符串里的 import 字样被二次匹配。
+            var scanOffset = 0
+            while let match = firstMatch(JSModuleBundler.importRegex, in: text, from: scanOffset),
                   let fullRange = Range(match.range, in: text),
-                  let pathRange = Range(match.range(at: 2), in: text) {
-                let clause = match.range(at: 1).location != NSNotFound
-                    ? Range(match.range(at: 1), in: text).map { String(text[$0]) } : nil
+                  let pathRange = Range(match.range(at: 3), in: text) {
+                let prefix = Range(match.range(at: 1), in: text).map { String(text[$0]) } ?? ""
+                let clause = match.range(at: 2).location != NSNotFound
+                    ? Range(match.range(at: 2), in: text).map { String(text[$0]) } : nil
                 let path = String(text[pathRange])
+                let matchStart = text.distance(from: text.startIndex, to: fullRange.lowerBound)
                 guard let resolved = resolve(path: path, baseURL: baseURL) else {
                     throw EngineError.parse("JS import 路径无法解析：\(path)（仅支持相对/绝对 URL）")
                 }
-                let moduleVar: String
+                let replacement: String
                 if let existing = moduleVars[resolved.absoluteString] {
-                    moduleVar = existing
-                    text.replaceSubrange(fullRange, with: bindings(clause: clause, moduleVar: moduleVar))
+                    replacement = prefix + bindings(clause: clause, moduleVar: existing)
                 } else {
                     guard moduleVars.count < 32 else {
                         throw EngineError.parse("JS import 模块过多（>32），疑似异常脚本")
                     }
                     counter += 1
-                    moduleVar = "__mm_mod\(counter)"
+                    let moduleVar = "__mm_mod\(counter)"
                     moduleVars[resolved.absoluteString] = moduleVar
                     let depCode: String
                     do {
@@ -398,10 +447,87 @@ enum JSModuleBundler {
                     }
                     let depBody = try await process(code: depCode, baseURL: resolved, isEntry: false, depth: depth + 1)
                     let wrapped = "var \(moduleVar) = (function() {\n\(depBody)\n})();\n"
-                    text.replaceSubrange(fullRange, with: wrapped + bindings(clause: clause, moduleVar: moduleVar))
+                    replacement = prefix + wrapped + bindings(clause: clause, moduleVar: moduleVar)
                 }
+                text.replaceSubrange(fullRange, with: replacement)
+                scanOffset = matchStart + replacement.count
             }
-            return transformExports(text, isEntry: isEntry)
+            return transformExports(text, isEntry: isEntry, starVars: rewritten.starVars)
+        }
+
+        private func firstMatch(_ regex: NSRegularExpression, in text: String, from offset: Int) -> NSTextCheckingResult? {
+            guard offset <= text.count else { return nil }
+            let start = text.index(text.startIndex, offsetBy: offset)
+            return regex.firstMatch(in: text, range: NSRange(start..<text.endIndex, in: text))
+        }
+
+        /// 再导出改写为 import + export 列表，复用 import 内联与导出收集；
+        /// export * 无静态名单，记录星变量名，transformExports 时运行时合并。
+        private mutating func rewriteReExports(_ code: String) -> (text: String, starVars: [String]) {
+            var text = code
+            var starVars: [String] = []
+
+            // export { a, b as c, default as d } from 'p'
+            var scanOffset = 0
+            while let match = firstMatch(JSModuleBundler.reexportListRegex, in: text, from: scanOffset),
+                  let full = Range(match.range, in: text),
+                  let inner = Range(match.range(at: 2), in: text),
+                  let pathRange = Range(match.range(at: 3), in: text) {
+                let matchStart = text.distance(from: text.startIndex, to: full.lowerBound)
+                guard let items = parseNameList(String(text[inner])), !items.isEmpty else {
+                    scanOffset = matchStart + max(1, text.distance(from: full.lowerBound, to: full.upperBound))
+                    continue
+                }
+                let prefix = Range(match.range(at: 1), in: text).map { String(text[$0]) } ?? ""
+                let path = String(text[pathRange])
+                var importItems: [String] = []
+                var exportItems: [String] = []
+                for item in items {
+                    reexportCounter += 1
+                    let temp = "__mm_reexport\(reexportCounter)"
+                    importItems.append("\(item.local) as \(temp)")
+                    exportItems.append("\(temp) as \(item.name)")
+                }
+                let replacement = prefix
+                    + "import {\(importItems.joined(separator: ", "))} from '\(path)';"
+                    + "export {\(exportItems.joined(separator: ", "))};"
+                text.replaceSubrange(full, with: replacement)
+                scanOffset = matchStart + replacement.count
+            }
+
+            // export * as ns from 'p'
+            scanOffset = 0
+            while let match = firstMatch(JSModuleBundler.reexportStarAsRegex, in: text, from: scanOffset),
+                  let full = Range(match.range, in: text),
+                  let nameRange = Range(match.range(at: 2), in: text),
+                  let pathRange = Range(match.range(at: 3), in: text) {
+                let matchStart = text.distance(from: text.startIndex, to: full.lowerBound)
+                let prefix = Range(match.range(at: 1), in: text).map { String(text[$0]) } ?? ""
+                reexportCounter += 1
+                let temp = "__mm_reexport\(reexportCounter)"
+                let replacement = prefix
+                    + "import * as \(temp) from '\(String(text[pathRange]))';"
+                    + "export {\(temp) as \(String(text[nameRange]))};"
+                text.replaceSubrange(full, with: replacement)
+                scanOffset = matchStart + replacement.count
+            }
+
+            // export * from 'p'
+            scanOffset = 0
+            while let match = firstMatch(JSModuleBundler.reexportStarRegex, in: text, from: scanOffset),
+                  let full = Range(match.range, in: text),
+                  let pathRange = Range(match.range(at: 2), in: text) {
+                let matchStart = text.distance(from: text.startIndex, to: full.lowerBound)
+                let prefix = Range(match.range(at: 1), in: text).map { String(text[$0]) } ?? ""
+                reexportCounter += 1
+                let temp = "__mm_star\(reexportCounter)"
+                starVars.append(temp)
+                let replacement = prefix + "import * as \(temp) from '\(String(text[pathRange]))';"
+                text.replaceSubrange(full, with: replacement)
+                scanOffset = matchStart + replacement.count
+            }
+
+            return (text, starVars)
         }
 
         private func resolve(path: String, baseURL: URL?) -> URL? {
@@ -413,104 +539,136 @@ enum JSModuleBundler {
             return URL(string: path, relativeTo: baseURL)?.absoluteURL
         }
 
+        /// 解析花括号名单：a, b as c。非法形态返回 nil（调用方不转译）。
+        private func parseNameList(_ inner: String) -> [(local: String, name: String)]? {
+            var result: [(local: String, name: String)] = []
+            for rawItem in inner.split(separator: ",", omittingEmptySubsequences: false) {
+                let tokens = rawItem.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+                if tokens.isEmpty { continue }   // 空列表 / 尾随逗号
+                if tokens.count == 1, isIdentifier(tokens[0]) {
+                    result.append((tokens[0], tokens[0]))
+                } else if tokens.count == 3, tokens[1] == "as",
+                          isIdentifier(tokens[0]), isIdentifier(tokens[2]) {
+                    result.append((tokens[0], tokens[2]))
+                } else {
+                    return nil
+                }
+            }
+            return result
+        }
+
+        private func isIdentifier(_ value: String) -> Bool {
+            guard let first = value.first,
+                  first.isLetter || first == "_" || first == "$" else { return false }
+            return value.allSatisfy { $0.isLetter || $0.isNumber || $0 == "_" || $0 == "$" }
+        }
+
         /// import 子句 -> 绑定声明。
         private func bindings(clause: String?, moduleVar: String) -> String {
             guard let clause else { return "" }   // 副作用 import
             var result: [String] = []
-            var rest = clause.trimmingCharacters(in: .whitespaces)
-            if rest.hasPrefix("*") {
-                // import * as ns
-                if let name = rest.split(separator: " ").last {
-                    result.append("var \(name) = \(moduleVar);")
-                }
-                return result.joined(separator: "\n")
-            }
+            var rest = clause.trimmingCharacters(in: .whitespacesAndNewlines)
             if let braceStart = rest.firstIndex(of: "{"),
                let braceEnd = rest.lastIndex(of: "}") {
-                let named = rest[rest.index(after: braceStart)..<braceEnd]
-                for item in named.split(separator: ",") {
-                    let parts = item.trimmingCharacters(in: .whitespaces)
-                        .split(separator: " ").map(String.init)
-                    if parts.count == 3, parts[1] == "as" {
-                        result.append("var \(parts[2]) = \(moduleVar).\(parts[0]);")
-                    } else if parts.count == 1, !parts[0].isEmpty {
-                        result.append("var \(parts[0]) = \(moduleVar).\(parts[0]);")
-                    }
+                let inner = String(rest[rest.index(after: braceStart)..<braceEnd])
+                for item in parseNameList(inner) ?? [] {
+                    result.append("var \(item.name) = \(moduleVar).\(item.local);")
                 }
-                rest = String(rest[..<braceStart]).trimmingCharacters(in: CharacterSet(charactersIn: " ,"))
+                rest = (String(rest[..<braceStart]) + String(rest[rest.index(after: braceEnd)...]))
+                    .trimmingCharacters(in: CharacterSet(charactersIn: " ,\t\r\n"))
             }
-            if !rest.isEmpty {
-                result.append("var \(rest) = \(moduleVar).default;")
+            // rest 余下：空 / 默认名 / * as ns / 默认名, * as ns
+            for part in rest.split(separator: ",") {
+                let tokens = part.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+                if tokens.count == 3, tokens[0] == "*", tokens[1] == "as", isIdentifier(tokens[2]) {
+                    result.append("var \(tokens[2]) = \(moduleVar);")
+                } else if tokens.count == 1, isIdentifier(tokens[0]) {
+                    result.append("var \(tokens[0]) = \(moduleVar).default;")
+                }
             }
             return result.joined(separator: "\n")
         }
 
-        /// export 形态转译。入口：export default -> module.exports；
-        /// 依赖模块：收集导出并在末尾 return 导出对象。
-        private func transformExports(_ code: String, isEntry: Bool) -> String {
+        /// export 形态转译。入口：export default / export {…} -> module.exports；
+        /// 依赖模块：收集导出并在末尾 return 导出对象（export * 运行时合并）。
+        private func transformExports(_ code: String, isEntry: Bool, starVars: [String]) -> String {
             var text = code
             var exported: [(local: String, name: String)] = []
-            var hasDefault = false
 
             // export { a, b as c };
-            if let regex = try? NSRegularExpression(pattern: #"(?m)^[ \t]*export\s*\{([^}]*)\}\s*;?"#) {
-                var replacements: [(Range<String.Index>, String)] = []
-                regex.enumerateMatches(in: text, range: NSRange(text.startIndex..., in: text)) { match, _, _ in
-                    guard let match, let full = Range(match.range, in: text),
-                          let inner = Range(match.range(at: 1), in: text) else { return }
-                    var pairs: [String] = []
-                    for item in text[inner].split(separator: ",") {
-                        let parts = item.trimmingCharacters(in: .whitespaces)
-                            .split(separator: " ").map(String.init)
-                        if parts.count == 3, parts[1] == "as" {
-                            exported.append((parts[0], parts[2])); pairs.append("\(parts[2]): \(parts[0])")
-                        } else if parts.count == 1, !parts[0].isEmpty {
-                            exported.append((parts[0], parts[0])); pairs.append("\(parts[0]): \(parts[0])")
-                        }
-                    }
-                    replacements.append((full, isEntry ? "module.exports = {\(pairs.joined(separator: ", "))};" : ""))
+            var scanOffset = 0
+            while let match = firstMatch(JSModuleBundler.exportListRegex, in: text, from: scanOffset),
+                  let full = Range(match.range, in: text),
+                  let inner = Range(match.range(at: 2), in: text) {
+                let matchStart = text.distance(from: text.startIndex, to: full.lowerBound)
+                guard let items = parseNameList(String(text[inner])) else {
+                    scanOffset = matchStart + max(1, text.distance(from: full.lowerBound, to: full.upperBound))
+                    continue
                 }
-                for (range, replacement) in replacements.reversed() {
-                    text.replaceSubrange(range, with: replacement)
+                let prefix = Range(match.range(at: 1), in: text).map { String(text[$0]) } ?? ""
+                exported.append(contentsOf: items)
+                let replacement: String
+                if isEntry, starVars.isEmpty, !items.isEmpty {
+                    let pairs = items.map { "\($0.name): \($0.local)" }.joined(separator: ", ")
+                    replacement = prefix + "module.exports = {\(pairs)};"
+                } else {
+                    // 依赖模块只收集、末尾统一 return；入口有 export * 时末尾合并赋值。
+                    replacement = prefix
                 }
+                text.replaceSubrange(full, with: replacement)
+                scanOffset = matchStart + replacement.count
             }
+
             // export default function/class NAME -> 保留声明，记默认导出名
-            if let regex = try? NSRegularExpression(
-                pattern: #"(?m)^([ \t]*)export\s+default\s+((?:async\s+)?(?:function|class)\s+([A-Za-z_$][\w$]*))"#),
-               let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
-               let nameRange = Range(match.range(at: 3), in: text) {
+            let fullRange = NSRange(text.startIndex..<text.endIndex, in: text)
+            if let match = JSModuleBundler.exportDefaultNamedRegex.firstMatch(in: text, range: fullRange),
+               let full = Range(match.range, in: text),
+               let declRange = Range(match.range(at: 3), in: text),
+               let nameRange = Range(match.range(at: 4), in: text) {
+                let prefix = Range(match.range(at: 1), in: text).map { String(text[$0]) } ?? ""
+                let indent = Range(match.range(at: 2), in: text).map { String(text[$0]) } ?? ""
                 let name = String(text[nameRange])
-                text = regex.stringByReplacingMatches(
-                    in: text, range: NSRange(text.startIndex..., in: text), withTemplate: "$1$2")
+                text.replaceSubrange(full, with: prefix + indent + String(text[declRange]))
                 if isEntry {
                     text += "\nmodule.exports = \(name);"
                 } else {
-                    exported.append((name, "default")); hasDefault = true
+                    exported.append((name, "default"))
                 }
-            } else if text.contains("export default") {
+            } else if let match = JSModuleBundler.exportDefaultExprRegex.firstMatch(in: text, range: fullRange),
+                      let full = Range(match.range, in: text) {
+                // export default <表达式>（含匿名 function/class）
+                let prefix = Range(match.range(at: 1), in: text).map { String(text[$0]) } ?? ""
+                let indent = Range(match.range(at: 2), in: text).map { String(text[$0]) } ?? ""
                 if isEntry {
-                    text = text.replacingOccurrences(of: "export default", with: "module.exports =")
+                    text.replaceSubrange(full, with: prefix + indent + "module.exports =")
                 } else {
-                    text = text.replacingOccurrences(of: "export default", with: "var __mm_default =")
-                    exported.append(("__mm_default", "default")); hasDefault = true
+                    text.replaceSubrange(full, with: prefix + indent + "var __mm_default =")
+                    exported.append(("__mm_default", "default"))
                 }
             }
-            _ = hasDefault
-            // export 声明 -> 去前缀并收集名字
-            if let regex = try? NSRegularExpression(
-                pattern: #"(?m)^[ \t]*export\s+(?:async\s+)?(?:function|class|const|let|var)\s+([A-Za-z_$][\w$]*)"#) {
-                regex.enumerateMatches(in: text, range: NSRange(text.startIndex..., in: text)) { match, _, _ in
-                    if let match, let range = Range(match.range(at: 1), in: text) {
-                        exported.append((String(text[range]), String(text[range])))
-                    }
-                }
-                if let strip = try? NSRegularExpression(pattern: #"(?m)^([ \t]*)export\s+(?=(?:async\s+)?(?:function|class|const|let|var)\b)"#) {
-                    text = strip.stringByReplacingMatches(
-                        in: text, range: NSRange(text.startIndex..., in: text), withTemplate: "$1")
+
+            // export 声明 -> 去前缀并收集名字（多声明符只收集首个，spider 场景够用）
+            JSModuleBundler.exportDeclRegex.enumerateMatches(
+                in: text, range: NSRange(text.startIndex..<text.endIndex, in: text)) { match, _, _ in
+                if let match, let range = Range(match.range(at: 2), in: text) {
+                    let name = String(text[range])
+                    exported.append((name, name))
                 }
             }
-            if !isEntry {
-                let pairs = exported.map { "\($0.name): \($0.local)" }.joined(separator: ", ")
+            text = JSModuleBundler.exportStripRegex.stringByReplacingMatches(
+                in: text, range: NSRange(text.startIndex..<text.endIndex, in: text),
+                withTemplate: "$1")
+
+            let pairs = exported.map { "\($0.name): \($0.local)" }.joined(separator: ", ")
+            if !starVars.isEmpty {
+                // export * 合并：不含 default，显式导出优先。入口同时有
+                // export default 时会被此赋值覆盖——spider 入口极少如此，已知边界。
+                let merge = "(function() { var __mm_o = {}; [\(starVars.joined(separator: ", "))]"
+                    + ".forEach(function(__mm_m) { Object.keys(__mm_m).forEach(function(__mm_k) {"
+                    + " if (__mm_k !== 'default') { __mm_o[__mm_k] = __mm_m[__mm_k]; } }); });"
+                    + " return Object.assign(__mm_o, {\(pairs)}); })()"
+                text += isEntry ? "\nmodule.exports = \(merge);" : "\nreturn \(merge);"
+            } else if !isEntry {
                 text += "\nreturn {\(pairs)};"
             }
             return text

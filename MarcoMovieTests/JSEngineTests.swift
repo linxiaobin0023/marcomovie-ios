@@ -276,6 +276,70 @@ final class JSEngineTests: XCTestCase {
         XCTAssertEqual(home.items[0].title, "默认导出条目")
     }
 
+    /// 压缩单行依赖（cat.js 类）：webpack 前置代码 + 行尾 `}export{...}`，
+    /// export 不在行首也须转译（Run #16 实证失败形态）；对象键 export 不误伤。
+    func testMinifiedDependencyExportList() async throws {
+        let script = """
+        import { Crypto, helper as h } from './lib/cat.js';
+        function home(filter) {
+          return JSON.stringify({ class: [], list: [
+            { vod_id: '1', vod_name: Crypto.mark + h() }
+          ]});
+        }
+        export default { home: home };
+        """
+        let modules = [
+            "https://fixture.local/lib/cat.js":
+                "var e={27:e=>{e.exports={v:1}}};var cache={};"
+                + "function req(id){var m={exports:{}};e[id](m);return m.exports}"
+                + "var opts={export:1};const Crypto={mark:'加密'+opts.export};"
+                + "function helper(){return '助手'}export{Crypto,helper};",
+        ]
+        let engine = makeEngine(script: script, modules: modules)
+        let home = try await engine.home(config: makeConfig())
+        XCTAssertEqual(home.items.count, 1)
+        XCTAssertEqual(home.items[0].title, "加密1助手")
+    }
+
+    /// 压缩单行入口：行中 import（`;import`）+ 行中 export default；
+    /// 依赖为行中 export default 具名函数。
+    func testMinifiedEntryMidLineImportAndExportDefault() async throws {
+        let script = "var prefix='前缀';import getMark from './lib/mark.js';"
+            + "const spider={home:function(filter){return JSON.stringify({class:[],list:["
+            + "{vod_id:'1',vod_name:prefix+getMark()}]});}};export default spider;"
+        let modules = [
+            "https://fixture.local/lib/mark.js":
+                "var m='标记';export default function getMark(){return m;}",
+        ]
+        let engine = makeEngine(script: script, modules: modules)
+        let home = try await engine.home(config: makeConfig())
+        XCTAssertEqual(home.items.count, 1)
+        XCTAssertEqual(home.items[0].title, "前缀标记")
+    }
+
+    /// 再导出：export {a} from / export * from + 行中 export 声明与 export {c}。
+    func testReExportAndStarExport() async throws {
+        let script = """
+        import { a, b, c } from './lib/index.js';
+        function home(filter) {
+          return JSON.stringify({ class: [], list: [
+            { vod_id: '1', vod_name: a + b + c }
+          ]});
+        }
+        export default { home: home };
+        """
+        let modules = [
+            "https://fixture.local/lib/index.js":
+                "export{a}from'./a.js';export*from'./b.js';var c='C';export{c};",
+            "https://fixture.local/lib/a.js": "var a='A';export{a};",
+            "https://fixture.local/lib/b.js": "var x=1;export const b='B'+x;",
+        ]
+        let engine = makeEngine(script: script, modules: modules)
+        let home = try await engine.home(config: makeConfig())
+        XCTAssertEqual(home.items.count, 1)
+        XCTAssertEqual(home.items[0].title, "AB1C")
+    }
+
     /// 顶层 await：脚本加载期 await 异步初始化后才导出 spider。
     func testTopLevelAwait() async throws {
         let script = """
