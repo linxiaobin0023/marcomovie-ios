@@ -2,10 +2,10 @@ import Foundation
 
 /// CSP jar 源引擎（线 C 骨架，设计见同目录 DESIGN.md）。
 ///
-/// 已实现（不依赖 JVM）：jar 下载与 md5 缓存、清单探查（dex/.so/assets）、
+/// 已实现：jar 下载与 md5 缓存、清单探查（dex/.so/assets）、
 /// 转换状态机、Spider 类名推导、CatVod JSON 结果解析（CspResultParser）。
-/// 待接线：`JvmRuntime` 真实现（OpenJDK Zero + host.jar）注入后，
-/// 转换与调用自动走通，本文件无需改动；接线清单见 DESIGN.md §7。
+/// JVM 已接线：默认 runtime 为 NativeJvmRuntime（OpenJDK Zero + host.jar，
+/// MM_CSP_JVM 未开启的降级构建里它明确抛 notImplemented）。
 ///
 /// 配置语义：`config.api` = "csp_<类名后缀>"（如 csp_XPath），
 /// `config.jar` = jar 地址（site.jar 或订阅顶层 spider），`config.ext` = 扩展参数。
@@ -19,7 +19,7 @@ final class CspEngine: SourceEngine {
     private(set) var conversionStates: [String: CspConversionState] = [:]
     private let lock = NSLock()
 
-    init(runtime: JvmRuntime = UnavailableJvmRuntime()) {
+    init(runtime: JvmRuntime = NativeJvmRuntime()) {
         self.runtime = runtime
     }
 

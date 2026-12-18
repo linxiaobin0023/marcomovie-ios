@@ -54,6 +54,7 @@ struct SourceListView: View {
             }
         }
         .navigationTitle("源管理")
+        .mmPageBackground()
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .navigationBarTrailing) {
@@ -163,7 +164,7 @@ struct SourceListView: View {
             } label: {
                 Label("刷新", systemImage: "arrow.clockwise")
             }
-            .tint(.blue)
+            .tint(Theme.primaryText)
         }
     }
 
@@ -259,7 +260,7 @@ struct SourceListView: View {
             } label: {
                 Label("编辑", systemImage: "pencil")
             }
-            .tint(.orange)
+            .tint(MMDesign.warning)
         }
     }
 
@@ -277,7 +278,9 @@ struct SourceListView: View {
 // MARK: - 订阅导入
 
 /// 粘贴订阅 URL 导入 TVBox/CatVod 风格配置；同 URL 已存在则刷新该订阅。
-private struct SubscriptionImportView: View {
+struct SubscriptionImportView: View {
+    var initialURL: String = ""
+    var onImported: (() -> Void)? = nil
     @EnvironmentObject private var store: AppStore
     @Environment(\.dismiss) private var dismiss
 
@@ -285,6 +288,7 @@ private struct SubscriptionImportView: View {
     @State private var isWorking = false
     @State private var errorMessage: String? = nil
     @State private var resultMessage: String? = nil
+    @State private var isScanning = false
 
     var body: some View {
         NavigationStack {
@@ -301,6 +305,9 @@ private struct SubscriptionImportView: View {
                         }
                     } label: {
                         Label("从剪贴板粘贴", systemImage: "doc.on.clipboard")
+                    }
+                    Button { isScanning = true } label: {
+                        Label("扫码导入", systemImage: "qrcode.viewfinder")
                     }
                 }
                 Section {
@@ -325,12 +332,16 @@ private struct SubscriptionImportView: View {
                     }
                 }
             }
+            .onAppear { if urlText.isEmpty { urlText = initialURL } }
             .navigationTitle("导入订阅")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
                     Button("关闭") { dismiss() }
                 }
+            }
+            .sheet(isPresented: $isScanning) {
+                QRScannerView { text in urlText = text }
             }
             .alert("导入失败", isPresented: errorBinding) {
                 Button("好", role: .cancel) { errorMessage = nil }
@@ -371,6 +382,7 @@ private struct SubscriptionImportView: View {
             resultMessage = "导入成功：共 \(parsed.sites.count) 个源，可用 \(ready) 个"
                 + (pending > 0 ? "，引擎待接入 \(pending) 个（Python/CSP 等）。" : "。")
             AppLogger.shared.log("SUB", "导入完成 url host=\(host) sites=\(parsed.sites.count) ready=\(ready)")
+            onImported?()
         } catch {
             errorMessage = error.localizedDescription
         }

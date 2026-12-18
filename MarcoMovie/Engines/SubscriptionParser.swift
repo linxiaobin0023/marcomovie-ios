@@ -19,7 +19,7 @@ import Foundation
 // - 3 且 api 为 drpy 宿主（文件名含 drpy）或 ext 为 .js 规则 → drpy 引擎（JSC 宿主）
 // - 3 且 api 以 .js 结尾       → JS 引擎（JavaScriptCore）
 // - 3 且 api 以 .py 结尾       → python 引擎（CPython XCFramework）
-// - 3 其余（csp_ 类名等）       → cspJar（骨架已接线、JVM 未接入，pending 保留，jar 取 site.jar 或顶层 spider）
+// - 3 其余（csp_ 类名等）       → cspJar（JVM 已接线，jar 取 site.jar 或顶层 spider）
 // - 0（XML CMS）/ 其他未知 type → httpCms + enginePending（保留条目，明确标注）
 //
 // 脏 JSON 容错：BOM、// 与 /* */ 注释、尾逗号、单引号字符串、整体 Base64 编码。
@@ -105,7 +105,6 @@ enum SubscriptionParser {
         case 3:
             kind = .cspJar
             jar = siteJar ?? spiderJar
-            pending = true
         default:
             // type 0（XML CMS）等暂未支持：保留条目并标注。
             kind = .httpCms

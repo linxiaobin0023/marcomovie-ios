@@ -53,6 +53,7 @@ struct ProfileView: View {
                 }
             }
             .navigationTitle("我的")
+            .mmPageBackground()
         }
     }
 

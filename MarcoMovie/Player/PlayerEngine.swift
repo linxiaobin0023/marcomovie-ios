@@ -4,8 +4,9 @@ import Foundation
 ///
 /// 安卓版 MarcoMovie 是双播放器：ExoPlayer + mpv。iOS 版对应为：
 /// - `AVPlayerEngine`：系统 AVPlayer，HLS/MP4 直链、PiP、AirPlay、后台音频（已可运行）
-/// - `MPVPlayerEngine`：mpv（占位，见 `MPVPlayerPlaceholder.swift`），
-///   负责 AVPlayer 不支持的格式/编码、字幕与弹幕合成等
+/// - `MPVPlayerEngine`：mpv（MPVKit LGPL，见 `MPVPlayerEngine.swift`；
+///   无 MM_MPV_ENGINE 时为占位实现），负责 AVPlayer 不支持的
+///   格式/编码、字幕与弹幕合成等
 ///
 /// 上层（Features）只依赖本协议与 `PlayerState`，按 `PlayResult.format`
 /// 或用户设置选择具体引擎。

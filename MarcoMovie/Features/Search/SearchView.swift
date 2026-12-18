@@ -2,6 +2,7 @@ import SwiftUI
 
 /// 搜索页：当前源搜索（可翻页）/ 全部源聚合搜索（并发、渐进出结果、按源分组）。
 struct SearchView: View {
+    var initialKeyword: String = ""
     @EnvironmentObject private var store: AppStore
 
     @State private var keyword = ""
@@ -39,7 +40,14 @@ struct SearchView: View {
                 content
             }
             .navigationTitle("搜索")
+            .mmPageBackground()
             .searchable(text: $keyword, prompt: "输入关键词")
+            .task {
+                if keyword.isEmpty, !initialKeyword.isEmpty {
+                    keyword = initialKeyword
+                    await search()
+                }
+            }
             .onSubmit(of: .search) {
                 Task { await search() }
             }

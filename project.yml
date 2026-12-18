@@ -1,11 +1,20 @@
 # MarcoMovie iOS 主工程（XcodeGen）
-# 原生 iOS App，LiveContainer 仅为安装容器；纯本地、零第三方依赖。
-# 部署目标 iOS 16.0，arm64。
+# 原生 iOS App，LiveContainer 仅为安装容器；纯本地。
+# 第三方运行时：Python（Vendor XCFramework）、mpv（MPVKit LGPL，
+# SPM 钉版，scripts/fetch-mpv.sh 可落 Vendor/mpv 审计）、
+# OpenJDK Zero（Vendor/OpenJDK，CSP JVM，scripts/fetch-openjdk.sh），
+# 均可整块剥离降级。部署目标 iOS 16.0，arm64。
 name: MarcoMovie
 options:
   bundleIdPrefix: app.marcomovie
   deploymentTarget:
     iOS: "16.0"
+# BEGIN MPV ENGINE（scripts/fetch-mpv.sh 失败时整块剥离降级为占位引擎）
+packages:
+  MPVKit:
+    url: https://github.com/mpvkit/MPVKit.git
+    exactVersion: 1.1.0
+# END MPV ENGINE
 targets:
   MarcoMovie:
     type: application
@@ -17,14 +26,42 @@ targets:
           - "**/*.js"
           - "**/*.py"
           - "**/*.md"
-    # BEGIN PYTHON ENGINE（scripts/ci-build.sh 拉取失败时整块剥离降级）
+          - "**/*.java"
     dependencies:
+      # 常驻项：PYTHON/MPV/CSP 三块同时剥离时 dependencies 仍为非空数组，
+      # 否则 XcodeGen 解析失败（AVFoundation 本就由播放器使用）。
+      - sdk: AVFoundation.framework
+      # BEGIN PYTHON ENGINE（scripts/ci-build.sh 拉取失败时整块剥离降级）
       - framework: Vendor/Python.xcframework
         embed: true
+      # END PYTHON ENGINE
+      # BEGIN MPV ENGINE
+      - package: MPVKit
+        product: MPVKit
+      # END MPV ENGINE
+      # BEGIN CSP JVM（scripts/ci-build.sh 拉取/构建失败时整块剥离降级）
+      # OpenJDK Zero 静态库：只 link 不 embed（无动态库产物）；
+      # libz + libc++ 为未定义符号分析得出的额外系统库
+      # （scripts/openjdk-接入说明.md）。
+      - framework: Vendor/OpenJDK/OpenJDK.xcframework
+        embed: false
+        link: true
+      - sdk: libz.tbd
+      # END CSP JVM
     postBuildScripts:
+      # 常驻占位：PYTHON/CSP 两块同时剥离时 postBuildScripts 仍为非空数组。
+      - name: MarcoMovie postbuild
+        script: 'echo "MarcoMovie postbuild"'
+      # BEGIN PYTHON ENGINE
       - name: Install Python stdlib
         script: '/bin/bash "$SRCROOT/scripts/python-xcode-postbuild.sh"'
-    # END PYTHON ENGINE
+      # END PYTHON ENGINE
+      # BEGIN CSP JVM
+      # 按平台把 java_bundle-<device|simulator> 装为 bundle 内 java.home，
+      # build/host.jar 装为 host.jar（NativeJvmRuntime 按此布局取）。
+      - name: Install CSP JVM resources
+        script: '/bin/bash "$SRCROOT/scripts/csp-xcode-postbuild.sh"'
+      # END CSP JVM
     settings:
       base:
         INFOPLIST_FILE: MarcoMovie/Info.plist
@@ -39,10 +76,44 @@ targets:
         CURRENT_PROJECT_VERSION: "1"
         IPHONEOS_DEPLOYMENT_TARGET: "16.0"
         ENABLE_TESTABILITY: YES
-        # BEGIN PYTHON ENGINE
+        # Python/CSP 的 postBuild 脚本都要读 Vendor 并写 bundle，常驻关闭沙盒；
+        # FRAMEWORK_SEARCH_PATHS 同理两块共用，放常驻区避免重复键。
         ENABLE_USER_SCRIPT_SANDBOXING: NO
+        FRAMEWORK_SEARCH_PATHS:
+          - "$(inherited)"
+          - "$(SRCROOT)/Vendor"
+        # BEGIN PYTHON ENGINE
         SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) MM_PYTHON_ENGINE"
         # END PYTHON ENGINE
+        # BEGIN MPV ENGINE
+        # 与 PYTHON 块的 SWIFT_ACTIVE_COMPILATION_CONDITIONS 分开，
+        # 任一块被剥离都不影响另一块的编译条件。
+        OTHER_SWIFT_FLAGS: "$(inherited) -D MM_MPV_ENGINE"
+        # END MPV ENGINE
+        # BEGIN CSP JVM
+        # Swift 条件走 sdk 条件键：与 PYTHON 块的无条件
+        # SWIFT_ACTIVE_COMPILATION_CONDITIONS 叠加（$(inherited) 带入
+        # MM_PYTHON_ENGINE），三块任意剥离互不影响、且不产生重复键。
+        "SWIFT_ACTIVE_COMPILATION_CONDITIONS[sdk=iphoneos*]": "$(inherited) MM_CSP_JVM"
+        "SWIFT_ACTIVE_COMPILATION_CONDITIONS[sdk=iphonesimulator*]": "$(inherited) MM_CSP_JVM"
+        # C 侧（JvmBridge.c）编译条件。
+        GCC_PREPROCESSOR_DEFINITIONS: "$(inherited) MM_CSP_JVM=1"
+        SWIFT_OBJC_BRIDGING_HEADER: MarcoMovie/Engines/CSP/JvmBridge.h
+        # jni.h 在 XCFramework 切片 Headers/ 下；两切片头文件相同，
+        # 都列上，任一平台构建都能命中（Xcode 本也会自动带，此为兜底）。
+        HEADER_SEARCH_PATHS:
+          - "$(inherited)"
+          - "$(SRCROOT)/Vendor/OpenJDK/OpenJDK.xcframework/ios-arm64/Headers"
+          - "$(SRCROOT)/Vendor/OpenJDK/OpenJDK.xcframework/ios-arm64_x86_64-simulator/Headers"
+        OTHER_LDFLAGS:
+          - "$(inherited)"
+          - "-lc++"
+        # 上游示例工程要求：debug dylib 会让静态 JVM 符号/启动路径出问题。
+        ENABLE_DEBUG_DYLIB: NO
+        # END CSP JVM
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/Frameworks"
         ASSETCATALOG_COMPILER_APPICON_NAME: ""
   # 单元测试 target：仅供本地 Xcode 运行，CI 不跑测试。
   MarcoMovieTests:
@@ -56,6 +127,7 @@ targets:
       base:
         GENERATE_INFOPLIST_FILE: YES
         PRODUCT_BUNDLE_IDENTIFIER: app.marcomovie.ios.tests
+        PRODUCT_NAME: MarcoMovieTests
         TARGETED_DEVICE_FAMILY: "1,2"
         ARCHS: arm64
         VALID_ARCHS: arm64

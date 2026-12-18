@@ -77,7 +77,13 @@ final class PythonSpiderEngine: SourceEngine {
         let flag = episode.flag ?? ""
         let json = try await call(config: config, method: "play",
                                   args: [flag, episode.urlHint, [String]()])
-        return try JSEngine.parsePlayResult(json: json, config: config, episode: episode)
+        do {
+            return try JSEngine.parsePlayResult(json: json, config: config, episode: episode)
+        } catch let sniff as PlaySniffNeeded {
+            // parse=1：url 是待嗅探页面，改走 WebView 嗅探（与 JS 引擎一致）。
+            AppLogger.shared.log("PY", "play parse=1 改走 WebView 嗅探 源=\(config.name) page=\(sniff.url.prefix(120))")
+            return try await WebViewEngine.sniff(url: sniff.url, headers: sniff.headers)
+        }
     }
 
     // MARK: 脚本获取与调用

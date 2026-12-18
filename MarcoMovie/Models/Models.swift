@@ -281,19 +281,38 @@ struct DownloadRecord: Identifiable, Codable {
     /// 0...1
     var progress: Double
     var createdAt: Date
+    /// 播放请求头（Referer 等），下载时携带。
+    var headers: [String: String]?
+    /// 已下载字节 / 总字节（-1 = 未知）。
+    var downloadedBytes: Int64?
+    var totalBytes: Int64?
+    /// 完成后的本地文件名（Documents/Downloads/ 下）。
+    var fileName: String?
+    /// 失败原因（state == "failed" 时展示）。
+    var errorMessage: String?
 
     init(id: UUID = UUID(),
          title: String,
          url: String,
          state: String = "pending",
          progress: Double = 0,
-         createdAt: Date = Date()) {
+         createdAt: Date = Date(),
+         headers: [String: String]? = nil,
+         downloadedBytes: Int64? = nil,
+         totalBytes: Int64? = nil,
+         fileName: String? = nil,
+         errorMessage: String? = nil) {
         self.id = id
         self.title = title
         self.url = url
         self.state = state
         self.progress = progress
         self.createdAt = createdAt
+        self.headers = headers
+        self.downloadedBytes = downloadedBytes
+        self.totalBytes = totalBytes
+        self.fileName = fileName
+        self.errorMessage = errorMessage
     }
 }
 
@@ -305,6 +324,24 @@ struct AppSettings: Codable, Equatable {
     var updateFeedURL: String = ""
     /// 优先使用 MPV 播放器（否则系统 AVPlayer）。
     var preferMPVPlayer: Bool = true
+    /// WebDAV 同步（坚果云等）：地址/账号/应用密码，空 = 未配置。
+    var webdavURL: String = ""
+    var webdavUsername: String = ""
+    /// 内存中为明文；落盘时经 SecretVault 加密（enc:v1: 前缀）。
+    var webdavPassword: String = ""
+    /// TMDB API Key（BYOK，用户自填；落盘加密同上）。空 = 不启用 TMDB 元数据。
+    var tmdbAPIKey: String = ""
+    /// 首次启动引导是否已完成（开始使用/导入成功后置 true）。
+    var hasCompletedOnboarding: Bool = false
+    /// 弹弹Play 在线弹幕（BYOK；AppSecret 落盘加密）。空 = 未启用。
+    var dandanplayAppId: String = ""
+    var dandanplayAppSecret: String = ""
+    /// assrt 字幕 Token（BYOK；落盘加密）。空 = 未启用。
+    var assrtToken: String = ""
+    /// OpenSubtitles（BYOK；ApiKey/密码落盘加密）。下载需账号登录。
+    var openSubtitlesApiKey: String = ""
+    var openSubtitlesUsername: String = ""
+    var openSubtitlesPassword: String = ""
 
     init(keepAliveEnabled: Bool = false,
          updateFeedURL: String = "",
@@ -315,7 +352,7 @@ struct AppSettings: Codable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case keepAliveEnabled, updateFeedURL, preferMPVPlayer
+        case keepAliveEnabled, updateFeedURL, preferMPVPlayer, webdavURL, webdavUsername, webdavPassword, tmdbAPIKey, hasCompletedOnboarding, dandanplayAppId, dandanplayAppSecret, assrtToken, openSubtitlesApiKey, openSubtitlesUsername, openSubtitlesPassword
     }
 
     init(from decoder: Decoder) throws {
@@ -323,5 +360,62 @@ struct AppSettings: Codable, Equatable {
         keepAliveEnabled = try container.decodeIfPresent(Bool.self, forKey: .keepAliveEnabled) ?? false
         updateFeedURL = try container.decodeIfPresent(String.self, forKey: .updateFeedURL) ?? ""
         preferMPVPlayer = try container.decodeIfPresent(Bool.self, forKey: .preferMPVPlayer) ?? true
+        webdavURL = try container.decodeIfPresent(String.self, forKey: .webdavURL) ?? ""
+        webdavUsername = try container.decodeIfPresent(String.self, forKey: .webdavUsername) ?? ""
+        // 旧明文原样读入（迁移标记由 AppStore 检测后触发加密重存）。
+        webdavPassword = SecretVault.decrypt(
+            try container.decodeIfPresent(String.self, forKey: .webdavPassword) ?? "")
+        tmdbAPIKey = SecretVault.decrypt(
+            try container.decodeIfPresent(String.self, forKey: .tmdbAPIKey) ?? "")
+        hasCompletedOnboarding = try container.decodeIfPresent(Bool.self, forKey: .hasCompletedOnboarding) ?? false
+        dandanplayAppId = try container.decodeIfPresent(String.self, forKey: .dandanplayAppId) ?? ""
+        dandanplayAppSecret = SecretVault.decrypt(
+            try container.decodeIfPresent(String.self, forKey: .dandanplayAppSecret) ?? "")
+        assrtToken = SecretVault.decrypt(
+            try container.decodeIfPresent(String.self, forKey: .assrtToken) ?? "")
+        openSubtitlesApiKey = SecretVault.decrypt(
+            try container.decodeIfPresent(String.self, forKey: .openSubtitlesApiKey) ?? "")
+        openSubtitlesUsername = try container.decodeIfPresent(String.self, forKey: .openSubtitlesUsername) ?? ""
+        openSubtitlesPassword = SecretVault.decrypt(
+            try container.decodeIfPresent(String.self, forKey: .openSubtitlesPassword) ?? "")
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(keepAliveEnabled, forKey: .keepAliveEnabled)
+        try container.encode(updateFeedURL, forKey: .updateFeedURL)
+        try container.encode(preferMPVPlayer, forKey: .preferMPVPlayer)
+        try container.encode(webdavURL, forKey: .webdavURL)
+        try container.encode(webdavUsername, forKey: .webdavUsername)
+        try container.encode(SecretVault.encrypt(webdavPassword), forKey: .webdavPassword)
+        try container.encode(SecretVault.encrypt(tmdbAPIKey), forKey: .tmdbAPIKey)
+        try container.encode(hasCompletedOnboarding, forKey: .hasCompletedOnboarding)
+        try container.encode(dandanplayAppId, forKey: .dandanplayAppId)
+        try container.encode(SecretVault.encrypt(dandanplayAppSecret), forKey: .dandanplayAppSecret)
+        try container.encode(SecretVault.encrypt(assrtToken), forKey: .assrtToken)
+        try container.encode(SecretVault.encrypt(openSubtitlesApiKey), forKey: .openSubtitlesApiKey)
+        try container.encode(openSubtitlesUsername, forKey: .openSubtitlesUsername)
+        try container.encode(SecretVault.encrypt(openSubtitlesPassword), forKey: .openSubtitlesPassword)
+    }
+
+    /// 落盘形态是否含旧明文敏感字段（需迁移重存）。由原始 JSON 文本检测，
+    /// 因为内存中已是解密后的明文，无法从 settings 本身判断。
+    static func storedJSONHasPlaintextSecrets(_ data: Data) -> Bool {
+        guard let text = String(data: data, encoding: .utf8) else { return false }
+        for field in ["webdavPassword", "tmdbAPIKey", "dandanplayAppSecret", "assrtToken", "openSubtitlesApiKey", "openSubtitlesPassword"] {
+            // 匹配 "field" : "value" 且 value 非空、非 enc:v1: 前缀
+            let pattern = "\"\(field)\"\\s*:\\s*\"([^\"]+)\""
+            guard let regex = try? NSRegularExpression(pattern: pattern) else { continue }
+            let range = NSRange(text.startIndex..., in: text)
+            for match in regex.matches(in: text, range: range) {
+                if let r = Range(match.range(at: 1), in: text) {
+                    let value = String(text[r])
+                    if !value.isEmpty && !SecretVault.isEncrypted(value) {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
     }
 }

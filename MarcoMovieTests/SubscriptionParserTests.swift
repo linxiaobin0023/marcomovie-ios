@@ -58,7 +58,8 @@ final class SubscriptionParserTests: XCTestCase {
 
         let csp = parsed.sites[3]
         XCTAssertEqual(csp.kind, .cspJar)
-        XCTAssertFalse(csp.isEngineReady)
+        // CSP JVM 已接线（NativeJvmRuntime），不再是 pending。
+        XCTAssertTrue(csp.isEngineReady)
         XCTAssertEqual(csp.api, "csp_XPath")
         XCTAssertEqual(csp.jar, "https://example.com/spider.jar")
         // ext 对象序列化为 JSON 字符串。

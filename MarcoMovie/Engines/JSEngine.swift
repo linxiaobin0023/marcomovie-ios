@@ -137,11 +137,19 @@ final class JSEngine: SourceEngine {
     func play(config: SourceConfig, episode: PlayEpisode) async throws -> PlayResult {
         let flag = episode.flag ?? ""
         let json = try await call(config: config, method: "play", args: [flag, episode.urlHint, [String]()])
-        return try Self.parsePlayResult(json: json, config: config, episode: episode)
+        do {
+            return try Self.parsePlayResult(json: json, config: config, episode: episode)
+        } catch let sniff as PlaySniffNeeded {
+            // parse=1：url 是待嗅探页面，改走 WebView 嗅探（drpy 复用本引擎，同样受益）。
+            AppLogger.shared.log("JS", "play parse=1 改走 WebView 嗅探 源=\(config.name) page=\(sniff.url.prefix(120))")
+            return try await WebViewEngine.sniff(url: sniff.url, headers: sniff.headers)
+        }
     }
 
     /// play 返回：{parse, url, header, format}。url 可能是字符串，
     /// 也可能是 [名称, 地址, 名称, 地址…] 交替数组（多清晰度），取第一个 http 地址。
+    /// parse=1 且 url 不是媒体直链时抛 `PlaySniffNeeded`，由异步 play() 改走嗅探；
+    /// parse=1 但 url 已是直链（部分 spider 误标）直接返回，不开 WebView。
     static func parsePlayResult(json: String, config: SourceConfig, episode: PlayEpisode) throws -> PlayResult {
         guard let data = json.data(using: .utf8),
               let object = try? JSONSerialization.jsonObject(with: data) else {
@@ -175,6 +183,11 @@ final class JSEngine: SourceEngine {
             for (k, v) in headerDict {
                 if let value = SubscriptionParser.stringValue(v) { headers[k] = value }
             }
+        }
+        let needsParse = (dict["parse"] as? NSNumber)?.intValue == 1
+            || SubscriptionParser.stringValue(dict["parse"]) == "1"
+        if needsParse, !WebViewSniffLogic.isDirectMediaURL(urlString) {
+            throw PlaySniffNeeded(url: urlString, headers: headers)
         }
         let format = SubscriptionParser.stringValue(dict["format"])
         var result = try makePlayResult(url: urlString, headers: headers, config: config, episode: episode)

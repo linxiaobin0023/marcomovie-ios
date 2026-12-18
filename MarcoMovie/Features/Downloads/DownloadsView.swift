@@ -1,9 +1,21 @@
 import SwiftUI
 
-/// 下载页：展示下载记录（状态/进度，可删除）。
-/// BT / HTTP 下载引擎为后续 Phase，本页先占位说明，不假装已实现。
+/// 下载页：HTTP 后台下载管理（暂停/续传/删除/本地播放）。
+/// BT 为后续 Phase，本页明确标注，不假装已实现。
 struct DownloadsView: View {
     @EnvironmentObject private var store: AppStore
+    @ObservedObject private var manager = DownloadManager.shared
+
+    @State private var showAddSheet = false
+    @State private var newTitle = ""
+    @State private var newURL = ""
+    @State private var presentation: LocalPresentation? = nil
+
+    private struct LocalPresentation: Identifiable {
+        let id = UUID()
+        let title: String
+        let result: PlayResult
+    }
 
     var body: some View {
         NavigationStack {
@@ -11,8 +23,8 @@ struct DownloadsView: View {
                 if store.downloads.isEmpty {
                     ScrollView {
                         VStack(spacing: Theme.spacingL) {
-                            EmptyStateView(title: "暂无下载记录",
-                                           message: "下载功能开发中，敬请期待。",
+                            EmptyStateView(title: "暂无下载",
+                                           message: "点右上角 + 粘贴直链下载，或在详情页长按剧集下载。",
                                            systemImage: "arrow.down.circle")
                                 .frame(minHeight: 260)
                             phaseNotes
@@ -25,11 +37,6 @@ struct DownloadsView: View {
                             ForEach(store.downloads) { record in
                                 downloadRow(record)
                             }
-                            .onDelete { offsets in
-                                for index in offsets {
-                                    store.deleteDownload(id: store.downloads[index].id)
-                                }
-                            }
                         }
                         Section("说明") {
                             phaseNotes
@@ -40,47 +47,168 @@ struct DownloadsView: View {
                 }
             }
             .navigationTitle("下载")
+            .mmPageBackground()
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button {
+                        showAddSheet = true
+                    } label: {
+                        Image(systemName: "plus")
+                    }
+                    .accessibilityLabel("添加下载")
+                }
+            }
+            .sheet(isPresented: $showAddSheet) {
+                addSheet
+            }
+            .sheet(item: $presentation) { presentation in
+                PlayerView(title: presentation.title, result: presentation.result)
+            }
         }
+    }
+
+    private var addSheet: some View {
+        NavigationStack {
+            Form {
+                TextField("标题（可空）", text: $newTitle)
+                TextField("直链 URL（mp4/mkv 等）", text: $newURL)
+                    .textInputAutocapitalization(.never)
+                    .disableAutocorrection(true)
+                    .keyboardType(.URL)
+            }
+            .navigationTitle("添加下载")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { showAddSheet = false }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("开始下载") {
+                        let title = newTitle.isEmpty
+                            ? (URL(string: newURL)?.lastPathComponent ?? "未命名")
+                            : newTitle
+                        manager.enqueue(title: title, url: newURL)
+                        newTitle = ""
+                        newURL = ""
+                        showAddSheet = false
+                    }
+                    .disabled(URL(string: newURL) == nil)
+                }
+            }
+        }
+        .presentationDetents([.medium])
     }
 
     private func downloadRow(_ record: DownloadRecord) -> some View {
         VStack(alignment: .leading, spacing: Theme.spacingS) {
-            Text(record.title)
-                .font(Theme.cardTitleFont)
-                .foregroundColor(Theme.primaryText)
-                .lineLimit(1)
-            ProgressView(value: min(max(record.progress, 0), 1))
-                .tint(Theme.accent)
             HStack {
-                Text(stateText(record.state))
+                Text(record.title)
+                    .font(Theme.cardTitleFont)
+                    .foregroundColor(Theme.primaryText)
+                    .lineLimit(1)
                 Spacer()
-                Text("\(Int(min(max(record.progress, 0), 1) * 100))%")
+                actionButtons(record)
+            }
+            if record.state == "downloading" || record.state == "paused" || record.state == "pending" {
+                ProgressView(value: min(max(record.progress, 0), 1))
+                    .tint(Theme.accent)
+            }
+            HStack(spacing: Theme.spacingS) {
+                Text(stateText(record))
+                if let downloaded = record.downloadedBytes {
+                    Text(sizeText(downloaded, total: record.totalBytes))
+                }
+                if record.state == "downloading", let speed = manager.speeds[record.id], speed > 0 {
+                    Text("\(byteString(Int64(speed)))/s")
+                }
+                Spacer()
+                if record.state != "completed" {
+                    Text("\(Int(min(max(record.progress, 0), 1) * 100))%")
+                }
             }
             .font(Theme.captionFont)
             .foregroundColor(Theme.secondaryText)
+            if record.state == "failed", let message = record.errorMessage {
+                Text(message)
+                    .font(Theme.captionFont)
+                    .foregroundColor(.red)
+                    .lineLimit(2)
+            }
         }
         .padding(.vertical, Theme.spacingXS)
+        .swipeActions(edge: .trailing) {
+            Button(role: .destructive) {
+                manager.delete(record)
+            } label: {
+                Label("删除", systemImage: "trash")
+            }
+        }
     }
 
-    private func stateText(_ state: String) -> String {
-        switch state {
+    @ViewBuilder
+    private func actionButtons(_ record: DownloadRecord) -> some View {
+        switch record.state {
+        case "downloading", "pending":
+            Button {
+                manager.pause(record)
+            } label: {
+                Image(systemName: "pause.circle")
+            }
+            .accessibilityLabel("暂停")
+        case "paused", "failed":
+            Button {
+                manager.resume(record)
+            } label: {
+                Image(systemName: "play.circle")
+            }
+            .accessibilityLabel("继续")
+        case "completed":
+            if let fileURL = manager.localFileURL(for: record) {
+                Button {
+                    presentation = LocalPresentation(
+                        title: record.title,
+                        result: PlayResult(url: fileURL.absoluteString))
+                } label: {
+                    Image(systemName: "play.circle.fill")
+                        .foregroundColor(Theme.accent)
+                }
+                .accessibilityLabel("播放")
+            }
+        default:
+            EmptyView()
+        }
+    }
+
+    private func stateText(_ record: DownloadRecord) -> String {
+        switch record.state {
         case "pending": return "等待中"
         case "downloading": return "下载中"
         case "paused": return "已暂停"
         case "completed": return "已完成"
         case "failed": return "失败"
-        default: return state
+        default: return record.state
         }
+    }
+
+    private func sizeText(_ downloaded: Int64, total: Int64?) -> String {
+        if let total = total, total > 0 {
+            return "\(byteString(downloaded)) / \(byteString(total))"
+        }
+        return byteString(downloaded)
+    }
+
+    private func byteString(_ bytes: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
     }
 
     private var phaseNotes: some View {
         VStack(alignment: .leading, spacing: Theme.spacingS) {
-            Text("下载能力规划")
+            Text("下载说明")
                 .font(Theme.headlineFont)
                 .foregroundColor(Theme.primaryText)
-            Text("• HTTP 下载：后台 URLSession 下载直链/m3u8 切片，后续 Phase 接入。")
-            Text("• BT 下载：磁力链接解析与种子下载，后续 Phase 接入。")
-            Text("当前版本仅展示下载记录，不提供实际下载。")
+            Text("• HTTP 直链后台下载，支持暂停/断点续传；开启设置里的后台保活后，下载中自动静音保活。")
+            Text("• 完成文件保存在 Documents/Downloads，可在本页直接播放。")
+            Text("• BT/磁力下载为后续 Phase，尚未接入。")
         }
         .font(Theme.captionFont)
         .foregroundColor(Theme.secondaryText)

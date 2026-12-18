@@ -6,9 +6,31 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
     func application(_ application: UIApplication,
                      didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         AppLogger.shared.log("APP", "MarcoMovie 启动")
+        configureAppearance()
         // CI 配置兼容自测：仅启动参数带 -MMConfigTest 时动作，正常启动无影响。
         ConfigTestRunner.startIfRequested()
+        // CSP JVM 自测：仅启动参数带 -MMCspTest 时动作。
+        CspTestRunner.startIfRequested()
         return true
+    }
+
+    /// 导航栏与安卓版对齐：bgCanvas 底、无分隔线、大标题粗体。
+    private func configureAppearance() {
+        let appearance = UINavigationBarAppearance()
+        appearance.configureWithOpaqueBackground()
+        appearance.backgroundColor = UIColor(hex: 0x0A0B0E)
+        appearance.shadowColor = .clear
+        appearance.titleTextAttributes = [
+            .foregroundColor: UIColor(hex: 0xF3F5F9),
+            .font: UIFont.systemFont(ofSize: 17, weight: .semibold),
+        ]
+        appearance.largeTitleTextAttributes = [
+            .foregroundColor: UIColor(hex: 0xF3F5F9),
+            .font: UIFont.systemFont(ofSize: 28, weight: .bold),
+        ]
+        UINavigationBar.appearance().standardAppearance = appearance
+        UINavigationBar.appearance().scrollEdgeAppearance = appearance
+        UINavigationBar.appearance().compactAppearance = appearance
     }
 
     /// 后台下载会话事件到达：把 completion handler 转交给下载层，
@@ -17,6 +39,10 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
                      handleEventsForBackgroundURLSession identifier: String,
                      completionHandler: @escaping () -> Void) {
         AppLogger.shared.log("APP", "后台 URLSession 事件: \(identifier)")
-        DebugDownloadManager.shared.backgroundCompletionHandler = completionHandler
+        if identifier == DownloadManager.sessionIdentifier {
+            DownloadManager.shared.backgroundCompletionHandler = completionHandler
+        } else {
+            DebugDownloadManager.shared.backgroundCompletionHandler = completionHandler
+        }
     }
 }

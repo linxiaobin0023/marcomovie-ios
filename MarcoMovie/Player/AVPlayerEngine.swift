@@ -1,6 +1,7 @@
 import AVFoundation
 import Combine
 import Foundation
+import UIKit
 
 /// AVPlayer 播放引擎（可运行实现）。
 ///
@@ -27,6 +28,8 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
     @Published private(set) var state: PlayerState = .idle
     /// 倍速（0.5~2.0），play 时生效；系统控件暂停/恢复后由 play() 重新应用。
     @Published private(set) var rate: Float = 1.0
+    @Published private(set) var bufferedTime: Double = 0
+    @Published private(set) var tracks: [PlayerTrack] = []
 
     private var timeObserver: Any?
     private var playerObservation: NSKeyValueObservation?
@@ -51,6 +54,10 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
             self.currentTime = time.seconds.isFinite ? max(time.seconds, 0) : 0
             if let itemDuration = self.player.currentItem?.duration.seconds, itemDuration.isFinite {
                 self.duration = itemDuration
+            }
+            if let ranges = self.player.currentItem?.loadedTimeRanges,
+               let last = ranges.last?.timeRangeValue {
+                self.bufferedTime = (last.start + last.duration).seconds
             }
         }
     }
@@ -113,7 +120,7 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
 
     /// 设置倍速并立即生效（暂停中只记录，下次 play 应用）。
     func setRate(_ newRate: Float) {
-        rate = min(max(newRate, 0.5), 2.0)
+        rate = min(max(newRate, 0.25), 3.0)
         if wantsToPlay {
             player.rate = rate
         }
@@ -131,6 +138,47 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
             DispatchQueue.main.async {
                 self?.currentTime = max(seconds, 0)
             }
+        }
+    }
+
+    // MARK: - 轨道 / 截图（安卓：音轨/字幕轨选择、截图）
+
+    func refreshTracks() {
+        guard let item = player.currentItem else { tracks = []; return }
+        var result: [PlayerTrack] = []
+        for (kind, characteristic) in [(PlayerTrack.Kind.audio, AVMediaCharacteristic.audible),
+                                       (.subtitle, .legible)] {
+            guard let group = item.asset.mediaSelectionGroup(forMediaCharacteristic: characteristic)
+            else { continue }
+            let selected = item.currentMediaSelection.selectedMediaOption(in: group)
+            for (idx, option) in group.options.enumerated() {
+                result.append(PlayerTrack(id: "\(kind)-\(idx)", kind: kind,
+                                          title: option.displayName,
+                                          selected: option == selected))
+            }
+        }
+        tracks = result
+    }
+
+    func selectTrack(_ track: PlayerTrack) {
+        guard let item = player.currentItem else { return }
+        let characteristic: AVMediaCharacteristic = track.kind == .audio ? .audible : .legible
+        guard let group = item.asset.mediaSelectionGroup(forMediaCharacteristic: characteristic),
+              let idx = Int(track.id.split(separator: "-").last ?? ""),
+              group.options.indices.contains(idx) else { return }
+        item.select(group.options[idx], in: group)
+        refreshTracks()
+    }
+
+    /// 当前帧截图（AVAssetImageGenerator）。
+    func captureFrame(completion: @escaping (Data?) -> Void) {
+        guard let asset = player.currentItem?.asset else { completion(nil); return }
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        let time = player.currentTime()
+        generator.generateCGImagesAsynchronously(forTimes: [NSValue(time: time)]) { _, image, _, _, _ in
+            let data = image.flatMap { UIImage(cgImage: $0).jpegData(compressionQuality: 0.9) }
+            DispatchQueue.main.async { completion(data) }
         }
     }
 
@@ -156,6 +204,7 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
                     guard let self else { return }
                     switch status {
                     case .readyToPlay:
+                        self.refreshTracks()
                         if self.state == .loading {
                             self.state = .ready
                         }

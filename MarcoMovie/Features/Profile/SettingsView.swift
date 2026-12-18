@@ -36,6 +36,57 @@ struct SettingsView: View {
                 Text("填写后可检查 App 更新（经 livecontainer://install 安装）。留空不检查。")
             }
 
+            BackupSection()
+
+            Section {
+                TextField("WebDAV 地址", text: $draft.webdavURL)
+                    .textInputAutocapitalization(.never).disableAutocorrection(true).keyboardType(.URL)
+                    .onSubmit { store.saveSettings(draft) }
+                TextField("WebDAV 账号", text: $draft.webdavUsername)
+                    .textInputAutocapitalization(.never).disableAutocorrection(true)
+                    .onSubmit { store.saveSettings(draft) }
+                SecureField("WebDAV 应用密码", text: $draft.webdavPassword)
+                    .onSubmit { store.saveSettings(draft) }
+            } header: {
+                Text("WebDAV 同步")
+            } footer: {
+                Text("坚果云填 https://dav.jianguoyun.com/dav/MarcoMovie/ 并使用应用密码。密码加密存储。")
+            }
+
+            Section {
+                SecureField("TMDB API Key / Read Access Token", text: $draft.tmdbAPIKey)
+                    .textInputAutocapitalization(.never)
+                    .disableAutocorrection(true)
+                    .onSubmit { store.saveSettings(draft) }
+            } header: {
+                Text("TMDB 元数据")
+            } footer: {
+                Text("自填 Key 后详情页显示 TMDB 海报、简介与评分（themoviedb.org 免费申请）。Key 加密存储。留空不启用。")
+            }
+
+            Section {
+                TextField("弹弹Play AppId", text: $draft.dandanplayAppId)
+                    .textInputAutocapitalization(.never).disableAutocorrection(true)
+                    .onSubmit { store.saveSettings(draft) }
+                SecureField("弹弹Play AppSecret", text: $draft.dandanplayAppSecret)
+                    .onSubmit { store.saveSettings(draft) }
+                SecureField("assrt Token（射手网）", text: $draft.assrtToken)
+                    .textInputAutocapitalization(.never).disableAutocorrection(true)
+                    .onSubmit { store.saveSettings(draft) }
+                SecureField("OpenSubtitles API Key", text: $draft.openSubtitlesApiKey)
+                    .textInputAutocapitalization(.never).disableAutocorrection(true)
+                    .onSubmit { store.saveSettings(draft) }
+                TextField("OpenSubtitles 账号（下载需要）", text: $draft.openSubtitlesUsername)
+                    .textInputAutocapitalization(.never).disableAutocorrection(true)
+                    .onSubmit { store.saveSettings(draft) }
+                SecureField("OpenSubtitles 密码", text: $draft.openSubtitlesPassword)
+                    .onSubmit { store.saveSettings(draft) }
+            } header: {
+                Text("弹幕与字幕")
+            } footer: {
+                Text("在线弹幕走弹弹Play（doc.dandanplay.com 申请 AppId/AppSecret）；字幕搜索走 assrt（assrt.net 用户页 Token）与 OpenSubtitles（opensubtitles.com/consumers 申请 API Key，下载需填账号密码）。全部加密存储，留空不启用。")
+            }
+
             Section {
                 NavigationLink {
                     LogView()
@@ -45,6 +96,7 @@ struct SettingsView: View {
             }
         }
         .navigationTitle("设置")
+            .mmPageBackground()
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
             draft = store.settings

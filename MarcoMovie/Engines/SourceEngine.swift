@@ -8,7 +8,7 @@ import Foundation
 /// - `nodeDrpy` : Node.js + drpy 源（占位）
 /// - `python`   : Python 源（占位）
 /// - `cspJar`   : CSP jar（安卓 DEX 插件，最高难度，占位）
-/// - `webView`  : WebView 嗅探源（占位）
+/// - `webView`  : WebView 嗅探源（`WebViewEngine`，WKWebView + __mmBridge）
 ///
 /// 所有引擎对上层（Features）暴露同一组异步接口，入参统一为 `SourceConfig`，
 /// 引擎实例本身无状态（或只缓存运行时），同一实例可服务多个同类源配置。

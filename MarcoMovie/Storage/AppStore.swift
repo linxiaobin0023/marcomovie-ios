@@ -112,6 +112,11 @@ final class AppStore: ObservableObject {
             settings = file.settings
             currentSourceId = file.currentSourceId
             AppLogger.shared.log("STORE", "已加载 store.json v\(file.version)：源 \(sources.count) / 收藏 \(favorites.count) / 历史 \(history.count)")
+            // 旧明文凭据迁移：立即加密重存，明文不留在磁盘上。
+            if AppSettings.storedJSONHasPlaintextSecrets(data) {
+                AppLogger.shared.log("STORE", "检测到明文凭据，加密迁移重存")
+                save()
+            }
         } catch {
             // 损坏：备份原文件后重置为空，避免每次启动都崩在解码上。
             let stamp = Int(Date().timeIntervalSince1970)
@@ -266,6 +271,12 @@ final class AppStore: ObservableObject {
         return true
     }
 
+    func importFavorite(_ record: FavoriteRecord) {
+        favorites.append(record); save()
+    }
+    func importHistory(_ record: HistoryRecord) {
+        history.append(record); save()
+    }
     func deleteFavorite(id: UUID) {
         favorites.removeAll { $0.id == id }
         save()

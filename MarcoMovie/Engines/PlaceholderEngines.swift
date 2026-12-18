@@ -3,12 +3,13 @@ import Foundation
 // MARK: - 占位引擎总览
 //
 // drpy（Drpy/DrpyEngine.swift）、Python（Python/PythonSpiderEngine.swift，
-// MM_PYTHON_ENGINE 条件）、CSP 骨架（CSP/CspEngine.swift，JVM 未接入时明确报错）
-// 已接线；本文件只剩 WebView 占位与 Python 的 CI 降级占位。占位实现所有方法直接抛
+// MM_PYTHON_ENGINE 条件）、CSP 骨架（CSP/CspEngine.swift，JVM 未接入时明确报错）、
+// WebView 嗅探（WebView/WebViewEngine.swift）已接线；
+// 本文件只剩 Python 的 CI 降级占位。占位实现所有方法直接抛
 // `EngineError.notImplemented`，并在错误里带上各自的集成路径，
 // UI 层可据此提示「该源类型尚未集成」而不是崩溃或空白。
 //
-// 阶段归属：WebView 嗅探引擎待接入（Phase 2b）；CSP 真 JVM 为 Phase 3。
+// 阶段归属：CSP 真 JVM 为 Phase 3。
 //
 // 每个引擎注释里写清集成路径；真正实现时替换对应类内部即可，
 // `SourceEngine` 协议与 `EngineRegistry` 无需改动。
@@ -57,37 +58,3 @@ final class PythonEngine: SourceEngine {
 }
 
 #endif
-
-// MARK: - WebView（Phase 2）
-
-/// WebView 嗅探源引擎（占位）。
-///
-/// 集成路径：
-/// 1. WKWebView（系统框架，零依赖）加载源站页面，注入 JS 桥 `__mmBridge`：
-///    `window.webkit.messageHandlers.__mmBridge.postMessage(...)` 回传结果。
-/// 2. 页面内脚本负责 DOM 解析（分类/列表/详情）与播放地址嗅探
-///    （拦截 video 元素 src、m3u8 请求），结果经 `__mmBridge` 以 JSON 回传 Swift，
-///    解析为模型；与安卓版 WebView 引擎的注入脚本尽量复用同一套。
-/// 3. WKWebView 必须在主线程创建与操作，引擎内部用 MainActor 串行化请求，
-///    每次调用设超时，避免页面卡死拖住整个源。
-/// 4. `config.api` 为站点首页地址，`config.ext` 可携带注入脚本或解析规则。
-final class WebViewEngine: SourceEngine {
-    let kind: SourceKind = .webView
-    private let path = "WKWebView + __mmBridge JS 桥 + 页面 DOM 解析/播放地址嗅探（Phase 2）"
-
-    func home(config: SourceConfig) async throws -> (categories: [MediaCategory], items: [MediaItem]) {
-        try Placeholder.fail(kind: kind, integrationPath: path)
-    }
-    func category(config: SourceConfig, categoryId: String, page: Int) async throws -> [MediaItem] {
-        try Placeholder.fail(kind: kind, integrationPath: path)
-    }
-    func search(config: SourceConfig, keyword: String, page: Int) async throws -> [MediaItem] {
-        try Placeholder.fail(kind: kind, integrationPath: path)
-    }
-    func detail(config: SourceConfig, itemId: String) async throws -> MediaDetail {
-        try Placeholder.fail(kind: kind, integrationPath: path)
-    }
-    func play(config: SourceConfig, episode: PlayEpisode) async throws -> PlayResult {
-        try Placeholder.fail(kind: kind, integrationPath: path)
-    }
-}

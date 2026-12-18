@@ -1,0 +1,324 @@
+import Foundation
+
+/// HTTP 下载管理：后台 URLSession + 暂停/续传（resumeData）+ 静音保活联动。
+///
+/// - 任务以 DownloadRecord.id 关联，状态/进度回写 AppStore（节流 1 秒）。
+/// - 暂停用 cancel(byProducingResumeData:)，resumeData 存
+///   Application Support/MarcoMovie/resume/<id>.data，重启后可续传。
+/// - 完成文件移入 Documents/Downloads/，fileName 记入记录。
+/// - 有活跃任务时自动开静音保活（若设置允许），全部结束自动关
+///   （不覆盖用户手动开启的保活：仅关闭自己打开的）。
+/// - App 重启后重连后台会话，恢复仍在跑的任务状态。
+final class DownloadManager: NSObject, ObservableObject {
+    static let shared = DownloadManager()
+
+    /// 后台会话标识（与 Debug 的 app.marcomovie.ios.bgdownload 区分，避免互相抢事件）。
+    static let sessionIdentifier = "app.marcomovie.ios.downloads"
+
+    /// AppDelegate 转交的后台事件 completion handler。
+    var backgroundCompletionHandler: (() -> Void)?
+
+    @Published private(set) var speeds: [UUID: Double] = [:] // bytes/sec
+
+    private var tasks: [UUID: URLSessionDownloadTask] = [:]
+    private var lastProgressSave: [UUID: Date] = [:]
+    private var lastBytes: [UUID: (bytes: Int64, date: Date)] = [:]
+    private var keepAliveOwnedByDownloads = false
+
+    private lazy var session: URLSession = {
+        let config = URLSessionConfiguration.background(withIdentifier: Self.sessionIdentifier)
+        config.isDiscretionary = false
+        config.sessionSendsLaunchEvents = true
+        config.allowsCellularAccess = true
+        return URLSession(configuration: config, delegate: self, delegateQueue: nil)
+    }()
+
+    private override init() {
+        super.init()
+        // 触发会话创建并重连系统里仍存活的后台任务。
+        session.getAllTasks { [weak self] existing in
+            guard let self else { return }
+            DispatchQueue.main.async {
+                for task in existing {
+                    guard let downloadTask = task as? URLSessionDownloadTask,
+                          let id = self.recordId(for: downloadTask) else { continue }
+                    self.tasks[id] = downloadTask
+                    AppLogger.shared.log("DOWNLOAD", "重连后台任务 \(id.uuidString.prefix(8)) state=\(downloadTask.state.rawValue)")
+                }
+                self.refreshKeepAlive()
+            }
+        }
+    }
+
+    // MARK: - 目录
+
+    static var downloadsDirectory: URL {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+        let dir = docs.appendingPathComponent("Downloads", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private var resumeDirectory: URL {
+        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        let dir = support.appendingPathComponent("MarcoMovie/resume", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private func resumeDataURL(for id: UUID) -> URL {
+        resumeDirectory.appendingPathComponent("\(id.uuidString).data")
+    }
+
+    func localFileURL(for record: DownloadRecord) -> URL? {
+        guard let fileName = record.fileName else { return nil }
+        let url = Self.downloadsDirectory.appendingPathComponent(fileName)
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+
+    // MARK: - 操作
+
+    /// 新建下载（标题 + 直链 + 可选请求头）。m3u8 请先解析为直链或走切片方案，
+    /// 本管理器只下单个文件。
+    @discardableResult
+    func enqueue(title: String, url: String, headers: [String: String] = [:]) -> DownloadRecord? {
+        guard URL(string: url) != nil else {
+            AppLogger.shared.log("DOWNLOAD", "URL 无效: \(url)")
+            return nil
+        }
+        let record = DownloadRecord(title: title, url: url, state: "pending",
+                                    headers: headers.isEmpty ? nil : headers)
+        AppStore.shared.addDownload(record)
+        start(record)
+        return record
+    }
+
+    func start(_ record: DownloadRecord) {
+        guard tasks[record.id] == nil else { return }
+        var task: URLSessionDownloadTask
+        if let resumeData = try? Data(contentsOf: resumeDataURL(for: record.id)),
+           !resumeData.isEmpty {
+            task = session.downloadTask(withResumeData: resumeData)
+            AppLogger.shared.log("DOWNLOAD", "续传 \(record.title) resumeData=\(resumeData.count)B")
+        } else {
+            guard let url = URL(string: record.url) else { return }
+            var request = URLRequest(url: url)
+            for (key, value) in record.headers ?? [:] {
+                request.setValue(value, forHTTPHeaderField: key)
+            }
+            task = session.downloadTask(with: request)
+            AppLogger.shared.log("DOWNLOAD", "开始下载 \(record.title) \(record.url)")
+        }
+        task.taskDescription = record.id.uuidString
+        tasks[record.id] = task
+        update(record.id) { $0.state = "downloading"; $0.errorMessage = nil }
+        task.resume()
+        refreshKeepAlive()
+    }
+
+    func pause(_ record: DownloadRecord) {
+        guard let task = tasks[record.id] else {
+            update(record.id) { $0.state = "paused" }
+            return
+        }
+        task.cancel(byProducingResumeData: { [weak self] data in
+            guard let self else { return }
+            if let data = data, !data.isEmpty {
+                try? data.write(to: self.resumeDataURL(for: record.id), options: .atomic)
+            }
+            DispatchQueue.main.async {
+                self.tasks[record.id] = nil
+                self.speeds[record.id] = nil
+                self.update(record.id) { $0.state = "paused" }
+                self.refreshKeepAlive()
+                AppLogger.shared.log("DOWNLOAD", "已暂停 \(record.title)")
+            }
+        })
+    }
+
+    func resume(_ record: DownloadRecord) {
+        start(record)
+    }
+
+    func cancel(_ record: DownloadRecord) {
+        tasks[record.id]?.cancel()
+        tasks[record.id] = nil
+        speeds[record.id] = nil
+        try? FileManager.default.removeItem(at: resumeDataURL(for: record.id))
+        update(record.id) { $0.state = "failed"; $0.errorMessage = "已取消" }
+        refreshKeepAlive()
+    }
+
+    /// 删除记录并清理本地文件与 resumeData。
+    func delete(_ record: DownloadRecord) {
+        tasks[record.id]?.cancel()
+        tasks[record.id] = nil
+        speeds[record.id] = nil
+        try? FileManager.default.removeItem(at: resumeDataURL(for: record.id))
+        if let fileName = record.fileName {
+            try? FileManager.default.removeItem(
+                at: Self.downloadsDirectory.appendingPathComponent(fileName))
+        }
+        AppStore.shared.deleteDownload(id: record.id)
+        refreshKeepAlive()
+    }
+
+    func isActive(_ record: DownloadRecord) -> Bool {
+        tasks[record.id] != nil
+    }
+
+    // MARK: - 内部
+
+    private func recordId(for task: URLSessionTask) -> UUID? {
+        guard let desc = task.taskDescription else { return nil }
+        return UUID(uuidString: desc)
+    }
+
+    private func update(_ id: UUID, mutate: (inout DownloadRecord) -> Void) {
+        guard var record = AppStore.shared.downloads.first(where: { $0.id == id }) else { return }
+        mutate(&record)
+        AppStore.shared.updateDownload(record)
+    }
+
+    /// 有活跃下载且设置允许保活时开静音保活；无活跃时关掉自己开的。
+    private func refreshKeepAlive() {
+        let hasActive = !tasks.isEmpty
+        if hasActive, AppStore.shared.settings.keepAliveEnabled,
+           !KeepAliveManager.shared.keepAliveOn {
+            KeepAliveManager.shared.setKeepAlive(true)
+            keepAliveOwnedByDownloads = true
+            AppLogger.shared.log("DOWNLOAD", "下载中，自动开启静音保活")
+        } else if !hasActive, keepAliveOwnedByDownloads {
+            KeepAliveManager.shared.setKeepAlive(false)
+            keepAliveOwnedByDownloads = false
+            AppLogger.shared.log("DOWNLOAD", "下载结束，关闭静音保活")
+        }
+    }
+
+    private func suggestedFileName(for record: DownloadRecord, response: URLResponse?) -> String {
+        if let suggested = response?.suggestedFilename, !suggested.isEmpty,
+           suggested.contains(".") {
+            return uniqueFileName(suggested)
+        }
+        let ext = URL(string: record.url)?.pathExtension ?? ""
+        let base = record.title
+            .components(separatedBy: CharacterSet(charactersIn: "/\\:*?\"<>|"))
+            .joined(separator: "_")
+        return uniqueFileName(ext.isEmpty ? "\(base).mp4" : "\(base).\(ext)")
+    }
+
+    private func uniqueFileName(_ name: String) -> String {
+        var candidate = name
+        var counter = 1
+        while FileManager.default.fileExists(
+            atPath: Self.downloadsDirectory.appendingPathComponent(candidate).path) {
+            let ext = (name as NSString).pathExtension
+            let stem = (name as NSString).deletingPathExtension
+            candidate = ext.isEmpty ? "\(stem) (\(counter))" : "\(stem) (\(counter)).\(ext)"
+            counter += 1
+        }
+        return candidate
+    }
+}
+
+// MARK: - URLSessionDownloadDelegate
+
+extension DownloadManager: URLSessionDownloadDelegate {
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                    didWriteData bytesWritten: Int64, totalBytesWritten: Int64,
+                    totalBytesExpectedToWrite: Int64) {
+        guard let id = recordId(for: downloadTask) else { return }
+        DispatchQueue.main.async {
+            // 速度估算
+            let now = Date()
+            if let last = self.lastBytes[id] {
+                let dt = now.timeIntervalSince(last.date)
+                if dt >= 0.5 {
+                    self.speeds[id] = Double(totalBytesWritten - last.bytes) / dt
+                    self.lastBytes[id] = (totalBytesWritten, now)
+                }
+            } else {
+                self.lastBytes[id] = (totalBytesWritten, now)
+            }
+            // 进度落盘节流 1 秒，避免每包写 store.json
+            if let lastSave = self.lastProgressSave[id],
+               now.timeIntervalSince(lastSave) < 1 {
+                return
+            }
+            self.lastProgressSave[id] = now
+            self.update(id) { record in
+                record.state = "downloading"
+                record.downloadedBytes = totalBytesWritten
+                record.totalBytes = totalBytesExpectedToWrite
+                record.progress = totalBytesExpectedToWrite > 0
+                    ? Double(totalBytesWritten) / Double(totalBytesExpectedToWrite) : 0
+            }
+        }
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                    didFinishDownloadingTo location: URL) {
+        guard let id = recordId(for: downloadTask),
+              let record = AppStore.shared.downloads.first(where: { $0.id == id }) else { return }
+        let fileName = suggestedFileName(for: record, response: downloadTask.response)
+        let dest = Self.downloadsDirectory.appendingPathComponent(fileName)
+        do {
+            try FileManager.default.moveItem(at: location, to: dest)
+            let size = (try? FileManager.default.attributesOfItem(atPath: dest.path)[.size] as? NSNumber)?.int64Value
+            DispatchQueue.main.async {
+                self.update(id) { r in
+                    r.state = "completed"
+                    r.progress = 1
+                    r.fileName = fileName
+                    if let size = size { r.downloadedBytes = size; r.totalBytes = size }
+                    r.errorMessage = nil
+                }
+            }
+            try? FileManager.default.removeItem(at: resumeDataURL(for: id))
+            AppLogger.shared.log("DOWNLOAD", "下载完成 \(record.title) -> Downloads/\(fileName)")
+        } catch {
+            DispatchQueue.main.async {
+                self.update(id) { r in
+                    r.state = "failed"
+                    r.errorMessage = "保存失败: \(error.localizedDescription)"
+                }
+            }
+            AppLogger.shared.log("DOWNLOAD", "保存失败 \(record.title): \(error.localizedDescription)")
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    didCompleteWithError error: Error?) {
+        guard let id = recordId(for: task) else { return }
+        DispatchQueue.main.async {
+            self.tasks[id] = nil
+            self.speeds[id] = nil
+            self.lastBytes[id] = nil
+            if let error = error as NSError? {
+                // 暂停走 cancel(byProducingResumeData)，此处会收到 cancelled；
+                // 若记录已是 paused/completed 不覆盖。
+                let current = AppStore.shared.downloads.first(where: { $0.id == id })
+                if current?.state == "downloading" || current?.state == "pending" {
+                    if let resumeData = error.userInfo[NSURLSessionDownloadTaskResumeData] as? Data,
+                       !resumeData.isEmpty {
+                        try? resumeData.write(to: self.resumeDataURL(for: id), options: .atomic)
+                    }
+                    self.update(id) { r in
+                        r.state = "failed"
+                        r.errorMessage = error.localizedDescription
+                    }
+                    AppLogger.shared.log("DOWNLOAD", "下载失败 \(id.uuidString.prefix(8)): \(error.localizedDescription)")
+                }
+            }
+            self.refreshKeepAlive()
+        }
+    }
+
+    func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
+        AppLogger.shared.log("DOWNLOAD", "后台会话事件处理完毕")
+        DispatchQueue.main.async {
+            self.backgroundCompletionHandler?()
+            self.backgroundCompletionHandler = nil
+        }
+    }
+}

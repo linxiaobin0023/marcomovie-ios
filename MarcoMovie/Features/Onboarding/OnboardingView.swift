@@ -1,0 +1,413 @@
+import SwiftUI
+import UIKit
+import UniformTypeIdentifiers
+
+/// 首次启动引导（对齐安卓无源空状态）：欢迎 + 不内置资源说明 + 导入方式选择。
+/// D4 极简毛玻璃：黑白灰、20pt 边距、8pt 节奏、玻璃卡片、墨色主按钮。
+struct OnboardingView: View {
+    @EnvironmentObject private var store: AppStore
+    var onFinish: () -> Void
+
+    @State private var showPasteImport = false
+    @State private var showScanner = false
+    @State private var showFileImporter = false
+    @State private var clipboardURL: String? = nil
+    @State private var isImportingClipboard = false
+    @State private var errorMessage: String? = nil
+    @State private var noticeMessage: String? = nil
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                Spacer(minLength: 56)
+                Image(systemName: "play.rectangle.on.rectangle")
+                    .font(.system(size: 44, weight: .light))
+                    .foregroundColor(MMDesign.textPrimary)
+                Text("欢迎使用\nMarco Movie")
+                    .font(.system(size: 34, weight: .bold))
+                    .tracking(-0.8)
+                    .foregroundColor(MMDesign.textPrimary)
+                    .padding(.top, 24)
+                Text("Marco Movie 不内置任何影视资源，片源由你自己导入。导入订阅后即可浏览、搜索和播放；也可以先跳过，看看推荐榜单。")
+                    .font(.system(size: 15))
+                    .lineSpacing(4)
+                    .foregroundColor(MMDesign.textSecondary)
+                    .padding(.top, 14)
+
+                if clipboardURL != nil {
+                    clipboardBanner.padding(.top, 28)
+                }
+
+                VStack(spacing: 12) {
+                    optionRow(icon: "link", title: "粘贴订阅链接",
+                              subtitle: "TVBox / CatVod 风格配置地址") {
+                        showPasteImport = true
+                    }
+                    optionRow(icon: "qrcode.viewfinder", title: "扫码导入",
+                              subtitle: "扫描订阅地址二维码") {
+                        showScanner = true
+                    }
+                    optionRow(icon: "folder", title: "本地文件",
+                              subtitle: "导入手机里的配置文件") {
+                        showFileImporter = true
+                    }
+                }
+                .padding(.top, 32)
+
+                Button { finish() } label: {
+                    Text("开始使用")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundColor(MMDesign.onInk)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 54)
+                        .background(MMDesign.ink)
+                        .clipShape(Capsule())
+                }
+                .buttonStyle(MMPressStyle(scale: 0.98))
+                .padding(.top, 28)
+
+                Text("尚未导入片源配置，可先导入订阅源或查看推荐榜单")
+                    .font(.system(size: 12.5))
+                    .foregroundColor(MMDesign.textTertiary)
+                    .frame(maxWidth: .infinity)
+                    .multilineTextAlignment(.center)
+                    .padding(.top, 16)
+                Spacer(minLength: 40)
+            }
+            .padding(.horizontal, MMDesign.Space.page)
+        }
+        .mmPageBackground()
+        .onAppear { detectClipboard() }
+        .sheet(isPresented: $showPasteImport) {
+            SubscriptionImportView(initialURL: clipboardURL ?? "",
+                                   onImported: { finish() })
+                .environmentObject(store)
+        }
+        .sheet(isPresented: $showScanner) {
+            QRScannerView { text in
+                Task { await importURL(text) }
+            }
+        }
+        .fileImporter(isPresented: $showFileImporter,
+                      allowedContentTypes: [.json, .plainText, .data]) { result in
+            handleFile(result)
+        }
+        .alert("导入失败", isPresented: errorBinding) {
+            Button("好", role: .cancel) { errorMessage = nil }
+        } message: { Text(errorMessage ?? "") }
+        .alert("完成", isPresented: noticeBinding) {
+            Button("好", role: .cancel) { noticeMessage = nil }
+        } message: { Text(noticeMessage ?? "") }
+    }
+
+    private var errorBinding: Binding<Bool> {
+        Binding(get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } })
+    }
+    private var noticeBinding: Binding<Bool> {
+        Binding(get: { noticeMessage != nil }, set: { if !$0 { noticeMessage = nil } })
+    }
+
+    private func optionRow(icon: String, title: String, subtitle: String,
+                           action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 14) {
+                Image(systemName: icon)
+                    .font(.system(size: 19, weight: .medium))
+                    .foregroundColor(MMDesign.textPrimary)
+                    .frame(width: 44, height: 44)
+                    .mmGlass(radius: 22)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundColor(MMDesign.textPrimary)
+                    Text(subtitle)
+                        .font(.system(size: 13))
+                        .foregroundColor(MMDesign.textTertiary)
+                }
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(MMDesign.textTertiary)
+            }
+            .padding(16)
+            .mmCard()
+        }
+        .buttonStyle(MMPressStyle(scale: 0.98))
+    }
+
+    private var clipboardBanner: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "doc.on.clipboard")
+                .font(.system(size: 16, weight: .medium))
+            VStack(alignment: .leading, spacing: 2) {
+                Text("检测到剪贴板链接")
+                    .font(.system(size: 14, weight: .semibold))
+                Text(clipboardURL ?? "")
+                    .font(.system(size: 12.5))
+                    .foregroundColor(MMDesign.textTertiary)
+                    .lineLimit(1)
+            }
+            Spacer()
+            Button {
+                Task { await importURL(clipboardURL ?? "") }
+            } label: {
+                if isImportingClipboard {
+                    ProgressView().frame(width: 64, height: 34)
+                } else {
+                    Text("一键导入")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(MMDesign.onInk)
+                        .frame(width: 76, height: 34)
+                        .background(MMDesign.ink)
+                        .clipShape(Capsule())
+                }
+            }
+            .disabled(isImportingClipboard)
+        }
+        .foregroundColor(MMDesign.textPrimary)
+        .padding(16)
+        .mmGlass(radius: MMDesign.Radius.card)
+    }
+
+    // MARK: - 剪贴板 / 导入
+
+    /// 只用 hasURLs 探测，不读内容，避免无谓触发粘贴提示；
+    /// 确认是链接后再读字符串校验形态。
+    private func detectClipboard() {
+        guard UIPasteboard.general.hasURLs || UIPasteboard.general.hasStrings else { return }
+        guard let text = UIPasteboard.general.string?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              Self.looksLikeSubscriptionURL(text) else { return }
+        clipboardURL = text
+    }
+
+    static func looksLikeSubscriptionURL(_ text: String) -> Bool {
+        guard text.count < 2048, !text.contains(" "),
+              let url = URL(string: text),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              url.host != nil else { return false }
+        return true
+    }
+
+    private func importURL(_ text: String) async {
+        let urlString = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard Self.looksLikeSubscriptionURL(urlString) else {
+            errorMessage = "这不像一个订阅链接。"
+            return
+        }
+        isImportingClipboard = true
+        defer { isImportingClipboard = false }
+        do {
+            let count = try await SubscriptionImportHelper.importURL(urlString, store: store)
+            noticeMessage = "导入成功，共 \(count) 个源。"
+            finish()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func handleFile(_ result: Result<URL, Error>) {
+        switch result {
+        case .failure(let error):
+            errorMessage = error.localizedDescription
+        case .success(let url):
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            do {
+                let data = try Data(contentsOf: url)
+                guard let text = String(data: data, encoding: .utf8) else {
+                    errorMessage = "文件不是 UTF-8 文本配置。"
+                    return
+                }
+                let count = try SubscriptionImportHelper.importText(
+                    text, name: url.deletingPathExtension().lastPathComponent, store: store)
+                noticeMessage = "导入成功，共 \(count) 个源。"
+                finish()
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func finish() {
+        var settings = store.settings
+        settings.hasCompletedOnboarding = true
+        store.saveSettings(settings)
+        onFinish()
+    }
+}
+
+/// 订阅导入共享逻辑（引导页/剪贴板/本地文件/源管理共用落库路径）。
+enum SubscriptionImportHelper {
+    @MainActor
+    static func importURL(_ urlString: String, store: AppStore) async throws -> Int {
+        let existing = store.subscriptions.first { $0.url == urlString }
+        let subscriptionId = existing?.id ?? UUID()
+        let parsed = try await SubscriptionImporter.fetch(urlString: urlString,
+                                                          subscriptionId: subscriptionId)
+        let host = URL(string: urlString)?.host ?? "订阅"
+        let record = SubscriptionRecord(
+            id: subscriptionId, url: urlString,
+            name: existing?.name ?? host,
+            spiderJar: parsed.spiderJar,
+            siteCount: parsed.sites.count,
+            updatedAt: Date(),
+            createdAt: existing?.createdAt ?? Date())
+        store.applySubscription(record, parsed: parsed)
+        return parsed.sites.count
+    }
+
+    @MainActor
+    static func importText(_ text: String, name: String, store: AppStore) throws -> Int {
+        let subscriptionId = UUID()
+        let parsed = try SubscriptionParser.parse(text: text, baseURL: nil,
+                                                  subscriptionId: subscriptionId)
+        let record = SubscriptionRecord(
+            id: subscriptionId, url: "file://\(name)",
+            name: name.isEmpty ? "本地配置" : name,
+            spiderJar: parsed.spiderJar,
+            siteCount: parsed.sites.count,
+            updatedAt: Date(), createdAt: Date())
+        store.applySubscription(record, parsed: parsed)
+        return parsed.sites.count
+    }
+}
+
+// MARK: - 无源首页推荐榜单
+
+/// 无源时首页展示：今日首推大卡 + 各榜单横滑行。
+/// 点条目：已导入源则全站搜索该片；无源引导导入。
+struct HomeRecommendationsView: View {
+    @EnvironmentObject private var store: AppStore
+    var onImportTap: () -> Void
+
+    @State private var sections: [RecommendationSection] = []
+    @State private var isLoading = true
+    @State private var searchTitle: String? = nil
+    @State private var showImportGuide = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if isLoading {
+                MMSkeletonGrid().padding(.top, 24)
+            } else if sections.isEmpty {
+                EmptyStateView(
+                    title: "尚未导入片源配置",
+                    message: "可先导入订阅源或查看推荐榜单",
+                    systemImage: "antenna.radiowaves.left.and.right")
+                    .frame(minHeight: 280)
+            } else {
+                ForEach(sections) { section in
+                    SectionHeader(title: section.title)
+                        .padding(.top, 30)
+                        .padding(.bottom, 14)
+                    if section.id == "today", let hero = section.items.first {
+                        heroCard(hero)
+                        posterRow(Array(section.items.dropFirst()))
+                            .padding(.top, 14)
+                    } else {
+                        posterRow(section.items)
+                    }
+                }
+            }
+        }
+        .task {
+            sections = await RecommendationService.fetchSections()
+            isLoading = false
+        }
+        .background(
+            NavigationLink(
+                destination: SearchView(initialKeyword: searchTitle ?? ""),
+                isActive: Binding(get: { searchTitle != nil },
+                                  set: { if !$0 { searchTitle = nil } })
+            ) { EmptyView() }
+            .hidden()
+        )
+        .alert("先导入片源", isPresented: $showImportGuide) {
+            Button("去导入") { onImportTap() }
+            Button("先看看", role: .cancel) {}
+        } message: {
+            Text("尚未导入片源配置，可先导入订阅源或查看推荐榜单。导入后就能搜这部片了。")
+        }
+    }
+
+    private func tap(_ item: RecommendationItem) {
+        if store.sources.isEmpty {
+            showImportGuide = true
+        } else {
+            searchTitle = item.title
+        }
+    }
+
+    private func heroCard(_ item: RecommendationItem) -> some View {
+        Button { tap(item) } label: {
+            ZStack(alignment: .bottomLeading) {
+                PosterView(urlString: item.posterURL, fillFrame: true)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 220)
+                    .clipped()
+                LinearGradient(colors: [.clear, .black.opacity(0.72)],
+                               startPoint: .center, endPoint: .bottom)
+                VStack(alignment: .leading, spacing: 4) {
+                    if let rating = item.rating, rating > 0 {
+                        Text(String(format: "★ %.1f", rating))
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundColor(.white.opacity(0.85))
+                    }
+                    Text(item.title)
+                        .font(.system(size: 24, weight: .bold))
+                        .tracking(-0.5)
+                        .foregroundColor(.white)
+                        .lineLimit(1)
+                    if let overview = item.overview, !overview.isEmpty {
+                        Text(overview)
+                            .font(.system(size: 13))
+                            .foregroundColor(.white.opacity(0.75))
+                            .lineLimit(2)
+                    }
+                }
+                .padding(18)
+            }
+            .clipShape(RoundedRectangle(cornerRadius: MMDesign.Radius.card))
+            .padding(.horizontal, MMDesign.Space.page)
+        }
+        .buttonStyle(MMPressStyle(scale: 0.98))
+    }
+
+    private func posterRow(_ items: [RecommendationItem]) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(alignment: .top, spacing: 12) {
+                ForEach(items) { item in
+                    Button { tap(item) } label: {
+                        VStack(alignment: .leading, spacing: 8) {
+                            PosterView(urlString: item.posterURL, fillFrame: true)
+                                .frame(width: 108, height: 152)
+                                .clipShape(RoundedRectangle(cornerRadius: MMDesign.Radius.poster))
+                            Text(item.title)
+                                .font(MMDesign.Typography.cardTitle)
+                                .foregroundColor(MMDesign.textPrimary)
+                                .lineLimit(1)
+                            Text(metaText(item))
+                                .font(MMDesign.Typography.caption)
+                                .foregroundColor(MMDesign.textTertiary)
+                                .lineLimit(1)
+                        }
+                        .frame(width: 108)
+                    }
+                    .buttonStyle(MMPressStyle(scale: 0.97))
+                }
+            }
+            .padding(.horizontal, MMDesign.Space.page)
+        }
+    }
+
+    private func metaText(_ item: RecommendationItem) -> String {
+        var parts: [String] = []
+        if let rating = item.rating, rating > 0 {
+            parts.append(String(format: "★ %.1f", rating))
+        }
+        if let year = item.year, !year.isEmpty { parts.append(year) }
+        return parts.joined(separator: " · ")
+    }
+}
