@@ -32,6 +32,8 @@ set -e
 if [ "$BUILD_STATUS" -ne 0 ]; then
   echo "BUILD FAILED (exit $BUILD_STATUS). Last errors:"
   grep -E "error:" build.log | head -n 50 || true
+  ERRORS=$(grep -E "error:" build.log | head -n 20 | sed 's/%/%25/g' | tr '\n' '|' | cut -c1-3000)
+  echo "::error title=BUILDERROR::$ERRORS"
   exit "$BUILD_STATUS"
 fi
 
