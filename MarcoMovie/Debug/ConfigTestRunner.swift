@@ -14,6 +14,7 @@ enum ConfigTestRunner {
         var name: String
         var engine: String
         var status: String          // ok / error / skipped
+        var api: String?
         var message: String?
         var elapsedMs: Int?
         var itemCount: Int?
@@ -88,7 +89,9 @@ enum ConfigTestRunner {
                 report.results.append(SiteResult(
                     key: site.siteKey ?? site.name, name: site.name,
                     engine: site.kind.rawValue, status: "skipped",
-                    message: "引擎待接入", elapsedMs: nil, itemCount: nil, categoryCount: nil))
+                    api: site.api,
+                    message: "引擎待接入 type=\(site.siteType.map(String.init) ?? "-")",
+                    elapsedMs: nil, itemCount: nil, categoryCount: nil))
                 continue
             }
             guard testedCount < maxTestedSites else {
@@ -96,6 +99,7 @@ enum ConfigTestRunner {
                 report.results.append(SiteResult(
                     key: site.siteKey ?? site.name, name: site.name,
                     engine: site.kind.rawValue, status: "skipped",
+                    api: site.api,
                     message: "超过试跑上限 \(maxTestedSites)", elapsedMs: nil,
                     itemCount: nil, categoryCount: nil))
                 continue
@@ -128,13 +132,13 @@ enum ConfigTestRunner {
                 try await engine.home(config: site)
             }
             return SiteResult(key: site.siteKey ?? site.name, name: site.name,
-                              engine: site.kind.rawValue, status: "ok", message: nil,
+                              engine: site.kind.rawValue, status: "ok", api: site.api, message: nil,
                               elapsedMs: Int(Date().timeIntervalSince(start) * 1000),
                               itemCount: home.items.count,
                               categoryCount: home.categories.count)
         } catch {
             return SiteResult(key: site.siteKey ?? site.name, name: site.name,
-                              engine: site.kind.rawValue, status: "error",
+                              engine: site.kind.rawValue, status: "error", api: site.api,
                               message: error.localizedDescription,
                               elapsedMs: Int(Date().timeIntervalSince(start) * 1000),
                               itemCount: nil, categoryCount: nil)

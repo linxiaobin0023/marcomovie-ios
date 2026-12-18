@@ -129,6 +129,20 @@ for s in r["results"]:
 def esc(t):
     return str(t).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
 parts = [f"total={r['totalSites']} tested={r['tested']} ok={r['ok']} failed={r['failed']} skipped={r['skipped']}"]
+# 引擎分布 + skipped 原因分布：全 skipped 的配置靠这个判读（CSP/Python/XML 占比）。
+from collections import Counter
+kinds = Counter(s["engine"] for s in r["results"])
+if kinds:
+    parts.append("kinds=" + ",".join(f"{k}:{v}" for k, v in kinds.most_common()))
+skip_reasons = Counter(
+    f"{s['engine']}/{str(s.get('message') or '')[:40]}"
+    for s in r["results"] if s["status"] == "skipped")
+if skip_reasons:
+    parts.append("skipReasons=" + ",".join(f"{k}:{v}" for k, v in skip_reasons.most_common()))
+# 全 skipped 时附样本 api 判读形态；正常配置不占 annotation 长度。
+skipped_sample = [s for s in r["results"] if s["status"] == "skipped"][:5] if r["tested"] == 0 else []
+for s in skipped_sample:
+    parts.append(f"SKIP {s['name']} [{s['engine']}] api={str(s.get('api') or '')[:120]}")
 if r.get("importError"):
     parts.append("importError=" + str(r["importError"])[:500])
 for s in r["results"]:
