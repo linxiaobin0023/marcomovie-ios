@@ -742,7 +742,7 @@ private final class JSRuntime {
             globalThis.__mm_ready = true;
           } catch (error) {
             globalThis.__mm_loadError =
-              String((error && error.message || error) + '\n' + (error && error.stack || ''));
+              String((error && error.message || error) + '\\n' + (error && error.stack || ''));
           }
         })();
         """
@@ -1210,10 +1210,10 @@ private final class JSRuntime {
         Promise.resolve(result).then(function(value) {
           __mm_done(callId, typeof value === 'string' ? value : JSON.stringify(value === undefined ? null : value));
         }, function(error) {
-          __mm_fail(callId, String((error && error.message || error) + '\n' + (error && error.stack || '')));
+          __mm_fail(callId, String((error && error.message || error) + '\\n' + (error && error.stack || '')));
         });
       } catch (error) {
-        __mm_fail(callId, String((error && error.message || error) + '\n' + (error && error.stack || '')));
+        __mm_fail(callId, String((error && error.message || error) + '\\n' + (error && error.stack || '')));
       }
     }
     """

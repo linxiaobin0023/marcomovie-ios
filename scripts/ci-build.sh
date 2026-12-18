@@ -78,8 +78,11 @@ if [ -n "$SIM_UDID" ]; then
   xcodebuild test -project MarcoMovie.xcodeproj -scheme MarcoMovie \
     -destination "id=$SIM_UDID" -derivedDataPath build/SimDerivedData \
     CODE_SIGNING_ALLOWED=NO > sim-test.log 2>&1
-  echo "SIMTEST unit test exit: $?"
+  UNIT_EXIT=$?
+  echo "SIMTEST unit test exit: $UNIT_EXIT"
   grep -E "Test Suite|tests? (passed|failed)|error:" sim-test.log | tail -n 30
+  UNIT_SUMMARY=$(grep -E "Executed [0-9]+ tests|error:" sim-test.log | tail -n 5 | tr '\n' ' ' | sed 's/%/%25/g')
+  echo "::notice title=UNITTEST::exit=$UNIT_EXIT $UNIT_SUMMARY"
   echo "== Config compatibility test (report-only) =="
   # 逐份订阅：带 -MMConfigTest 参数启动 App，App 自动导入并试跑站点，
   # 结果写容器 Documents/config-test.json；轮询 done=true（上限 10 分钟/份）。
