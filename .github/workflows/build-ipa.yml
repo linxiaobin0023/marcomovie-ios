@@ -7,51 +7,18 @@ on:
 
 jobs:
   build:
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Install XcodeGen
-        run: brew install xcodegen
-
-      - name: Generate Xcode project
-        run: xcodegen generate
-
-      # 可选检查：runner 上有 SwiftLint 才跑，没有就跳过；
-      # continue-on-error 保证它永远不会让 CI 失败。
-      - name: SwiftLint (optional)
-        continue-on-error: true
-        run: |
-          if command -v swiftlint >/dev/null 2>&1; then
-            swiftlint lint --quiet || true
-          else
-            echo "SwiftLint not installed on this runner; skipping."
-          fi
-
-      - name: Build (unsigned)
-        run: |
-          set -o pipefail
-          xcodebuild -project MarcoMovie.xcodeproj -scheme MarcoMovie -configuration Release -sdk iphoneos -destination generic/platform=iOS -derivedDataPath build/DerivedData CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build 2>&1 | tee build.log
-
-      - name: Package IPA
-        run: |
-          APP_PATH=$(find build/DerivedData/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -n 1)
-          echo "App: $APP_PATH"
-          test -n "$APP_PATH"
-          rm -rf build/Payload MarcoMovie.ipa
-          mkdir -p build/Payload
-          cp -R "$APP_PATH" build/Payload/
-          (cd build && zip -qry ../MarcoMovie.ipa Payload)
-          ls -lh MarcoMovie.ipa
-
+      - uses: actions/checkout@v4
+      - name: Build IPA
+        run: bash scripts/ci-build.sh
       - name: Upload IPA artifact
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: MarcoMovie-ipa
           path: MarcoMovie.ipa
           if-no-files-found: error
-
       - name: Upload build log on failure
         if: failure()
         uses: actions/upload-artifact@v4
