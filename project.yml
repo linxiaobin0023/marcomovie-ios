@@ -39,6 +39,13 @@ targets:
       - package: MPVKit
         product: MPVKit
       # END MPV ENGINE
+      # BEGIN BT ENGINE（scripts/fetch-libtorrent.sh 失败时整块剥离降级）
+      - framework: Vendor/LibTorrent.xcframework
+        embed: true
+      # LibTorrent 动态链接的 OpenSSL，必须一并嵌入
+      - framework: Vendor/OpenSSL.xcframework
+        embed: true
+      # END BT ENGINE
       # BEGIN CSP JVM（scripts/ci-build.sh 拉取/构建失败时整块剥离降级）
       # OpenJDK Zero 静态库：只 link 不 embed（无动态库产物）；
       # libz + libc++ 为未定义符号分析得出的额外系统库
@@ -90,6 +97,12 @@ targets:
         # 任一块被剥离都不影响另一块的编译条件。
         OTHER_SWIFT_FLAGS: "$(inherited) -D MM_MPV_ENGINE"
         # END MPV ENGINE
+        # BEGIN BT ENGINE
+        # Swift 条件走 sdk 条件键（与 MPV 的 OTHER_SWIFT_FLAGS 无条件键
+        # 不冲突，任意剥离互不影响）。
+        "OTHER_SWIFT_FLAGS[sdk=iphoneos*]": "$(inherited) -D MM_BT_ENGINE"
+        "OTHER_SWIFT_FLAGS[sdk=iphonesimulator*]": "$(inherited) -D MM_BT_ENGINE"
+        # END BT ENGINE
         # BEGIN CSP JVM
         # Swift 条件走 sdk 条件键：与 PYTHON 块的无条件
         # SWIFT_ACTIVE_COMPILATION_CONDITIONS 叠加（$(inherited) 带入
@@ -105,16 +118,9 @@ targets:
           - "$(inherited)"
           - "$(SRCROOT)/Vendor/OpenJDK/OpenJDK.xcframework/ios-arm64/Headers"
           - "$(SRCROOT)/Vendor/OpenJDK/OpenJDK.xcframework/ios-arm64_x86_64-simulator/Headers"
-        # HotSpot 通过符号名绑定 JNI。仅调用 loadfunctions() 会漏掉 DNS、
-        # NetworkInterface 等 26 个符号，要求链接器保留本平台的整个 JVM 静态库。
-        "OTHER_LDFLAGS[sdk=iphoneos*]":
+        OTHER_LDFLAGS:
           - "$(inherited)"
           - "-lc++"
-          - "-Wl,-export_dynamic,-force_load,$(BUILT_PRODUCTS_DIR)/libdevice.a"
-        "OTHER_LDFLAGS[sdk=iphonesimulator*]":
-          - "$(inherited)"
-          - "-lc++"
-          - "-Wl,-export_dynamic,-force_load,$(BUILT_PRODUCTS_DIR)/libsim.a"
         # 上游示例工程要求：debug dylib 会让静态 JVM 符号/启动路径出问题。
         ENABLE_DEBUG_DYLIB: NO
         # END CSP JVM

@@ -14,6 +14,7 @@ struct HomeView: View {
     @State private var clipboardURL: String? = nil
     @State private var showImport = false
     @State private var isImportingClipboard = false
+    @State private var showAIRecommend = false
 
     var body: some View {
         NavigationStack {
@@ -21,6 +22,9 @@ struct HomeView: View {
                 VStack(alignment: .leading, spacing: 0) {
                     greetingHeader
                     searchBar
+                    if AIService.isEnabled {
+                        aiEntry
+                    }
                     if !store.history.isEmpty {
                         SectionHeader(title: "接着看", subtitle: "全部")
                             .padding(.top, 30)
@@ -86,6 +90,9 @@ struct HomeView: View {
             }
             .task(id: store.currentSourceId) { await reload() }
             .onAppear { detectClipboard() }
+            .sheet(isPresented: $showAIRecommend) {
+                AIRecommendView().environmentObject(store)
+            }
             .sheet(isPresented: $showImport) {
                 SubscriptionImportView(initialURL: clipboardURL ?? "")
                     .environmentObject(store)
@@ -159,6 +166,37 @@ struct HomeView: View {
         .buttonStyle(MMPressStyle(scale: 0.98))
         .padding(.horizontal, MMDesign.Space.page)
         .padding(.top, 20)
+    }
+
+    // MARK: - AI 挑片入口（配置了 Key 才出现）
+
+    private var aiEntry: some View {
+        Button { showAIRecommend = true } label: {
+            HStack(spacing: 12) {
+                Image(systemName: "sparkles")
+                    .font(.system(size: 17, weight: .medium))
+                    .foregroundColor(MMDesign.textPrimary)
+                    .frame(width: 42, height: 42)
+                    .mmGlass(radius: 21)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("AI 挑片")
+                        .font(.system(size: 15.5, weight: .semibold))
+                        .foregroundColor(MMDesign.textPrimary)
+                    Text("说说想看什么，我结合你的口味挑")
+                        .font(.system(size: 12.5))
+                        .foregroundColor(MMDesign.textTertiary)
+                }
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(MMDesign.textTertiary)
+            }
+            .padding(14)
+            .mmGlass(radius: MMDesign.Radius.card)
+        }
+        .buttonStyle(MMPressStyle(scale: 0.98))
+        .padding(.horizontal, MMDesign.Space.page)
+        .padding(.top, 14)
     }
 
     // MARK: - 接着看

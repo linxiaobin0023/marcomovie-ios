@@ -86,17 +86,28 @@ fetch_csp() {
   echo "CSPFETCH ok host.jar=$(du -h build/host.jar | cut -f1)"
   return 0
 }
+# BT 引擎：fetch-libtorrent 构建 LibTorrent.xcframework（缓存命中秒过；
+# 首次构建较久且限并发 -jobs 4，串行模式下顺序执行防拖卡 Mac）。
+fetch_bt() {
+  bash scripts/fetch-libtorrent.sh || return 1
+  test -d Vendor/LibTorrent.xcframework || return 1
+  echo "BTFETCH ok"
+  return 0
+}
 MM_SERIAL="${MM_SERIAL:-0}"
 set +e
 if [ "$MM_SERIAL" = "1" ]; then
   fetch_python > fetch-python.log 2>&1; FETCH_STATUS=$?
   fetch_csp > fetch-csp.log 2>&1; FETCH_CSP_STATUS=$?
-  FETCH_PID=""; FETCH_CSP_PID=""
+  fetch_bt > fetch-bt.log 2>&1; FETCH_BT_STATUS=$?
+  FETCH_PID=""; FETCH_CSP_PID=""; FETCH_BT_PID=""
 else
 fetch_python > fetch-python.log 2>&1 &
 FETCH_PID=$!
 fetch_csp > fetch-csp.log 2>&1 &
 FETCH_CSP_PID=$!
+fetch_bt > fetch-bt.log 2>&1 &
+FETCH_BT_PID=$!
 fi
 if command -v xcodegen >/dev/null 2>&1; then
   echo "XcodeGen already installed: $(xcodegen --version)"
@@ -108,6 +119,8 @@ FETCH_STATUS=0
 wait $FETCH_PID || FETCH_STATUS=$?
 FETCH_CSP_STATUS=0
 wait $FETCH_CSP_PID || FETCH_CSP_STATUS=$?
+FETCH_BT_STATUS=0
+wait $FETCH_BT_PID || FETCH_BT_STATUS=$?
 fi
 set -e
 # 拉取失败不阻塞主构建：剥离 project.yml 的 PYTHON ENGINE 块
@@ -146,6 +159,23 @@ print('project.yml CSP JVM 块已剥离')
 PYEOF
 else
   grep -E "CSPFETCH|HOSTJAR OK" fetch-csp.log || true
+fi
+
+# libtorrent 构建失败同样不阻塞主构建：剥离 BT ENGINE 块，
+# 磁力/BT 降级为明确报错，其余功能照常构建。
+if [ "$FETCH_BT_STATUS" -ne 0 ]; then
+  tail -n 30 fetch-bt.log || true
+  BT_ERR=$(tail -n 15 fetch-bt.log | sed 's/%/%25/g' | tr '\n' '|' | cut -c1-2000)
+  echo "::warning title=BTFETCH::fetch-libtorrent 失败，降级为无 BT 引擎构建。日志尾部: $BT_ERR"
+  python3 - <<'PYEOF'
+import re
+src = open('project.yml', encoding='utf-8').read()
+src = re.sub(r'[^\n]*# BEGIN BT ENGINE.*?[^\n]*# END BT ENGINE\n', '', src, flags=re.S)
+open('project.yml', 'w', encoding='utf-8').write(src)
+print('project.yml BT ENGINE 块已剥离')
+PYEOF
+else
+  grep -E "BTFETCH" fetch-bt.log || true
 fi
 
 step "Generate Xcode project"

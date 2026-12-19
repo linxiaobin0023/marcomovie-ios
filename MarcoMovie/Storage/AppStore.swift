@@ -23,6 +23,7 @@ final class AppStore: ObservableObject {
     @Published private(set) var history: [HistoryRecord] = []
     @Published private(set) var downloads: [DownloadRecord] = []
     @Published private(set) var settings: AppSettings = AppSettings()
+    @Published private(set) var cloudAccounts: [CloudAccount] = []
     @Published var currentSourceId: UUID? {
         didSet {
             if oldValue != currentSourceId {
@@ -50,6 +51,7 @@ final class AppStore: ObservableObject {
         var downloads: [DownloadRecord]
         var settings: AppSettings
         var currentSourceId: UUID?
+        var cloudAccounts: [CloudAccount] = []
 
         init(version: Int,
              sources: [SourceConfig],
@@ -58,7 +60,8 @@ final class AppStore: ObservableObject {
              history: [HistoryRecord],
              downloads: [DownloadRecord],
              settings: AppSettings,
-             currentSourceId: UUID?) {
+             currentSourceId: UUID?,
+             cloudAccounts: [CloudAccount] = []) {
             self.version = version
             self.sources = sources
             self.subscriptions = subscriptions
@@ -67,6 +70,7 @@ final class AppStore: ObservableObject {
             self.downloads = downloads
             self.settings = settings
             self.currentSourceId = currentSourceId
+            self.cloudAccounts = cloudAccounts
         }
 
         // 缺失字段回落默认值：旧版本 store.json（无 subscriptions）可直接升级。
@@ -79,6 +83,7 @@ final class AppStore: ObservableObject {
             history = try container.decodeIfPresent([HistoryRecord].self, forKey: .history) ?? []
             downloads = try container.decodeIfPresent([DownloadRecord].self, forKey: .downloads) ?? []
             settings = try container.decodeIfPresent(AppSettings.self, forKey: .settings) ?? AppSettings()
+            cloudAccounts = try container.decodeIfPresent([CloudAccount].self, forKey: .cloudAccounts) ?? []
             currentSourceId = try container.decodeIfPresent(UUID.self, forKey: .currentSourceId)
         }
     }
@@ -92,7 +97,6 @@ final class AppStore: ObservableObject {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         fileURL = dir.appendingPathComponent("store.json")
         load()
-        CspEngine.shared.scheduleImports(for: sources, restore: true)
     }
 
     private func load() {
@@ -111,6 +115,7 @@ final class AppStore: ObservableObject {
             history = file.history
             downloads = file.downloads
             settings = file.settings
+            cloudAccounts = file.cloudAccounts
             currentSourceId = file.currentSourceId
             AppLogger.shared.log("STORE", "已加载 store.json v\(file.version)：源 \(sources.count) / 收藏 \(favorites.count) / 历史 \(history.count)")
             // 旧明文凭据迁移：立即加密重存，明文不留在磁盘上。
@@ -131,6 +136,7 @@ final class AppStore: ObservableObject {
             history = []
             downloads = []
             settings = AppSettings()
+            cloudAccounts = []
             currentSourceId = nil
             save()
         }
@@ -145,7 +151,8 @@ final class AppStore: ObservableObject {
                              history: history,
                              downloads: downloads,
                              settings: settings,
-                             currentSourceId: currentSourceId)
+                             currentSourceId: currentSourceId,
+                             cloudAccounts: cloudAccounts)
         do {
             let encoder = JSONEncoder()
             encoder.dateEncodingStrategy = .iso8601
@@ -160,7 +167,6 @@ final class AppStore: ObservableObject {
     // MARK: - 源管理
 
     func addSource(_ source: SourceConfig) {
-        CspEngine.shared.scheduleImports(for: [source])
         var newSource = source
         if sources.contains(where: { $0.order == newSource.order }) {
             newSource.order = (sources.map { $0.order }.max() ?? -1) + 1
@@ -177,19 +183,13 @@ final class AppStore: ObservableObject {
 
     func updateSource(_ source: SourceConfig) {
         guard let index = sources.firstIndex(where: { $0.id == source.id }) else { return }
-        let old = sources[index]
-        var updated = source
-        if old.kind == .cspJar { CspEngine.shared.release(sourceID: old.id) }
-        if updated.jar != old.jar { updated.jarMD5 = nil }
-        CspEngine.shared.scheduleImports(for: [updated])
-        sources[index] = updated
+        sources[index] = source
         sources.sort { $0.order < $1.order }
         save()
         AppLogger.shared.log("STORE", "更新源: \(source.name)")
     }
 
     func deleteSource(id: UUID) {
-        if source(byId: id)?.kind == .cspJar { CspEngine.shared.release(sourceID: id) }
         sources.removeAll { $0.id == id }
         if currentSourceId == id {
             currentSourceId = sources.first?.id // didSet 触发 save
@@ -220,7 +220,6 @@ final class AppStore: ObservableObject {
     /// 导入或刷新一条订阅：合并站点（保留已有源 id/enabled），
     /// 当前源若被订阅更新移除则回落到第一个可用源。
     func applySubscription(_ record: SubscriptionRecord, parsed: ParsedSubscription) {
-        releaseCspSources(subscriptionId: record.id)
         if let index = subscriptions.firstIndex(where: { $0.id == record.id }) {
             subscriptions[index] = record
         } else {
@@ -229,7 +228,6 @@ final class AppStore: ObservableObject {
         sources = SubscriptionImporter.merge(existing: sources,
                                              subscriptionId: record.id,
                                              newSites: parsed.sites)
-        CspEngine.shared.scheduleImports(for: sources(ofSubscription: record.id))
         if let currentId = currentSourceId,
            !sources.contains(where: { $0.id == currentId }) {
             currentSourceId = sources.first(where: { $0.enabled })?.id ?? sources.first?.id
@@ -249,7 +247,6 @@ final class AppStore: ObservableObject {
 
     /// 删除订阅及其全部站点；手动源不受影响。
     func deleteSubscription(id: UUID) {
-        releaseCspSources(subscriptionId: id)
         subscriptions.removeAll { $0.id == id }
         sources.removeAll { $0.subscriptionId == id }
         if let currentId = currentSourceId,
@@ -259,12 +256,6 @@ final class AppStore: ObservableObject {
             save()
         }
         AppLogger.shared.log("STORE", "删除订阅: \(id.uuidString)")
-    }
-
-    private func releaseCspSources(subscriptionId: UUID) {
-        for site in sources(ofSubscription: subscriptionId) where site.kind == .cspJar {
-            CspEngine.shared.release(sourceID: site.id)
-        }
     }
 
     // MARK: - 收藏
@@ -386,6 +377,32 @@ final class AppStore: ObservableObject {
     }
 
     func saveSettings() {
+        save()
+    }
+
+    // MARK: - 网盘 / 媒体库账号
+
+    func addCloudAccount(_ account: CloudAccount) {
+        cloudAccounts.append(account)
+        save()
+        AppLogger.shared.log("STORE", "添加网盘账号: \(account.kind.displayName) \(account.name)")
+    }
+
+    func updateCloudAccount(_ account: CloudAccount) {
+        guard let index = cloudAccounts.firstIndex(where: { $0.id == account.id }) else { return }
+        cloudAccounts[index] = account
+        save()
+    }
+
+    func deleteCloudAccount(id: UUID) {
+        cloudAccounts.removeAll { $0.id == id }
+        save()
+    }
+
+    /// token 刷新后回写凭据（阿里 access/refresh 轮换等）。
+    func updateCloudSecrets(id: UUID, secrets: [String: String]) {
+        guard let index = cloudAccounts.firstIndex(where: { $0.id == id }) else { return }
+        cloudAccounts[index].secrets = secrets
         save()
     }
 }

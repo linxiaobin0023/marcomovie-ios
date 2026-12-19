@@ -1,10 +1,11 @@
 import SwiftUI
 
-/// 下载页：HTTP 后台下载管理（暂停/续传/删除/本地播放）。
-/// BT 为后续 Phase，本页明确标注，不假装已实现。
+/// 下载页：HTTP 后台下载 + BT/磁力（libtorrent，边下边播）统一管理。
 struct DownloadsView: View {
     @EnvironmentObject private var store: AppStore
     @ObservedObject private var manager = DownloadManager.shared
+    @ObservedObject private var torrents = TorrentManager.shared
+    @State private var addKind = 0 // 0 直链 1 磁力
 
     @State private var showAddSheet = false
     @State private var newTitle = ""
@@ -70,11 +71,22 @@ struct DownloadsView: View {
     private var addSheet: some View {
         NavigationStack {
             Form {
+                Picker("类型", selection: $addKind) {
+                    Text("直链").tag(0)
+                    Text("磁力").tag(1)
+                }
+                .pickerStyle(.segmented)
                 TextField("标题（可空）", text: $newTitle)
-                TextField("直链 URL（mp4/mkv 等）", text: $newURL)
+                TextField(addKind == 1 ? "magnet:?xt=urn:btih:…" : "直链 URL（mp4/mkv 等）",
+                          text: $newURL)
                     .textInputAutocapitalization(.never)
                     .disableAutocorrection(true)
                     .keyboardType(.URL)
+                if addKind == 1, !TorrentManager.isEngineAvailable {
+                    Text("BT 引擎未编入此构建，磁力下载不可用。")
+                        .font(Theme.captionFont)
+                        .foregroundColor(.red)
+                }
             }
             .navigationTitle("添加下载")
             .navigationBarTitleDisplayMode(.inline)
@@ -84,15 +96,22 @@ struct DownloadsView: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("开始下载") {
-                        let title = newTitle.isEmpty
-                            ? (URL(string: newURL)?.lastPathComponent ?? "未命名")
-                            : newTitle
-                        manager.enqueue(title: title, url: newURL)
+                        if addKind == 1 || TorrentMagnet.isMagnet(newURL) {
+                            torrents.enqueueMagnet(
+                                newURL, title: newTitle.isEmpty ? nil : newTitle)
+                        } else {
+                            let title = newTitle.isEmpty
+                                ? (URL(string: newURL)?.lastPathComponent ?? "未命名")
+                                : newTitle
+                            manager.enqueue(title: title, url: newURL)
+                        }
                         newTitle = ""
                         newURL = ""
                         showAddSheet = false
                     }
-                    .disabled(URL(string: newURL) == nil)
+                    .disabled(addKind == 1
+                        ? TorrentMagnet.parse(newURL) == nil
+                        : URL(string: newURL) == nil)
                 }
             }
         }
@@ -120,6 +139,12 @@ struct DownloadsView: View {
                 }
                 if record.state == "downloading", let speed = manager.speeds[record.id], speed > 0 {
                     Text("\(byteString(Int64(speed)))/s")
+                }
+                if record.isTorrent, let live = torrents.liveInfo[record.id] {
+                    if live.downloadRate > 0 {
+                        Text("\(byteString(live.downloadRate))/s")
+                    }
+                    Text("Peers \(live.peers) · Seeds \(live.seeds)")
                 }
                 Spacer()
                 if record.state != "completed" {
@@ -149,6 +174,19 @@ struct DownloadsView: View {
     private func actionButtons(_ record: DownloadRecord) -> some View {
         switch record.state {
         case "downloading", "pending":
+            if record.isTorrent {
+                Button {
+                    if let url = torrents.streamingURL(for: record) {
+                        presentation = LocalPresentation(
+                            title: record.title,
+                            result: PlayResult(url: url.absoluteString))
+                    }
+                } label: {
+                    Image(systemName: "play.circle.fill")
+                        .foregroundColor(Theme.accent)
+                }
+                .accessibilityLabel("边下边播")
+            }
             Button {
                 manager.pause(record)
             } label: {
@@ -208,7 +246,8 @@ struct DownloadsView: View {
                 .foregroundColor(Theme.primaryText)
             Text("• HTTP 直链后台下载，支持暂停/断点续传；开启设置里的后台保活后，下载中自动静音保活。")
             Text("• 完成文件保存在 Documents/Downloads，可在本页直接播放。")
-            Text("• BT/磁力下载为后续 Phase，尚未接入。")
+            Text("• 磁力/BT 经 libtorrent 本地下载，支持边下边播（顺序下载+首尾片优先）；点播放按钮即播，缓冲不足时自动等待。")
+            Text("• BT 下载中同样自动静音保活（需设置开启）；做种在下载完成后继续，删除任务即停止。")
         }
         .font(Theme.captionFont)
         .foregroundColor(Theme.secondaryText)

@@ -82,6 +82,9 @@ final class DownloadManager: NSObject, ObservableObject {
     /// 本管理器只下单个文件。
     @discardableResult
     func enqueue(title: String, url: String, headers: [String: String] = [:]) -> DownloadRecord? {
+        if TorrentMagnet.isMagnet(url) {
+            return TorrentManager.shared.enqueueMagnet(url, title: title)
+        }
         guard URL(string: url) != nil else {
             AppLogger.shared.log("DOWNLOAD", "URL 无效: \(url)")
             return nil
@@ -94,6 +97,7 @@ final class DownloadManager: NSObject, ObservableObject {
     }
 
     func start(_ record: DownloadRecord) {
+        if record.isTorrent { TorrentManager.shared.start(record); return }
         guard tasks[record.id] == nil else { return }
         var task: URLSessionDownloadTask
         if let resumeData = try? Data(contentsOf: resumeDataURL(for: record.id)),
@@ -117,6 +121,7 @@ final class DownloadManager: NSObject, ObservableObject {
     }
 
     func pause(_ record: DownloadRecord) {
+        if record.isTorrent { TorrentManager.shared.pause(record); return }
         guard let task = tasks[record.id] else {
             update(record.id) { $0.state = "paused" }
             return
@@ -141,6 +146,7 @@ final class DownloadManager: NSObject, ObservableObject {
     }
 
     func cancel(_ record: DownloadRecord) {
+        if record.isTorrent { TorrentManager.shared.cancel(record); return }
         tasks[record.id]?.cancel()
         tasks[record.id] = nil
         speeds[record.id] = nil
@@ -151,6 +157,7 @@ final class DownloadManager: NSObject, ObservableObject {
 
     /// 删除记录并清理本地文件与 resumeData。
     func delete(_ record: DownloadRecord) {
+        if record.isTorrent { TorrentManager.shared.delete(record); return }
         tasks[record.id]?.cancel()
         tasks[record.id] = nil
         speeds[record.id] = nil
@@ -164,7 +171,8 @@ final class DownloadManager: NSObject, ObservableObject {
     }
 
     func isActive(_ record: DownloadRecord) -> Bool {
-        tasks[record.id] != nil
+        record.isTorrent ? TorrentManager.shared.isActive(record)
+                         : tasks[record.id] != nil
     }
 
     // MARK: - 内部

@@ -21,6 +21,17 @@ struct ProfileView: View {
                         }
                     }
                     NavigationLink {
+                        CloudHomeView()
+                    } label: {
+                        HStack {
+                            Label("网盘与媒体库", systemImage: "cloud")
+                            Spacer()
+                            Text(store.cloudAccounts.isEmpty ? "未添加" : "\(store.cloudAccounts.count) 个账号")
+                                .font(Theme.captionFont)
+                                .foregroundColor(Theme.secondaryText)
+                        }
+                    }
+                    NavigationLink {
                         SettingsView()
                     } label: {
                         Label("设置", systemImage: "gearshape")

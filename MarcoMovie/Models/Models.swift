@@ -36,8 +36,6 @@ struct SourceConfig: Identifiable, Codable, Equatable {
     var ext: String?
     /// CSP JAR 地址（kind == .cspJar 时使用）。
     var jar: String?
-    /// 订阅明确指定的内容校验值。旧版 store.json 缺失此字段时按无固定版本处理。
-    var jarMD5: String?
     /// 该源请求时附加的自定义请求头。
     var headers: [String: String]
     var enabled: Bool
@@ -64,7 +62,6 @@ struct SourceConfig: Identifiable, Codable, Equatable {
          api: String,
          ext: String? = nil,
          jar: String? = nil,
-         jarMD5: String? = nil,
          headers: [String: String] = [:],
          enabled: Bool = true,
          order: Int = 0,
@@ -81,7 +78,6 @@ struct SourceConfig: Identifiable, Codable, Equatable {
         self.api = api
         self.ext = ext
         self.jar = jar
-        self.jarMD5 = jarMD5
         self.headers = headers
         self.enabled = enabled
         self.order = order
@@ -95,7 +91,7 @@ struct SourceConfig: Identifiable, Codable, Equatable {
     }
 
     /// 引擎是否已接入（enginePending 为 true 时 UI 标注「引擎待接入」）。
-    var isEngineReady: Bool { kind == .cspJar || enginePending != true }
+    var isEngineReady: Bool { enginePending != true }
 }
 
 /// 一条订阅配置（TVBox/CatVod 风格 JSON 配置地址）。
@@ -294,6 +290,14 @@ struct DownloadRecord: Identifiable, Codable {
     var fileName: String?
     /// 失败原因（state == "failed" 时展示）。
     var errorMessage: String?
+    /// 下载类型："http"（缺省，旧数据无此字段）/ "torrent"（BT/磁力）。
+    var kind: String?
+    /// BT infohash（kind == "torrent" 时，归一化小写 hex）。
+    var infoHash: String?
+    /// BT 选定的主视频文件在种子内的 index（边下边播目标）。
+    var fileIndex: Int?
+
+    var isTorrent: Bool { kind == "torrent" }
 
     init(id: UUID = UUID(),
          title: String,
@@ -305,7 +309,10 @@ struct DownloadRecord: Identifiable, Codable {
          downloadedBytes: Int64? = nil,
          totalBytes: Int64? = nil,
          fileName: String? = nil,
-         errorMessage: String? = nil) {
+         errorMessage: String? = nil,
+         kind: String? = nil,
+         infoHash: String? = nil,
+         fileIndex: Int? = nil) {
         self.id = id
         self.title = title
         self.url = url
@@ -317,6 +324,9 @@ struct DownloadRecord: Identifiable, Codable {
         self.totalBytes = totalBytes
         self.fileName = fileName
         self.errorMessage = errorMessage
+        self.kind = kind
+        self.infoHash = infoHash
+        self.fileIndex = fileIndex
     }
 }
 
@@ -346,6 +356,11 @@ struct AppSettings: Codable, Equatable {
     var openSubtitlesApiKey: String = ""
     var openSubtitlesUsername: String = ""
     var openSubtitlesPassword: String = ""
+    /// AI 助手 BYOK（OpenAI 兼容接口）：地址/模型明文，Key 落盘加密。
+    /// Key 或模型为空 = 未启用，AI 入口隐藏且零请求。
+    var aiBaseURL: String = "https://api.openai.com/v1"
+    var aiAPIKey: String = ""
+    var aiModel: String = ""
 
     init(keepAliveEnabled: Bool = false,
          updateFeedURL: String = "",
@@ -356,7 +371,7 @@ struct AppSettings: Codable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case keepAliveEnabled, updateFeedURL, preferMPVPlayer, webdavURL, webdavUsername, webdavPassword, tmdbAPIKey, hasCompletedOnboarding, dandanplayAppId, dandanplayAppSecret, assrtToken, openSubtitlesApiKey, openSubtitlesUsername, openSubtitlesPassword
+        case keepAliveEnabled, updateFeedURL, preferMPVPlayer, webdavURL, webdavUsername, webdavPassword, tmdbAPIKey, hasCompletedOnboarding, dandanplayAppId, dandanplayAppSecret, assrtToken, openSubtitlesApiKey, openSubtitlesUsername, openSubtitlesPassword, aiBaseURL, aiAPIKey, aiModel
     }
 
     init(from decoder: Decoder) throws {
@@ -382,6 +397,11 @@ struct AppSettings: Codable, Equatable {
         openSubtitlesUsername = try container.decodeIfPresent(String.self, forKey: .openSubtitlesUsername) ?? ""
         openSubtitlesPassword = SecretVault.decrypt(
             try container.decodeIfPresent(String.self, forKey: .openSubtitlesPassword) ?? "")
+        aiBaseURL = try container.decodeIfPresent(String.self, forKey: .aiBaseURL)
+            ?? "https://api.openai.com/v1"
+        aiAPIKey = SecretVault.decrypt(
+            try container.decodeIfPresent(String.self, forKey: .aiAPIKey) ?? "")
+        aiModel = try container.decodeIfPresent(String.self, forKey: .aiModel) ?? ""
     }
 
     func encode(to encoder: Encoder) throws {
@@ -400,13 +420,16 @@ struct AppSettings: Codable, Equatable {
         try container.encode(SecretVault.encrypt(openSubtitlesApiKey), forKey: .openSubtitlesApiKey)
         try container.encode(openSubtitlesUsername, forKey: .openSubtitlesUsername)
         try container.encode(SecretVault.encrypt(openSubtitlesPassword), forKey: .openSubtitlesPassword)
+        try container.encode(aiBaseURL, forKey: .aiBaseURL)
+        try container.encode(SecretVault.encrypt(aiAPIKey), forKey: .aiAPIKey)
+        try container.encode(aiModel, forKey: .aiModel)
     }
 
     /// 落盘形态是否含旧明文敏感字段（需迁移重存）。由原始 JSON 文本检测，
     /// 因为内存中已是解密后的明文，无法从 settings 本身判断。
     static func storedJSONHasPlaintextSecrets(_ data: Data) -> Bool {
         guard let text = String(data: data, encoding: .utf8) else { return false }
-        for field in ["webdavPassword", "tmdbAPIKey", "dandanplayAppSecret", "assrtToken", "openSubtitlesApiKey", "openSubtitlesPassword"] {
+        for field in ["webdavPassword", "tmdbAPIKey", "dandanplayAppSecret", "assrtToken", "openSubtitlesApiKey", "openSubtitlesPassword", "aiAPIKey"] {
             // 匹配 "field" : "value" 且 value 非空、非 enc:v1: 前缀
             let pattern = "\"\(field)\"\\s*:\\s*\"([^\"]+)\""
             guard let regex = try? NSRegularExpression(pattern: pattern) else { continue }

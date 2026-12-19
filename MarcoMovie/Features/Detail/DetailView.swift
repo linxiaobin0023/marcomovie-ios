@@ -19,6 +19,7 @@ struct DetailView: View {
     @State private var failedEpisode: (title: String, lineName: String)? = nil
     /// TMDB 元数据（用户填了 Key 才查）。
     @State private var tmdb: TMDBMetadata? = nil
+    @State private var showAIQA = false
 
     private struct PlayerPresentation: Identifiable {
         let id = UUID()
@@ -101,6 +102,11 @@ struct DetailView: View {
             }
         } message: {
             Text(errorMessage ?? "")
+        }
+        .sheet(isPresented: $showAIQA) {
+            AIQAView(title: displayItem.title,
+                     overview: displayItem.description ?? tmdb?.overview,
+                     meta: metaLine)
         }
         .sheet(item: $presentation) { presentation in
             PlayerView(
@@ -217,6 +223,19 @@ struct DetailView: View {
                             .mmGlass(radius: 27)
                     }
                     .buttonStyle(MMPressStyle(scale: 0.92))
+                    if AIService.isEnabled {
+                        Button {
+                            showAIQA = true
+                        } label: {
+                            Image(systemName: "sparkles")
+                                .font(.system(size: 19, weight: .medium))
+                                .foregroundColor(Theme.primaryText)
+                                .frame(width: 54, height: 54)
+                                .mmGlass(radius: 27)
+                        }
+                        .buttonStyle(MMPressStyle(scale: 0.92))
+                        .accessibilityLabel("问 AI")
+                    }
                 }
                 .padding(.top, 22)
                 if let description = displayItem.description, !description.isEmpty {
@@ -476,8 +495,29 @@ struct DetailView: View {
         defer { resolvingEpisodeId = nil }
         do {
             let engine = EngineRegistry.shared.engine(for: source)
-            let result = try await engine.play(config: source, episode: episode)
+            var result = try await engine.play(config: source, episode: episode)
             AppLogger.shared.log("DETAIL", "解析播放地址成功: \(displayItem.title) \(episode.title) -> \(result.url)")
+            if TorrentMagnet.isMagnet(result.url) {
+                // 磁力源：入 BT 队列，等元数据后边下边播。
+                guard let record = TorrentManager.shared.enqueueMagnet(
+                    result.url, title: "\(displayItem.title) \(episode.title)") else {
+                    errorMessage = "磁力链接无效，无法播放。"
+                    return
+                }
+                var streamURL: URL?
+                for _ in 0..<120 {
+                    if let url = TorrentManager.shared.streamingURL(for: record) {
+                        streamURL = url
+                        break
+                    }
+                    try await Task.sleep(nanoseconds: 500_000_000)
+                }
+                guard let streamURL else {
+                    errorMessage = "磁力元数据获取超时，已加入下载列表，可在下载页边下边播。"
+                    return
+                }
+                result = PlayResult(url: streamURL.absoluteString)
+            }
             let resume = resumePosition(forEpisodeTitle: episode.title)
             store.recordHistory(item: displayItem, source: source, episodeTitle: episode.title)
             presentation = PlayerPresentation(

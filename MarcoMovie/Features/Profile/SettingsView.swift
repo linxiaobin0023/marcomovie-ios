@@ -4,6 +4,23 @@ import SwiftUI
 struct SettingsView: View {
     @EnvironmentObject private var store: AppStore
     @State private var draft = AppSettings()
+    @State private var aiTestState: String? = nil
+    @State private var aiTesting = false
+
+    private struct AIPreset: Identifiable {
+        var id: String { name }
+        var name: String
+        var baseURL: String
+        var model: String
+    }
+
+    private let aiPresets: [AIPreset] = [
+        .init(name: "OpenAI", baseURL: "https://api.openai.com/v1", model: "gpt-4o-mini"),
+        .init(name: "DeepSeek", baseURL: "https://api.deepseek.com/v1", model: "deepseek-chat"),
+        .init(name: "Moonshot", baseURL: "https://api.moonshot.cn/v1", model: "moonshot-v1-8k"),
+        .init(name: "通义千问", baseURL: "https://dashscope.aliyuncs.com/compatible-mode/v1", model: "qwen-plus"),
+        .init(name: "Ollama 本地", baseURL: "http://localhost:11434/v1", model: "llama3.1"),
+    ]
 
     var body: some View {
         Form {
@@ -88,6 +105,52 @@ struct SettingsView: View {
             }
 
             Section {
+                Menu {
+                    ForEach(aiPresets) { preset in
+                        Button(preset.name) {
+                            draft.aiBaseURL = preset.baseURL
+                            draft.aiModel = preset.model
+                            store.saveSettings(draft)
+                        }
+                    }
+                } label: {
+                    HStack {
+                        Text("服务预设")
+                        Spacer()
+                        Text(aiPresets.first(where: { $0.baseURL == draft.aiBaseURL })?.name ?? "自定义")
+                            .foregroundColor(.secondary)
+                    }
+                }
+                TextField("接口地址（OpenAI 兼容）", text: $draft.aiBaseURL)
+                    .textInputAutocapitalization(.never).disableAutocorrection(true).keyboardType(.URL)
+                    .onSubmit { store.saveSettings(draft) }
+                SecureField("API Key", text: $draft.aiAPIKey)
+                    .textInputAutocapitalization(.never).disableAutocorrection(true)
+                    .onSubmit { store.saveSettings(draft) }
+                TextField("模型名，如 gpt-4o-mini", text: $draft.aiModel)
+                    .textInputAutocapitalization(.never).disableAutocorrection(true)
+                    .onSubmit { store.saveSettings(draft) }
+                Button {
+                    Task { await testAI() }
+                } label: {
+                    HStack {
+                        if aiTesting { ProgressView() }
+                        Text(aiTesting ? "测试中…" : "测试连接")
+                    }
+                }
+                .disabled(aiTesting)
+                if let aiTestState {
+                    Text(aiTestState)
+                        .font(.footnote)
+                        .foregroundColor(aiTestState.hasPrefix("连接成功") ? .green : .red)
+                }
+            } header: {
+                Text("AI 助手（自带 Key）")
+            } footer: {
+                Text("填好后首页可 AI 挑片、搜索可 AI 理解、详情可问剧情。支持 OpenAI / DeepSeek / Moonshot / 通义等 OpenAI 兼容接口，Ollama 本地 Key 随便填一个。Key 加密存储；留空不启用、不发任何请求。只在你点 AI 功能时才把片名/观看记录发给该接口。")
+            }
+
+            Section {
                 NavigationLink {
                     LogView()
                 } label: {
@@ -106,6 +169,22 @@ struct SettingsView: View {
             if draft != store.settings {
                 store.saveSettings(draft)
             }
+        }
+    }
+
+    private func testAI() async {
+        store.saveSettings(draft)
+        aiTesting = true
+        aiTestState = nil
+        defer { aiTesting = false }
+        do {
+            let reply = try await AIService.testConnection(
+                config: AIConfig(baseURL: draft.aiBaseURL,
+                                 apiKey: draft.aiAPIKey,
+                                 model: draft.aiModel))
+            aiTestState = "连接成功，模型回复：\(reply)"
+        } catch {
+            aiTestState = error.localizedDescription
         }
     }
 

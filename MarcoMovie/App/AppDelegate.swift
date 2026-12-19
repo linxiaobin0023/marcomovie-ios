@@ -11,6 +11,8 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         ConfigTestRunner.startIfRequested()
         // CSP JVM 自测：仅启动参数带 -MMCspTest 时动作。
         CspTestRunner.startIfRequested()
+        // BT 任务恢复（无 BT 记录时内部直接返回）。
+        TorrentManager.shared.restoreOnLaunch()
         return true
     }
 

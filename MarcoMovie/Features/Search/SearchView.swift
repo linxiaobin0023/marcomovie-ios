@@ -14,6 +14,8 @@ struct SearchView: View {
     @State private var hasSearched = false
     @State private var failedSourceCount = 0
     @State private var errorMessage: String? = nil
+    @State private var aiKeywords: [String] = []
+    @State private var aiLoading = false
 
     private struct SearchGroup: Identifiable {
         let source: SourceConfig
@@ -37,6 +39,9 @@ struct SearchView: View {
                 .padding(.horizontal, Theme.spacingL)
                 .padding(.vertical, Theme.spacingM)
 
+                if AIService.isEnabled {
+                    aiBar
+                }
                 content
             }
             .navigationTitle("搜索")
@@ -56,6 +61,73 @@ struct SearchView: View {
             } message: {
                 Text(errorMessage ?? "")
             }
+        }
+    }
+
+    /// AI 搜索理解：自然语言描述 → 关键词 chips，点一个直接搜。
+    @ViewBuilder
+    private var aiBar: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Button {
+                    Task { await interpretWithAI() }
+                } label: {
+                    HStack(spacing: 6) {
+                        if aiLoading {
+                            ProgressView().scaleEffect(0.8)
+                        } else {
+                            Image(systemName: "sparkles")
+                                .font(.system(size: 13, weight: .medium))
+                        }
+                        Text(aiLoading ? "AI 理解中…" : "AI 理解这句话")
+                            .font(.system(size: 13, weight: .semibold))
+                    }
+                    .foregroundColor(MMDesign.textPrimary)
+                    .frame(height: 34)
+                    .padding(.horizontal, 14)
+                    .mmGlass(radius: 17)
+                }
+                .buttonStyle(MMPressStyle())
+                .disabled(aiLoading || keyword.trimmingCharacters(in: .whitespaces).isEmpty)
+                .opacity(keyword.trimmingCharacters(in: .whitespaces).isEmpty ? 0.45 : 1)
+                Text("如：想看诺兰那种烧脑的")
+                    .font(.system(size: 12.5))
+                    .foregroundColor(MMDesign.textTertiary)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            }
+            if !aiKeywords.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(aiKeywords, id: \.self) { word in
+                            MMChip(title: word, isSelected: keyword == word) {
+                                keyword = word
+                                Task { await search() }
+                            }
+                        }
+                    }
+                    .padding(.horizontal, MMDesign.Space.page)
+                }
+                .padding(.horizontal, -MMDesign.Space.page)
+            }
+        }
+        .padding(.horizontal, MMDesign.Space.page)
+        .padding(.bottom, 12)
+    }
+
+    private func interpretWithAI() async {
+        let query = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return }
+        aiLoading = true
+        defer { aiLoading = false }
+        do {
+            aiKeywords = try await AIService.interpretSearch(query)
+            AppLogger.shared.log("AI", "搜索理解「\(query)」-> \(aiKeywords.joined(separator: "/"))")
+            if aiKeywords.isEmpty {
+                errorMessage = "AI 没理解出关键词，换个说法试试。"
+            }
+        } catch {
+            errorMessage = error.localizedDescription
         }
     }
 
