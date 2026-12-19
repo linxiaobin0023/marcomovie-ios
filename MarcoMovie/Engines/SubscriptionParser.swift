@@ -30,6 +30,7 @@ struct ParsedSubscription {
     var sites: [SourceConfig]
     var livesCount: Int
     var parsesCount: Int
+    var parses: [ParseConfig] = []
 }
 
 enum SubscriptionParser {
@@ -40,7 +41,9 @@ enum SubscriptionParser {
         let root = try parseJSONObject(text: text)
         let spiderJar = resolveURL(cleanJar(stringValue(root["spider"])), base: baseURL)
         let livesCount = (root["lives"] as? [Any])?.count ?? 0
-        let parsesCount = (root["parses"] as? [Any])?.count ?? 0
+        let rawParses = root["parses"] as? [Any] ?? []
+        let parsesCount = rawParses.count
+        let parses = parseParses(rawParses, base: baseURL)
 
         guard let rawSites = root["sites"] as? [Any] else {
             throw EngineError.parse("订阅配置里没有 sites 数组（不是 TVBox/CatVod 风格配置？）响应摘要：\(snippet(text))")
@@ -69,7 +72,39 @@ enum SubscriptionParser {
         return ParsedSubscription(spiderJar: spiderJar,
                                   sites: sites,
                                   livesCount: livesCount,
-                                  parsesCount: parsesCount)
+                                  parsesCount: parsesCount,
+                                  parses: parses)
+    }
+
+    private static func parseParses(_ rawParses: [Any], base: URL?) -> [ParseConfig] {
+        var out: [ParseConfig] = []
+        for element in rawParses {
+            guard let dict = element as? [String: Any] else { continue }
+            let rawURL = stringValue(dict["url"]) ?? ""
+            guard let resolved = resolveURL(rawURL, base: base),
+                  resolved.hasPrefix("http://") || resolved.hasPrefix("https://") else {
+                continue
+            }
+            let type = intValue(dict["type"]) ?? 0
+            // 仅保留可执行的 Web(0) 与 JSON(1) 解析器；type=2/3（聚合占位如 "Web"/"Json并发"）跳过。
+            guard type == 0 || type == 1 else { continue }
+            let name = stringValue(dict["name"]) ?? "解析\(out.count + 1)"
+            var headers: [String: String] = [:]
+            var flags: [String] = []
+            if let ext = dict["ext"] as? [String: Any] {
+                if let headerDict = ext["header"] as? [String: Any] {
+                    for (k, v) in headerDict {
+                        if let val = stringValue(v) { headers[k] = val }
+                    }
+                }
+                if let rawFlags = ext["flag"] as? [Any] {
+                    flags = rawFlags.compactMap { stringValue($0) }
+                }
+            }
+            out.append(ParseConfig(name: name, type: type, url: resolved,
+                                   headers: headers, flags: flags))
+        }
+        return out
     }
 
     private static func parseSite(dict: [String: Any],

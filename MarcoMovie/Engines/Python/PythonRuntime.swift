@@ -224,6 +224,35 @@ except Exception:
                 return pyaes.AESModeOfOperationCTR(key, counter=counter)
             return pyaes.AESModeOfOperationECB(key)
     _cipher.AES = _AES
+    class _ARC4:
+        def __init__(self, key, drop=0):
+            if isinstance(key, str): key = key.encode("utf-8")
+            S = list(range(256))
+            j = 0
+            klen = len(key)
+            for i in range(256):
+                j = (j + S[i] + key[i % klen]) & 255
+                S[i], S[j] = S[j], S[i]
+            self._S = S; self._i = 0; self._j = 0
+            if drop and drop > 0:
+                self.encrypt(bytes(drop))
+        def encrypt(self, data):
+            if isinstance(data, str): data = data.encode("utf-8")
+            S = self._S; i = self._i; j = self._j
+            out = bytearray(len(data))
+            for idx, b in enumerate(data):
+                i = (i + 1) & 255
+                j = (j + S[i]) & 255
+                S[i], S[j] = S[j], S[i]
+                out[idx] = b ^ S[(S[i] + S[j]) & 255]
+            self._i = i; self._j = j
+            return bytes(out)
+        decrypt = encrypt
+    _arc4_mod = types.ModuleType("Crypto.Cipher.ARC4")
+    _arc4_mod.new = lambda key, drop=0: _ARC4(key, drop=drop)
+    _arc4_mod.key_size = range(1, 257)
+    _cipher.ARC4 = _arc4_mod
+    sys.modules["Crypto.Cipher.ARC4"] = _arc4_mod
     _util = types.ModuleType("Crypto.Util"); _util.__path__ = []
     _padding = types.ModuleType("Crypto.Util.Padding")
     def _pad(data, bs):

@@ -39,6 +39,17 @@ protocol JvmRuntime: AnyObject {
 
     /// 缺失类/方法统计（shim 补齐优先级依据），host 侧累计后回读。
     func missingClassReport() -> [String]
+
+    /// 本地 CSP HTTP 代理监听端口（127.0.0.1:<port>/proxy）；未启动时返回 nil。
+    func proxyPort() -> Int?
+
+    /// 将宿主网盘凭据 JSON 同步到 JVM 沙盒文件与 SharedPreferences。
+    func syncCloudCookies(_ payloadJSON: String)
+}
+
+extension JvmRuntime {
+    func proxyPort() -> Int? { nil }
+    func syncCloudCookies(_ payloadJSON: String) {}
 }
 
 /// JVM 未接入时的占位实现：所有能力明确抛 notImplemented 并带阶段信息，

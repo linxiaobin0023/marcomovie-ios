@@ -94,6 +94,29 @@ struct SourceConfig: Identifiable, Codable, Equatable {
     var isEngineReady: Bool { enginePending != true }
 }
 
+/// 订阅配置中的解析器条目（TVBox / CatVod parses 契约）。
+/// - type == 1：JSON 接口解析（GET url + 目标页 -> {"url":"...","header":{...}}）
+/// - type == 0：Web 网页解析（拼装 url + 目标页后交 WebView 嗅探）
+struct ParseConfig: Codable, Equatable {
+    var name: String
+    var type: Int
+    var url: String
+    var headers: [String: String]
+    var flags: [String]
+
+    init(name: String,
+         type: Int,
+         url: String,
+         headers: [String: String] = [:],
+         flags: [String] = []) {
+        self.name = name
+        self.type = type
+        self.url = url
+        self.headers = headers
+        self.flags = flags
+    }
+}
+
 /// 一条订阅配置（TVBox/CatVod 风格 JSON 配置地址）。
 struct SubscriptionRecord: Identifiable, Codable, Equatable {
     var id: UUID
@@ -104,6 +127,8 @@ struct SubscriptionRecord: Identifiable, Codable, Equatable {
     /// 配置顶层 spider jar 地址（CSP 源共用），可空。
     var spiderJar: String?
     var siteCount: Int
+    /// 订阅自带的 parses 解析器列表（旧版 store.json 缺省为空数组）。
+    var parses: [ParseConfig]
     var updatedAt: Date
     var createdAt: Date
 
@@ -112,6 +137,7 @@ struct SubscriptionRecord: Identifiable, Codable, Equatable {
          name: String,
          spiderJar: String? = nil,
          siteCount: Int = 0,
+         parses: [ParseConfig] = [],
          updatedAt: Date = Date(),
          createdAt: Date = Date()) {
         self.id = id
@@ -119,8 +145,25 @@ struct SubscriptionRecord: Identifiable, Codable, Equatable {
         self.name = name
         self.spiderJar = spiderJar
         self.siteCount = siteCount
+        self.parses = parses
         self.updatedAt = updatedAt
         self.createdAt = createdAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, url, name, spiderJar, siteCount, parses, updatedAt, createdAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        url = try c.decode(String.self, forKey: .url)
+        name = try c.decode(String.self, forKey: .name)
+        spiderJar = try c.decodeIfPresent(String.self, forKey: .spiderJar)
+        siteCount = try c.decodeIfPresent(Int.self, forKey: .siteCount) ?? 0
+        parses = try c.decodeIfPresent([ParseConfig].self, forKey: .parses) ?? []
+        updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
+        createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
     }
 }
 

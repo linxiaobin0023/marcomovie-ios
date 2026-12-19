@@ -150,9 +150,9 @@ final class JSEngine: SourceEngine {
         do {
             return try Self.parsePlayResult(json: json, config: config, episode: episode)
         } catch let sniff as PlaySniffNeeded {
-            // parse=1：url 是待嗅探页面，改走 WebView 嗅探（drpy 复用本引擎，同样受益）。
-            AppLogger.shared.log("JS", "play parse=1 改走 WebView 嗅探 源=\(config.name) page=\(sniff.url.prefix(120))")
-            return try await WebViewEngine.sniff(url: sniff.url, headers: sniff.headers)
+            // parse=1 / jx=1：优先走订阅 parses 解析，再回落 WebView 嗅探（drpy 复用本引擎，同样受益）。
+            AppLogger.shared.log("JS", "play parse/jx=1 转解析嗅探 源=\(config.name) jx=\(sniff.jx) page=\(sniff.url.prefix(120))")
+            return try await PlayParseResolver.resolve(page: sniff, config: config)
         }
     }
 
@@ -194,18 +194,23 @@ final class JSEngine: SourceEngine {
                 if let value = SubscriptionParser.stringValue(v) { headers[k] = value }
             }
         }
+        let danmaku = SubscriptionParser.stringValue(dict["danmaku"])
+        let danmakuURL = (danmaku?.hasPrefix("http://") == true || danmaku?.hasPrefix("https://") == true) ? danmaku : nil
         let needsParse = (dict["parse"] as? NSNumber)?.intValue == 1
             || SubscriptionParser.stringValue(dict["parse"]) == "1"
-        if needsParse, !WebViewSniffLogic.isDirectMediaURL(urlString) {
-            throw PlaySniffNeeded(url: urlString, headers: headers)
+        let needsJx = (dict["jx"] as? NSNumber)?.intValue == 1
+            || SubscriptionParser.stringValue(dict["jx"]) == "1"
+        if (needsParse || needsJx), !WebViewSniffLogic.isDirectMediaURL(urlString) {
+            let flag = SubscriptionParser.stringValue(dict["flag"]) ?? episode.flag
+            throw PlaySniffNeeded(url: urlString, headers: headers,
+                                  danmakuURL: danmakuURL, jx: needsJx, flag: flag)
         }
         let format = SubscriptionParser.stringValue(dict["format"])
         var result = try makePlayResult(url: urlString, headers: headers, config: config, episode: episode)
         if let format { result.format = format }
         // 弹幕版 JS 源（danmaku.mjs）在 play 返回里带 danmaku 地址，透传播放器。
-        if let danmaku = SubscriptionParser.stringValue(dict["danmaku"]),
-           danmaku.hasPrefix("http://") || danmaku.hasPrefix("https://") {
-            result.danmakuURL = danmaku
+        if let danmakuURL {
+            result.danmakuURL = danmakuURL
         }
         return result
     }
@@ -1259,6 +1264,28 @@ private final class JSRuntime {
     function btoa(text) { return __mm_b64encode(String(text)); }
     function atob(text) { return __mm_b64decode(String(text)); }
     function sleep(ms) { __mm_sleep(Number(ms) || 0); }
+    function joinUrl(base, url) {
+      url = String(url == null ? '' : url).trim();
+      base = String(base == null ? '' : base).trim();
+      if (!url) return base;
+      if (/^https?:\\/\\//i.test(url)) return url;
+      if (url.indexOf('//') === 0) {
+        var sm = base.match(/^https?:/i);
+        return (sm ? sm[0] : 'https:') + url;
+      }
+      var m = base.match(/^(https?:\\/\\/[^\\/]+)(\\/[^?#]*)?/i);
+      if (!m) return url;
+      if (url.charAt(0) === '/') return m[1] + url;
+      var path = m[2] || '/';
+      var dir = path.slice(0, path.lastIndexOf('/') + 1);
+      var parts = (dir + url).split('/');
+      var out = [];
+      for (var i = 0; i < parts.length; i++) {
+        if (parts[i] === '..') { if (out.length > 1) out.pop(); }
+        else if (parts[i] !== '.') out.push(parts[i]);
+      }
+      return m[1] + out.join('/');
+    }
 
     function setTimeout(fn, ms) {
       var id = 't' + (++__mm_timerSeq);

@@ -91,10 +91,35 @@ final class DrpyEngine: SourceEngine {
         return SubscriptionParser.isJSScript(lower)
     }
 
-    /// 内容是否像 drpy 规则（var/let/const rule = { 或 rule = {）。
+    /// 内容是否像 drpy2 完整 spider 宿主（如 drpy2.min.js），而非纯 `var rule = {...}` 规则文件。
+    static func looksLikeSpiderHost(_ code: String) -> Bool {
+        code.contains("__jsEvalReturn")
+            || code.contains("function playParse(")
+            || code.contains("function detailParse(")
+            || code.contains("export default")
+    }
+
+    /// 内容是否像 drpy 规则（var/let/const rule = { 或 rule = {），排除完整 spider 宿主本身。
     static func looksLikeRule(_ code: String) -> Bool {
-        code.range(of: #"(?:var|let|const)?\s*rule\s*=\s*\{"#,
-                   options: .regularExpression) != nil
+        if looksLikeSpiderHost(code) { return false }
+        return code.range(of: #"(?:var|let|const)?\s*rule\s*=\s*\{"#,
+                          options: .regularExpression) != nil
+    }
+
+    /// 对上游 drpy2.min.js 做最小 JavaScriptCore 兼容补丁：
+    /// 1) JSC 不允许顶层 eval("... return; ...")（QuickJS 放行），把 lazy_code 包成 IIFE；
+    /// 2) 保证每次深拷贝 rule_fetch_params 后 fetch_params.headers 恒为对象，防芒果等官方站 NPE。
+    static func patchDrpy2ForJSC(_ code: String) -> String {
+        var patched = code
+        patched = patched.replacingOccurrences(
+            of: "eval(lazy_code);",
+            with: #"eval("(function(){\n" + lazy_code + "\n})()");"#
+        )
+        patched = patched.replacingOccurrences(
+            of: "fetch_params = JSON.parse(JSON.stringify(rule_fetch_params));",
+            with: #"fetch_params = JSON.parse(JSON.stringify(rule_fetch_params || {})); if (!fetch_params || typeof fetch_params !== "object") { fetch_params = {}; } if (!fetch_params.headers || typeof fetch_params.headers !== "object") { fetch_params.headers = {}; }"#
+        )
+        return patched
     }
 
     /// 合成最终脚本：宿主 + 规则 + rule 暴露尾巴。
@@ -119,6 +144,12 @@ final class DrpyEngine: SourceEngine {
                 probe.api = candidate
                 probe.ext = nil
                 let source = try await JSScriptCache.shared.load(config: probe)
+                if looksLikeSpiderHost(source.code) {
+                    // 完整 drpy2 宿主脚本（如 drpy2.min.js，常见于 ext 为 gzip 规则时）：
+                    // 直接交给 JSEngine 执行并打最小 JSC 补丁，不再前置 DrpyHostJS 避免污染 $js。
+                    AppLogger.shared.log("DRPY", "宿主直跑 源=\(config.name) url=\(candidate)")
+                    return JSScriptSource(code: patchDrpy2ForJSC(source.code), baseURL: url)
+                }
                 if looksLikeRule(source.code) || candidates.count == 1 {
                     AppLogger.shared.log("DRPY", "规则已加载 源=\(config.name) url=\(candidate)")
                     return JSScriptSource(code: composeScript(ruleCode: source.code),

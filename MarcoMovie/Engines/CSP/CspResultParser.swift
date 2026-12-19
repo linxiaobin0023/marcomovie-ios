@@ -76,9 +76,12 @@ enum CspResultParser {
 
     /// parse=1 交给上层在 JVM 队列外嗅探（PlaySniffNeeded），保留插件请求头与弹幕地址。
     /// 移植 Codex 269c299：清晰度成对数组 + proxy 占位过滤；保留本地 danmakuURL 透传。
-    static func parsePlay(json: String, episode: PlayEpisode) throws -> PlayResult {
+    /// localProxyPort 有效时将 `proxy://...` 改写为 `http://127.0.0.1:<port>/proxy?...`。
+    static func parsePlay(json: String,
+                          episode: PlayEpisode,
+                          localProxyPort: Int? = nil) throws -> PlayResult {
         let root = try parseRoot(json)
-        let url = try playbackURL(root["url"])
+        let url = try playbackURL(root["url"], localProxyPort: localProxyPort)
         var rawHeaders = root["header"] as? [String: Any]
         if let text = root["header"] as? String {
             rawHeaders = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any]
@@ -86,15 +89,18 @@ enum CspResultParser {
         let headers = rawHeaders?.compactMapValues(stringValue) ?? [:]
         let danmaku = stringValue(root["danmaku"])
         let danmakuURL = (danmaku?.hasPrefix("http") == true) ? danmaku : nil
-        if (root["parse"] as? NSNumber)?.intValue == 1 || stringValue(root["parse"]) == "1" {
-            throw PlaySniffNeeded(url: url, headers: headers, danmakuURL: danmakuURL)
+        let needsParse = (root["parse"] as? NSNumber)?.intValue == 1 || stringValue(root["parse"]) == "1"
+        let needsJx = (root["jx"] as? NSNumber)?.intValue == 1 || stringValue(root["jx"]) == "1"
+        if needsParse || needsJx {
+            throw PlaySniffNeeded(url: url, headers: headers,
+                                  danmakuURL: danmakuURL, jx: needsJx, flag: episode.flag)
         }
         let format = url.lowercased().contains(".m3u8") ? "m3u8"
             : (url.lowercased().contains(".mp4") ? "mp4" : nil)
         return PlayResult(url: url, headers: headers, format: format, danmakuURL: danmakuURL)
     }
 
-    private static func playbackURL(_ value: Any?) throws -> String {
+    private static func playbackURL(_ value: Any?, localProxyPort: Int? = nil) throws -> String {
         let candidates: [String]
         if let pairs = value as? [Any] {
             // 先取地址槽位，再过滤空值，避免把下一组的清晰度标签当成地址。
@@ -106,9 +112,17 @@ enum CspResultParser {
         }
         var missingProxy = false
         for candidate in candidates {
-            let text = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+            var text = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+            if text.lowercased().hasPrefix("proxy://") {
+                if let port = localProxyPort, (1...65535).contains(port) {
+                    text = rewriteProxyScheme(text, port: port)
+                } else {
+                    missingProxy = true
+                    continue
+                }
+            }
             // Android 插件未取得宿主代理端口时会拼出 127.0.0.1:-1。
-            if text.hasPrefix("proxy://") || text.range(
+            if text.range(
                 of: #"^https?://(127\.0\.0\.1|localhost|\[::1\]):(-1|0)(/|$)"#,
                 options: [.regularExpression, .caseInsensitive]) != nil {
                 missingProxy = true
@@ -123,6 +137,20 @@ enum CspResultParser {
             throw EngineError.invalidConfig("CSP 播放依赖插件本地代理，当前没有可用的代理端口")
         }
         throw EngineError.emptyResult("CSP play 没有返回有效的 HTTP(S) 地址")
+    }
+
+    static func rewriteProxyScheme(_ raw: String, port: Int) -> String {
+        let rest = String(raw.dropFirst("proxy://".count))
+        if rest.isEmpty {
+            return "http://127.0.0.1:\(port)/proxy"
+        }
+        if rest.hasPrefix("?") || rest.hasPrefix("/") {
+            return "http://127.0.0.1:\(port)/proxy\(rest)"
+        }
+        if let qIdx = rest.firstIndex(of: "?"), !rest[..<qIdx].contains("=") {
+            return "http://127.0.0.1:\(port)/proxy/\(rest)"
+        }
+        return "http://127.0.0.1:\(port)/proxy?\(rest)"
     }
 
     // MARK: - 内部

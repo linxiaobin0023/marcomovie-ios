@@ -80,9 +80,9 @@ final class PythonSpiderEngine: SourceEngine {
         do {
             return try JSEngine.parsePlayResult(json: json, config: config, episode: episode)
         } catch let sniff as PlaySniffNeeded {
-            // parse=1：url 是待嗅探页面，改走 WebView 嗅探（与 JS 引擎一致）。
-            AppLogger.shared.log("PY", "play parse=1 改走 WebView 嗅探 源=\(config.name) page=\(sniff.url.prefix(120))")
-            return try await WebViewEngine.sniff(url: sniff.url, headers: sniff.headers)
+            // parse=1 / jx=1：优先走订阅 parses 解析，再回落 WebView 嗅探（与 JS 引擎一致）。
+            AppLogger.shared.log("PY", "play parse/jx=1 转解析嗅探 源=\(config.name) page=\(sniff.url.prefix(120))")
+            return try await PlayParseResolver.resolve(page: sniff, config: config)
         }
     }
 

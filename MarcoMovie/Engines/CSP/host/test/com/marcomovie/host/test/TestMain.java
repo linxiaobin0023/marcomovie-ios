@@ -9,9 +9,13 @@ import com.sun.net.httpserver.HttpServer;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.HttpURLConnection;
 import java.net.InetSocketAddress;
+import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.security.NoSuchAlgorithmException;
 import java.util.Arrays;
@@ -213,6 +217,62 @@ public class TestMain {
         check("missing report has WebView",
                 report.contains("android.webkit.WebView"), report);
 
+        // 本地代理服务 (CspProxyServer + com.github.catvod.Proxy + SpiderHost.invokeProxy) 实测
+        int pPort = Integer.parseInt(SpiderHost.proxyPort("", ""));
+        check("proxyPort bound", pPort > 0 && pPort == com.github.catvod.Proxy.getPort(),
+                "port=" + pPort);
+        check("com.github.catvod.Proxy.getUrl",
+                ("http://127.0.0.1:" + pPort + "/proxy").equals(com.github.catvod.Proxy.getUrl(true)),
+                com.github.catvod.Proxy.getUrl(true));
+        if (pPort > 0) {
+            String proxyBase = "http://127.0.0.1:" + pPort + "/proxy";
+            HttpURLConnection ckConn = (HttpURLConnection) new URL(proxyBase + "?do=ck").openConnection();
+            ckConn.setConnectTimeout(3000);
+            ckConn.setReadTimeout(3000);
+            check("proxy do=ck 200 ok",
+                    ckConn.getResponseCode() == 200 && "ok".equals(readText(ckConn.getInputStream())),
+                    "code=" + ckConn.getResponseCode());
+
+            HttpURLConnection txtConn = (HttpURLConnection) new URL(proxyBase + "?do=Synthetic&mode=text&msg=hi+b64").openConnection();
+            check("proxy do=Synthetic text",
+                    txtConn.getResponseCode() == 200
+                            && "yes".equals(txtConn.getHeaderField("X-Proxy-Hit"))
+                            && "proxy:hi+b64".equals(readText(txtConn.getInputStream())),
+                    "code=" + txtConn.getResponseCode());
+
+            HttpURLConnection redirConn = (HttpURLConnection) new URL(proxyBase + "?do=Synthetic&mode=redirect").openConnection();
+            redirConn.setInstanceFollowRedirects(false);
+            check("proxy do=Synthetic 302",
+                    redirConn.getResponseCode() == 302
+                            && "https://example.test/video.m3u8".equals(redirConn.getHeaderField("Location")),
+                    "loc=" + redirConn.getHeaderField("Location"));
+
+            HttpURLConnection rngConn = (HttpURLConnection) new URL(proxyBase + "?do=Synthetic&mode=stream").openConnection();
+            rngConn.setRequestProperty("Range", "bytes=0-4");
+            check("proxy do=Synthetic 206 range",
+                    rngConn.getResponseCode() == 206
+                            && "bytes=0-4".equals(rngConn.getHeaderField("X-Echo-Range"))
+                            && "01234".equals(readText(rngConn.getInputStream())),
+                    "code=" + rngConn.getResponseCode());
+
+            // 网盘凭据桥接同步（文件 + Prefers + per-jar NewWexFnw_preferences + 清理）
+            check("syncCloudCookies set",
+                    "ok".equals(SpiderHost.syncCloudCookies(
+                            "{\"quark\":\"qk_test_ck\",\"aliyun\":\"ali_test_tk\"}", "")), "");
+            HttpURLConnection wexCk = (HttpURLConnection) new URL(proxyBase + "?do=Synthetic&mode=wexcookie").openConnection();
+            check("syncCloudCookies per-jar wex prefs",
+                    "qk_test_ck".equals(readText(wexCk.getInputStream())), "");
+            File qkFile = new File(android.os.Environment.getExternalStorageDirectory(), "TV/quark_cookie.txt");
+            check("syncCloudCookies file + Prefers",
+                    qkFile.isFile()
+                            && "qk_test_ck".equals(com.github.catvod.utils.Path.read(qkFile))
+                            && "ali_test_tk".equals(com.github.catvod.utils.Prefers.getString("ali_token")), "");
+            SpiderHost.syncCloudCookies("{\"quark\":\"\"}", "");
+            HttpURLConnection wexCk2 = (HttpURLConnection) new URL(proxyBase + "?do=Synthetic&mode=wexcookie").openConnection();
+            check("syncCloudCookies clear removes pref & file",
+                    !qkFile.exists() && "".equals(readText(wexCk2.getInputStream())), "");
+        }
+
         check("destroy", "ok".equals(SpiderHost.destroy(handle, "")), "");
         boolean unknownThrew = false;
         try {
@@ -298,5 +358,17 @@ public class TestMain {
         check("WexNative MyCrypto.md5/sha256",
                 WexNativeShim.myCryptoMd5("abc".getBytes(StandardCharsets.UTF_8)).length == 16
                         && WexNativeShim.myCryptoSha256("abc".getBytes(StandardCharsets.UTF_8)).length == 32, "");
+    }
+
+    private static String readText(InputStream in) throws Exception {
+        try {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
+            return new String(out.toByteArray(), StandardCharsets.UTF_8);
+        } finally {
+            if (in != null) in.close();
+        }
     }
 }

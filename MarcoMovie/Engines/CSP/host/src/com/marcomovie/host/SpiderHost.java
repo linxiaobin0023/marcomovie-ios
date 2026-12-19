@@ -8,6 +8,8 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.File;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.net.URL;
 import java.net.URLClassLoader;
 import java.nio.charset.StandardCharsets;
@@ -16,10 +18,13 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.Iterator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -112,6 +117,15 @@ public final class SpiderHost {
             new ConcurrentHashMap<String, SpiderEntry>();
     private static final ConcurrentHashMap<String, TrackingClassLoader> LOADERS =
             new ConcurrentHashMap<String, TrackingClassLoader>();
+    /** 最近使用的 jar 路径（队头最新），代理路由按此顺序优先命中当前活跃源的 Proxy 类。 */
+    private static final ConcurrentLinkedDeque<String> RECENT_JARS =
+            new ConcurrentLinkedDeque<String>();
+    private static volatile String lastSpiderHandle;
+    /** 已同步的网盘凭据（provider -> secret），仅存内存并写入沙盒文件与 SharedPreferences。 */
+    private static final ConcurrentHashMap<String, String> CLOUD_SECRETS =
+            new ConcurrentHashMap<String, String>();
+    private static final Set<String> CLEARED_CLOUD_PROVIDERS =
+            Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
     /** 已调用过插件 Init.init 的 jar（每 jar 一次）。 */
     private static final Set<String> INITED_JARS =
             Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
@@ -130,7 +144,12 @@ public final class SpiderHost {
         if (androidId != null && !androidId.isEmpty()) {
             System.setProperty("marcomovie.csp.androidId", androidId);
         }
+        CspProxyServer.ensureStarted();
         return "ok";
+    }
+
+    public static String proxyPort(String arg1, String arg2) {
+        return String.valueOf(CspProxyServer.getPort());
     }
 
     public static String ping(String arg1, String arg2) {
@@ -188,9 +207,10 @@ public final class SpiderHost {
                 File assets0 = assetsDir != null && !assetsDir.isEmpty()
                         ? new File(assetsDir)
                         : new File(jarFile.getParentFile(), "assets");
-                HostApplication earlyApplication = new HostApplication(
-                        new HostContext(spiderWorkDir0,
-                                assets0.isDirectory() ? assets0 : null, loader));
+                HostContext earlyContext = new HostContext(spiderWorkDir0,
+                        assets0.isDirectory() ? assets0 : null, loader);
+                applyCloudCookiesToPrefsDir(new File(spiderWorkDir0, "shared_prefs"));
+                HostApplication earlyApplication = new HostApplication(earlyContext);
                 initPlugin(loader, jarKey, earlyApplication);
                 Class.forName(className, true, loader);
                 Object instance = clazz.getDeclaredConstructor().newInstance();
@@ -208,11 +228,14 @@ public final class SpiderHost {
                         : new File(jarFile.getParentFile(), "assets");
                 HostContext context = new HostContext(spiderWorkDir,
                         assets.isDirectory() ? assets : null, loader);
+                applyCloudCookiesToPrefsDir(new File(spiderWorkDir, "shared_prefs"));
                 HostApplication application = new HostApplication(context);
                 initPlugin(loader, jarKey, application);
                 spider.init(application, ext == null ? "" : ext);
                 String handle = "spider-" + HANDLE_SEQ.incrementAndGet();
                 SPIDERS.put(handle, new SpiderEntry(spider, className, jarKey));
+                touchJar(jarKey);
+                lastSpiderHandle = handle;
                 return handle;
             } catch (Throwable t) {
                 releaseLoaderIfUnused(jarKey);
@@ -238,6 +261,19 @@ public final class SpiderHost {
                 "com.github.catvod.spider.Init",
                 "com.github.catvod.spider.InitOrigin"}) {
             initOnePluginClass(loader, jarKey, application, initName);
+        }
+        // 触发插件 Proxy/ProxyOrigin 零参 init()（若存在），让其第一时间读取宿主 com.github.catvod.Proxy 端口。
+        for (String proxyName : new String[] {
+                "com.github.catvod.spider.Proxy",
+                "com.github.catvod.spider.ProxyOrigin"}) {
+            Class<?> proxyCls = loadClassQuietly(loader, proxyName);
+            if (proxyCls == null) continue;
+            try {
+                Method m = proxyCls.getMethod("init");
+                if (Modifier.isStatic(m.getModifiers())) {
+                    m.invoke(null);
+                }
+            } catch (Throwable ignored) { }
         }
     }
 
@@ -319,6 +355,8 @@ public final class SpiderHost {
                     + "（已销毁或 JVM 重启）");
         }
         try {
+            touchJar(entry.jarPath);
+            lastSpiderHandle = handle;
             JSONObject json = new JSONObject(payload);
             String method = json.optString("method", "");
             JSONArray args = json.optJSONArray("args");
@@ -401,10 +439,236 @@ public final class SpiderHost {
             if (jarKey.equals(entry.jarPath)) return;
         }
         INITED_JARS.remove(jarKey);
+        RECENT_JARS.remove(jarKey);
         TrackingClassLoader loader = LOADERS.remove(jarKey);
         if (loader != null) {
             try { loader.close(); } catch (Exception ignored) { }
         }
+    }
+
+    private static void touchJar(String jarKey) {
+        if (jarKey == null || jarKey.isEmpty()) return;
+        RECENT_JARS.remove(jarKey);
+        RECENT_JARS.addFirst(jarKey);
+    }
+
+    // ---- 本地代理分发 ----
+
+    /**
+     * CspProxyServer 收到 /proxy 请求后的宿主分发入口：
+     * 1. 若 do 参数匹配某活跃 Spider 的简单类名（忽略大小写），先试该实例 proxy(params)；
+     * 2. 按最近使用顺序在活跃 jar 的 classloader 中调用 Proxy.proxy(params) / ProxyOrigin.proxy(params)；
+     * 3. 仍未处理时，兜底试最近一次调用的 Spider 实例 proxy(params)。
+     */
+    static Object[] invokeProxy(Map<String, String> params) {
+        String doVal = params.get("do");
+        if (doVal != null && !doVal.isEmpty()) {
+            for (SpiderEntry entry : SPIDERS.values()) {
+                if (simpleClassName(entry.className).equalsIgnoreCase(doVal)) {
+                    Object[] res = trySpiderProxy(entry.spider, params);
+                    if (res != null) return res;
+                }
+            }
+        }
+
+        LinkedHashSet<String> orderedJars = new LinkedHashSet<String>();
+        for (String jarKey : RECENT_JARS) orderedJars.add(jarKey);
+        for (String jarKey : LOADERS.keySet()) orderedJars.add(jarKey);
+        for (String jarKey : orderedJars) {
+            TrackingClassLoader loader = LOADERS.get(jarKey);
+            if (loader == null) continue;
+            Object[] res = tryJarStaticProxy(loader, params);
+            if (res != null) return res;
+        }
+
+        String last = lastSpiderHandle;
+        if (last != null) {
+            SpiderEntry entry = SPIDERS.get(last);
+            if (entry != null) {
+                Object[] res = trySpiderProxy(entry.spider, params);
+                if (res != null) return res;
+            }
+        }
+        return null;
+    }
+
+    private static String simpleClassName(String full) {
+        if (full == null) return "";
+        int dot = full.lastIndexOf('.');
+        return dot >= 0 ? full.substring(dot + 1) : full;
+    }
+
+    private static Object[] trySpiderProxy(Spider spider, Map<String, String> params) {
+        try {
+            Object[] res = spider.proxy(params);
+            if (res != null && res.length > 0) return res;
+        } catch (Throwable t) {
+            System.err.println("W/SpiderHost: spider.proxy failed "
+                    + spider.getClass().getName() + ": " + t);
+        }
+        return null;
+    }
+
+    private static Object[] tryJarStaticProxy(ClassLoader loader, Map<String, String> params) {
+        for (String proxyClassName : new String[] {
+                "com.github.catvod.spider.Proxy",
+                "com.github.catvod.spider.ProxyOrigin"}) {
+            Class<?> cls = loadClassQuietly(loader, proxyClassName);
+            if (cls == null) continue;
+            try {
+                Method m = cls.getMethod("proxy", Map.class);
+                if (!Modifier.isStatic(m.getModifiers())) continue;
+                Object ret = m.invoke(null, params);
+                if (ret instanceof Object[] && ((Object[]) ret).length > 0) {
+                    return (Object[]) ret;
+                }
+            } catch (NoSuchMethodException ignored) {
+            } catch (Throwable t) {
+                Throwable cause = t instanceof java.lang.reflect.InvocationTargetException
+                        && t.getCause() != null ? t.getCause() : t;
+                System.err.println("W/SpiderHost: " + proxyClassName
+                        + ".proxy failed: " + cause);
+            }
+        }
+        return null;
+    }
+
+    private static Class<?> loadClassQuietly(ClassLoader loader, String name) {
+        Boolean prevSuppress = SUPPRESS_MISSING.get();
+        SUPPRESS_MISSING.set(Boolean.TRUE);
+        try {
+            return Class.forName(name, true, loader);
+        } catch (Throwable ignored) {
+            return null;
+        } finally {
+            if (prevSuppress == null) SUPPRESS_MISSING.remove();
+            else SUPPRESS_MISSING.set(prevSuppress);
+        }
+    }
+
+    // ---- 网盘 Cookie / Token 桥接同步 ----
+
+    /**
+     * 把宿主 AppStore 已登录的网盘凭据同步到 CSP 沙盒：
+     * - 标准文本文件（external/TV/、external/、files/TV/、files/、external/AiWex/）：
+     *   quark_cookie.txt / uc_cookie.txt / baidu.txt / 115_cookie.txt / aliyun.txt / token.txt
+     * - SharedPreferences（全局 prefers + NewWexFnw_preferences，以及已建 jar 的独立 shared_prefs）
+     * 严禁在日志中输出明文凭据，仅记录已同步的 provider 名称。
+     */
+    public static String syncCloudCookies(String jsonPayload, String ignored) {
+        try {
+            String trimmed = jsonPayload == null ? "" : jsonPayload.trim();
+            if (trimmed.isEmpty()) return "ok";
+            JSONObject obj = new JSONObject(trimmed);
+            List<String> updatedProviders = new ArrayList<String>();
+            Iterator<String> keys = obj.keys();
+            while (keys.hasNext()) {
+                String provider = keys.next();
+                String val = obj.optString(provider, "");
+                if (val == null) val = "";
+                if (val.isEmpty()) {
+                    CLOUD_SECRETS.remove(provider);
+                    CLEARED_CLOUD_PROVIDERS.add(provider);
+                } else {
+                    CLOUD_SECRETS.put(provider, val);
+                    CLEARED_CLOUD_PROVIDERS.remove(provider);
+                    updatedProviders.add(provider);
+                }
+                writeCloudCookieFiles(provider, val);
+            }
+
+            File dataDir = Environment.getDataDirectory();
+            applyCloudCookiesToPrefsDir(new File(dataDir, "shared_prefs"));
+            File jarsRoot = new File(dataDir, "jars");
+            File[] jarDirs = jarsRoot.listFiles();
+            if (jarDirs != null) {
+                for (File jarDir : jarDirs) {
+                    if (jarDir.isDirectory()) {
+                        applyCloudCookiesToPrefsDir(new File(jarDir, "shared_prefs"));
+                    }
+                }
+            }
+            System.err.println("I/SpiderHost: syncCloudCookies providers=" + updatedProviders);
+            return "ok";
+        } catch (Throwable t) {
+            throw wrap("syncCloudCookies", t);
+        }
+    }
+
+    private static void writeCloudCookieFiles(String provider, String value) {
+        String[] fileNames;
+        if ("quark".equals(provider)) {
+            fileNames = new String[] { "quark_cookie.txt", "quark.txt" };
+        } else if ("uc".equals(provider)) {
+            fileNames = new String[] { "uc_cookie.txt", "uc.txt" };
+        } else if ("baidu".equals(provider)) {
+            fileNames = new String[] { "baidu.txt", "baidu_cookie.txt" };
+        } else if ("pan115".equals(provider)) {
+            fileNames = new String[] { "115_cookie.txt", "115.txt" };
+        } else if ("aliyun".equals(provider)) {
+            fileNames = new String[] { "aliyun.txt", "token.txt", "ali_token.txt" };
+        } else {
+            return;
+        }
+        File extRoot = Environment.getExternalStorageDirectory();
+        File filesRoot = com.github.catvod.utils.Path.files();
+        File[] targetDirs = new File[] {
+                new File(extRoot, "TV"),
+                extRoot,
+                new File(extRoot, "AiWex"),
+                new File(filesRoot, "TV"),
+                filesRoot
+        };
+        for (File dir : targetDirs) {
+            for (String fn : fileNames) {
+                File f = new File(dir, fn);
+                if (value == null || value.isEmpty()) {
+                    if (f.exists()) f.delete();
+                } else {
+                    com.github.catvod.utils.Path.write(f, value);
+                }
+            }
+        }
+    }
+
+    private static void applyCloudCookiesToPrefsDir(File prefsDir) {
+        if (CLOUD_SECRETS.isEmpty() && CLEARED_CLOUD_PROVIDERS.isEmpty()) return;
+        if (CLOUD_SECRETS.isEmpty() && !prefsDir.exists()) return;
+        FileSharedPreferences prefers = FileSharedPreferences.forName(prefsDir, "prefers");
+        FileSharedPreferences wexPrefs = FileSharedPreferences.forName(prefsDir, "NewWexFnw_preferences");
+        android.content.SharedPreferences.Editor pEd = prefers.edit();
+        android.content.SharedPreferences.Editor wEd = wexPrefs.edit();
+        boolean changed = false;
+
+        changed |= syncPrefKey(pEd, wEd, "quark", "quark_cookie", "Wex_quark_cookie");
+        changed |= syncPrefKey(pEd, wEd, "uc", "uc_cookie", "Wex_ucpan_cookie");
+        changed |= syncPrefKey(pEd, wEd, "baidu", "baidu_cookie", "Wex_baidu_cookie");
+        changed |= syncPrefKey(pEd, wEd, "pan115", "115_cookie", "Wex_pan115_cookie");
+        changed |= syncPrefKey(pEd, wEd, "aliyun", "ali_token", "Wex_ali_token");
+
+        if (changed) {
+            pEd.commit();
+            wEd.commit();
+        }
+    }
+
+    private static boolean syncPrefKey(android.content.SharedPreferences.Editor pEd,
+                                       android.content.SharedPreferences.Editor wEd,
+                                       String provider,
+                                       String prefersKey,
+                                       String wexKey) {
+        String value = CLOUD_SECRETS.get(provider);
+        if (value != null && !value.isEmpty()) {
+            pEd.putString(prefersKey, value);
+            wEd.putString(wexKey, value);
+            return true;
+        }
+        if (CLEARED_CLOUD_PROVIDERS.contains(provider)) {
+            pEd.remove(prefersKey);
+            wEd.remove(wexKey);
+            return true;
+        }
+        return false;
     }
 
     /** destroySpider 别名（任务契约名）。 */

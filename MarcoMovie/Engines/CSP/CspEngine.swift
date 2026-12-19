@@ -104,10 +104,18 @@ final class CspEngine: SourceEngine {
             config: config, method: "playerContent",
             args: [episode.flag ?? "", episode.urlHint, [String]()])
         do {
-            return try CspResultParser.parsePlay(json: json, episode: episode)
+            return try CspResultParser.parsePlay(
+                json: json, episode: episode, localProxyPort: runtime.proxyPort())
         } catch let page as PlaySniffNeeded {
-            // parse=1 在 JVM 队列外嗅探（移植 Codex 269c299），弹幕地址回填不丢。
-            return try await resolvePage(page)
+            // parse=1 / jx=1 在 JVM 队列外走订阅 parses 或 WebView 嗅探（移植 Codex 269c299），弹幕地址回填不丢。
+            return try await PlayParseResolver.resolve(page: page, config: config)
+        }
+    }
+
+    func syncCloudCookiesIfStarted(_ payloadJSON: String) {
+        guard runtime.isStarted else { return }
+        CspWorker.enqueue { [runtime] in
+            runtime.syncCloudCookies(payloadJSON)
         }
     }
 

@@ -171,7 +171,7 @@ enum DrpyHostJS {
   // ---------- 规则状态 ----------
   var R = null;          // 规范化后的 rule
   var extValue = '';     // init(ext) 入参
-  var fetchParams = {};  // 规则 js 可读写的默认请求参数
+  var fetchParams = { headers: {} };  // 规则 js 可读写的默认请求参数
 
   function normalizeRule(raw) {
     var rule = {};
@@ -328,6 +328,8 @@ enum DrpyHostJS {
   }
 
   function baseScope(url) {
+    if (!fetchParams || typeof fetchParams !== 'object') fetchParams = { headers: {} };
+    if (!fetchParams.headers || typeof fetchParams.headers !== 'object') fetchParams.headers = ruleHeaders();
     return {
       input: url,
       MY_URL: url,
@@ -512,12 +514,14 @@ enum DrpyHostJS {
       throw new Error('drpy 宿主：未找到 rule 对象（脚本不是 drpy 规则形态）');
     }
     R = normalizeRule(raw);
+    fetchParams = { headers: ruleHeaders(), timeout: R.timeout };
     globalThis.rule = R;
     if (R['预处理']) {
       var code = String(R['预处理']);
       if (code.indexOf('js:') === 0) code = code.slice(3);
       runRuleJS(code, baseScope(R.host));
       R = normalizeRule(R); // 预处理可能改 host/headers
+      fetchParams = { headers: ruleHeaders(), timeout: R.timeout };
       globalThis.rule = R;
     }
     return R;

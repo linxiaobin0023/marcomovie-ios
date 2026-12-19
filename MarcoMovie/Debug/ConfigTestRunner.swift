@@ -92,10 +92,11 @@ enum ConfigTestRunner {
         }
         write(report)
 
+        let subId = UUID()
         let parsed: ParsedSubscription
         do {
             parsed = try await SubscriptionImporter.fetch(urlString: urlString,
-                                                          subscriptionId: UUID())
+                                                          subscriptionId: subId)
         } catch {
             report.importError = error.localizedDescription
             report.done = true
@@ -103,6 +104,8 @@ enum ConfigTestRunner {
             AppLogger.shared.log("CONFIGTEST", "导入失败 url=\(urlString) 错误=\(error.localizedDescription)")
             return
         }
+        PlayParseResolver.setEphemeralParses(parsed.parses, for: subId)
+        defer { PlayParseResolver.clearEphemeralParses(for: subId) }
 
         report.totalSites = parsed.sites.count
         AppLogger.shared.log("CONFIGTEST",
