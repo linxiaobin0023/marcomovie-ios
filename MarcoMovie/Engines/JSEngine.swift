@@ -192,6 +192,11 @@ final class JSEngine: SourceEngine {
         let format = SubscriptionParser.stringValue(dict["format"])
         var result = try makePlayResult(url: urlString, headers: headers, config: config, episode: episode)
         if let format { result.format = format }
+        // 弹幕版 JS 源（danmaku.mjs）在 play 返回里带 danmaku 地址，透传播放器。
+        if let danmaku = SubscriptionParser.stringValue(dict["danmaku"]),
+           danmaku.hasPrefix("http://") || danmaku.hasPrefix("https://") {
+            result.danmakuURL = danmaku
+        }
         return result
     }
 
@@ -296,7 +301,7 @@ final class JSScriptCache {
     private static func isScriptURL(_ value: String) -> Bool {
         guard value.hasPrefix("http://") || value.hasPrefix("https://") else { return false }
         let lower = value.lowercased()
-        return lower.hasSuffix(".js") || lower.contains(".js?")
+        return SubscriptionParser.isJSScript(lower)
     }
 
     func load(config: SourceConfig) async throws -> JSScriptSource {
@@ -1961,11 +1966,15 @@ private final class JSRuntime {
       if (typeof __jsEvalReturn === 'function') {
         spider = __jsEvalReturn();
       }
-      if (!spider && module.exports && typeof module.exports === 'object'
-          && Object.keys(module.exports).length > 0) {
+      if (!spider && module.exports
+          && (typeof module.exports === 'function'
+              || (typeof module.exports === 'object'
+                  && Object.keys(module.exports).length > 0))) {
         spider = module.exports;
       }
-      if (!spider && globalThis.spider && typeof globalThis.spider === 'object') {
+      if (!spider && globalThis.spider
+          && (typeof globalThis.spider === 'object'
+              || typeof globalThis.spider === 'function')) {
         spider = globalThis.spider;
       }
       if (!spider && (typeof home === 'function' || typeof search === 'function')) {
@@ -1974,11 +1983,43 @@ private final class JSRuntime {
           if (typeof globalThis[name] === 'function') spider[name] = globalThis[name];
         });
       }
+      // ESM class 形态（如 danmaku.mjs）：export default X / export { X as Spider }
+      // 转译后 module.exports 可能是类本身、{Spider: 类} 或 {default: 类}，
+      // 且方法名是 Java 风格 homeContent/detailContent/playerContent 等。
+      // 统一解包 + 实例化 + 方法别名，归一到 home/category/search/detail/play。
+      function unwrap(value) {
+        if (typeof value === 'function') {
+          try { return new value(); } catch (e) { return value; }
+        }
+        if (value && typeof value === 'object') {
+          var inner = value.Spider || value.default || value.spider;
+          var hasMethod = ['home', 'homeContent', 'search', 'searchContent',
+                           'detail', 'detailContent'].some(function(name) {
+            return typeof value[name] === 'function';
+          });
+          if (!hasMethod && inner) return unwrap(inner);
+        }
+        return value;
+      }
+      spider = unwrap(spider);
       if (!spider) {
         if (typeof rule !== 'undefined' && rule && typeof rule === 'object') {
           throw new Error('这是 drpy 规则形态脚本，需要 drpy 宿主（Phase 2b 待接入）');
         }
         throw new Error('脚本未导出 spider（无 __jsEvalReturn / module.exports / 全局函数）');
+      }
+      var aliases = { home: 'homeContent', category: 'categoryContent',
+                      search: 'searchContent', detail: 'detailContent',
+                      play: 'playerContent' };
+      Object.keys(aliases).forEach(function(name) {
+        if (typeof spider[name] !== 'function'
+            && typeof spider[aliases[name]] === 'function') {
+          spider[name] = spider[aliases[name]];
+        }
+      });
+      if (typeof spider.home !== 'function'
+          && typeof spider.homeVideoContent === 'function') {
+        spider.home = spider.homeVideoContent;
       }
       __mm_spider = spider;
     }

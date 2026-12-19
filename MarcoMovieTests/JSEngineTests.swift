@@ -405,6 +405,40 @@ final class JSEngineTests: XCTestCase {
         ])
     }
 
+    /// .mjs class 形态（danmaku.mjs 实证）：export default 类 +
+    /// export { X as Spider } + Java 风格 *Content 方法名 + play 带 danmaku。
+    func testMjsClassSpiderWithContentMethods() async throws {
+        let script = """
+        class DanmakuSpider {
+          init(extend) { this.extend = extend; }
+          homeContent(filter) {
+            return JSON.stringify({ class: [{ type_id: 'movie', type_name: '电影' }],
+              list: [{ vod_id: '1', vod_name: '弹幕条目' }] });
+          }
+          detailContent(ids) {
+            return JSON.stringify({ list: [{ vod_id: ids[0], vod_name: '弹幕条目',
+              vod_play_from: '线路', vod_play_url: '第1集$https://fixture.local/v.m3u8?dmn=x&dme=1' }] });
+          }
+          playerContent(flag, id, vipFlags) {
+            return JSON.stringify({ parse: 0, url: 'https://fixture.local/v.m3u8',
+              danmaku: 'https://fixture.local/danmaku?name=x&ep=1' });
+          }
+        }
+        export default DanmakuSpider
+        export { DanmakuSpider as Spider }
+        """
+        let engine = makeEngine(script: script)
+        let config = makeConfig()
+        let home = try await engine.home(config: config)
+        XCTAssertEqual(home.items[0].title, "弹幕条目")
+        let detail = try await engine.detail(config: config, itemId: "1")
+        XCTAssertEqual(detail.lines.count, 1)
+        let episode = detail.lines[0].episodes[0]
+        let play = try await engine.play(config: config, episode: episode)
+        XCTAssertEqual(play.url, "https://fixture.local/v.m3u8")
+        XCTAssertEqual(play.danmakuURL, "https://fixture.local/danmaku?name=x&ep=1")
+    }
+
     func testScriptURLResolution() {
         let byAPI = SourceConfig(name: "a", kind: .quickJS, api: "https://example.com/x.js")
         XCTAssertEqual(JSScriptCache.scriptURL(for: byAPI), "https://example.com/x.js")
@@ -413,5 +447,9 @@ final class JSEngineTests: XCTestCase {
         XCTAssertEqual(JSScriptCache.scriptURL(for: byExt), "https://example.com/y.js")
         let none = SourceConfig(name: "c", kind: .quickJS, api: "csp_JS")
         XCTAssertNil(JSScriptCache.scriptURL(for: none))
+        let mjs = SourceConfig(name: "d", kind: .quickJS,
+                               api: "https://example.com/danmaku.mjs?k=abc")
+        XCTAssertEqual(JSScriptCache.scriptURL(for: mjs),
+                       "https://example.com/danmaku.mjs?k=abc")
     }
 }

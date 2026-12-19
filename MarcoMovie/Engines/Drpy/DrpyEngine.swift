@@ -88,7 +88,7 @@ final class DrpyEngine: SourceEngine {
     private static func isScriptURL(_ value: String) -> Bool {
         guard value.hasPrefix("http://") || value.hasPrefix("https://") else { return false }
         let lower = value.lowercased()
-        return lower.hasSuffix(".js") || lower.contains(".js?")
+        return SubscriptionParser.isJSScript(lower)
     }
 
     /// 内容是否像 drpy 规则（var/let/const rule = { 或 rule = {）。

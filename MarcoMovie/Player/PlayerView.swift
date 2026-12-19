@@ -281,6 +281,7 @@ struct PlayerView: View {
             }
             AppLogger.shared.log("PLAYER", "自动选引擎 \(kind.displayName) format=\(result.format ?? "未知")")
             skipMarks = SkipMarkStore.marks(for: title)
+            loadSourceDanmaku()
             loadCurrent(startAt: resumePosition)
             playCurrent()
             if resumePosition > 0 {
@@ -389,6 +390,28 @@ struct PlayerView: View {
         aspect = aspect.next
         mpvEngine.setAspect(aspect)
         showToast(aspect.rawValue)
+    }
+
+    /// 源自带弹幕（play 返回 danmaku 地址）：自动拉取并开启，失败静默
+    /// （服务端匹配不到返回空弹幕，不打扰播放）。
+    private func loadSourceDanmaku() {
+        guard let raw = result.danmakuURL, let url = URL(string: raw) else {
+            danmakuItems = []
+            danmakuOn = false
+            return
+        }
+        Task {
+            guard let (data, response) = try? await URLSession.shared.data(from: url),
+                  (response as? HTTPURLResponse)?.statusCode == 200 else { return }
+            let items = DanmakuParser.parse(data: data, fileName: url.lastPathComponent)
+            guard result.danmakuURL == raw else { return }  // 已切集则丢弃
+            danmakuItems = items
+            danmakuOn = !items.isEmpty
+            if !items.isEmpty {
+                showToast("弹幕已加载 \(items.count) 条")
+            }
+            AppLogger.shared.log("PLAYER", "源弹幕拉取 \(items.count) 条")
+        }
     }
 
     private func toggleDanmaku() {
@@ -564,6 +587,7 @@ struct PlayerView: View {
                 title = "\(mediaTitle) \(episode.title)"
                 didSkipIntro = false
                 kind = PlayerEngineSelection.preferredKind(for: newResult)
+                loadSourceDanmaku()
                 loadCurrent(startAt: 0)
                 playCurrent()
                 showEpisodes = false

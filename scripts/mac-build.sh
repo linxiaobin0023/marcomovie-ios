@@ -51,7 +51,7 @@ fi
 echo "== remote build (关键行实时打印，完整日志在 Mac ~/$REMOTE_DIR/build.log) =="
 # 远程输出 tee 到 Mac 上的 build.log，同时经 ssh 实时回流；
 # 本地用 awk 逐行 fflush 只打印关键行，避免 tail/grep 缓冲吞输出或延迟。
-"${SSH[@]}" "$MAC_USER@$MAC_HOST" "MM_SIM_TESTS=$SIM_TESTS MM_SERIAL=1 MM_CONFIG_ONLY=${MM_CONFIG_ONLY:-} MM_CONFIG_SITE=${MM_CONFIG_SITE:-} bash -s" <<'REMOTE' | awk '/CONFIGTEST|CSPTEST|CSPFETCH|UNITTEST|TIMING|BUILDERROR|PYTHONFETCH|CIERROR|error:|BUILD (SUCCEEDED|FAILED)|xcodegen|installing/ { print; fflush() }'
+"${SSH[@]}" "$MAC_USER@$MAC_HOST" "MM_SIM_TESTS=$SIM_TESTS MM_SERIAL=1 MM_CONFIG_ONLY=${MM_CONFIG_ONLY:-} MM_CONFIG_SITE=${MM_CONFIG_SITE:-} MM_SKIP_CSPTEST=${MM_SKIP_CSPTEST:-} bash -s" <<'REMOTE' | awk '/CONFIGTEST|CSPTEST|CSPFETCH|UNITTEST|TIMING|BUILDERROR|PYTHONFETCH|CIERROR|error:|BUILD (SUCCEEDED|FAILED)|xcodegen|installing/ { print; fflush() }'
 set -uo pipefail
 export PATH="$HOME/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 cd ~/marcomovie-ios-build
@@ -64,7 +64,7 @@ if ! command -v xcodegen >/dev/null 2>&1; then
     && cp /tmp/xcodegen-dl/xcodegen/bin/xcodegen ~/bin/ && chmod +x ~/bin/xcodegen
 fi
 xcodegen --version || { echo "xcodegen unavailable"; exit 1; }
-MM_SIM_TESTS=$MM_SIM_TESTS MM_SERIAL=${MM_SERIAL:-1} MM_CONFIG_ONLY=${MM_CONFIG_ONLY:-} MM_CONFIG_SITE=${MM_CONFIG_SITE:-} bash scripts/ci-build.sh 2>&1 | tee build.log
+MM_SIM_TESTS=$MM_SIM_TESTS MM_SERIAL=${MM_SERIAL:-1} MM_CONFIG_ONLY=${MM_CONFIG_ONLY:-} MM_CONFIG_SITE=${MM_CONFIG_SITE:-} MM_SKIP_CSPTEST=${MM_SKIP_CSPTEST:-} bash scripts/ci-build.sh 2>&1 | tee build.log
 rc=${PIPESTATUS[0]}
 ls -lh MarcoMovie.ipa 2>/dev/null
 exit $rc

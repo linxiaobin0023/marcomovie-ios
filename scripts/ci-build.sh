@@ -493,7 +493,9 @@ PYEOF
       [ -f "$PWD/Vendor/csp-samples/$_j" ] && CSP_JARS="$CSP_JARS $PWD/Vendor/csp-samples/$_j"
     done
   fi
-  if [ "$CSP_OK" != "1" ]; then
+  if [ "${MM_SKIP_CSPTEST:-0}" = "1" ]; then
+    echo "CSPTEST skipped: MM_SKIP_CSPTEST=1（单配置复测省时）"
+  elif [ "$CSP_OK" != "1" ]; then
     echo "CSPTEST skipped: CSP JVM 降级构建（fetch-openjdk/build-host-jar 失败）"
   elif [ -z "$CSP_JARS" ]; then
     echo "CSPTEST skipped: 无测试 jar（设 MM_CSP_TEST_JAR 或放 Vendor/csp-samples/*.jar）"

@@ -17,7 +17,7 @@ import Foundation
 // type 映射：
 // - 1（JSON CMS）/ 4（T4 JSON）→ httpCms 引擎
 // - 3 且 api 为 drpy 宿主（文件名含 drpy）或 ext 为 .js 规则 → drpy 引擎（JSC 宿主）
-// - 3 且 api 以 .js 结尾       → JS 引擎（JavaScriptCore）
+// - 3 且 api 以 .js/.mjs 结尾  → JS 引擎（JavaScriptCore）
 // - 3 且 api 以 .py 结尾       → python 引擎（CPython XCFramework）
 // - 3 其余（csp_ 类名等）       → cspJar（JVM 已接线，jar 取 site.jar 或顶层 spider）
 // - 0（XML CMS）/ 其他未知 type → httpCms + enginePending（保留条目，明确标注）
@@ -38,7 +38,7 @@ enum SubscriptionParser {
     /// `subscriptionId` 写入每个源的 subscriptionId。
     static func parse(text: String, baseURL: URL?, subscriptionId: UUID) throws -> ParsedSubscription {
         let root = try parseJSONObject(text: text)
-        let spiderJar = CspJarReference(stringValue(root["spider"]), base: baseURL)
+        let spiderJar = resolveURL(cleanJar(stringValue(root["spider"])), base: baseURL)
         let livesCount = (root["lives"] as? [Any])?.count ?? 0
         let parsesCount = (root["parses"] as? [Any])?.count ?? 0
 
@@ -66,7 +66,7 @@ enum SubscriptionParser {
         if sites.isEmpty {
             throw EngineError.parse("订阅配置的 sites 为空或全部无法识别")
         }
-        return ParsedSubscription(spiderJar: spiderJar?.address,
+        return ParsedSubscription(spiderJar: spiderJar,
                                   sites: sites,
                                   livesCount: livesCount,
                                   parsesCount: parsesCount)
@@ -75,7 +75,7 @@ enum SubscriptionParser {
     private static func parseSite(dict: [String: Any],
                                   index: Int,
                                   baseURL: URL?,
-                                  spiderJar: CspJarReference?,
+                                  spiderJar: String?,
                                   subscriptionId: UUID) -> SourceConfig? {
         let key = stringValue(dict["key"]) ?? "site-\(index)"
         let name = stringValue(dict["name"]) ?? key
@@ -83,9 +83,10 @@ enum SubscriptionParser {
         let rawAPI = stringValue(dict["api"]) ?? ""
         let api = resolveURL(rawAPI, base: baseURL) ?? rawAPI
         let ext = extString(dict["ext"], base: baseURL)
+        let siteJar = resolveURL(cleanJar(stringValue(dict["jar"])), base: baseURL)
 
         let kind: SourceKind
-        var jar: CspJarReference?
+        var jar: String? = nil
         var pending = false
         let apiLower = api.lowercased()
         let extLower = (ext ?? "").lowercased()
@@ -93,17 +94,16 @@ enum SubscriptionParser {
         case 1, 4:
             kind = .httpCms
         case 3 where apiLower.contains("drpy")
-            || ((apiLower.hasSuffix(".js") || apiLower.contains(".js?"))
-                && (extLower.hasSuffix(".js") || extLower.contains(".js?"))):
+            || (Self.isJSScript(apiLower) && Self.isJSScript(extLower)):
             // drpy 通行形态：api=drpy 宿主脚本、ext=规则 .js（或 ext JSON 含 url）。
             kind = .nodeDrpy
-        case 3 where apiLower.hasSuffix(".js") || apiLower.contains(".js?"):
+        case 3 where Self.isJSScript(apiLower):
             kind = .quickJS
         case 3 where apiLower.hasSuffix(".py") || apiLower.contains(".py?"):
             kind = .python
         case 3:
             kind = .cspJar
-            jar = CspJarReference(stringValue(dict["jar"]), base: baseURL) ?? spiderJar
+            jar = siteJar ?? spiderJar
         default:
             // type 0（XML CMS）等暂未支持：保留条目并标注。
             kind = .httpCms
@@ -122,8 +122,7 @@ enum SubscriptionParser {
             kind: kind,
             api: api,
             ext: ext,
-            jar: jar?.address,
-            jarMD5: jar?.md5,
+            jar: jar,
             headers: headers,
             enabled: true,
             order: index,
@@ -135,6 +134,12 @@ enum SubscriptionParser {
             filterable: boolValue(dict["filterable"]),
             enginePending: pending
         )
+    }
+
+    /// JS 脚本地址判定：.js / .mjs（可带查询串，如 danmaku.mjs?k=…）。
+    static func isJSScript(_ lowercased: String) -> Bool {
+        lowercased.hasSuffix(".js") || lowercased.contains(".js?")
+            || lowercased.hasSuffix(".mjs") || lowercased.contains(".mjs?")
     }
 
     // MARK: - 脏 JSON 修复与解析
@@ -349,6 +354,14 @@ enum SubscriptionParser {
             return text
         }
         return stringValue(value)
+    }
+
+    /// spider/jar 字段可能带 ";md5;<hash>" 后缀，剥掉只留 URL。
+    private static func cleanJar(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let cleaned = raw.components(separatedBy: ";").first?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return (cleaned?.isEmpty == false) ? cleaned : nil
     }
 
     /// 相对地址按订阅 URL 解析；已是 http(s) 或非路径形态（csp_ 类名、JSON 串）原样返回。

@@ -99,7 +99,9 @@ enum CspResultParser {
         }
         let format = url.lowercased().contains(".m3u8") ? "m3u8"
             : (url.lowercased().contains(".mp4") ? "mp4" : nil)
-        return PlayResult(url: url, headers: headers, format: format)
+        let danmaku = stringValue(root["danmaku"])
+        return PlayResult(url: url, headers: headers, format: format,
+                          danmakuURL: (danmaku?.hasPrefix("http") == true) ? danmaku : nil)
     }
 
     // MARK: - 内部

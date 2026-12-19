@@ -212,11 +212,16 @@ struct PlayResult: Codable, Equatable {
     var headers: [String: String]
     /// 格式提示，如 "m3u8" / "mp4"，可为空由播放器嗅探。
     var format: String?
+    /// 源随播放返回的弹幕地址（danmaku.mjs 类源 playerContent 的 danmaku 字段），
+    /// 播放器自动拉取渲染；无则 nil（走弹弹Play 在线搜索）。
+    var danmakuURL: String?
 
-    init(url: String, headers: [String: String] = [:], format: String? = nil) {
+    init(url: String, headers: [String: String] = [:], format: String? = nil,
+         danmakuURL: String? = nil) {
         self.url = url
         self.headers = headers
         self.format = format
+        self.danmakuURL = danmakuURL
     }
 }
 

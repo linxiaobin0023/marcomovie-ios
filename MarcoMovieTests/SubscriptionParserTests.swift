@@ -69,6 +69,20 @@ final class SubscriptionParserTests: XCTestCase {
         XCTAssertFalse(xml.isEngineReady)
     }
 
+    /// .mjs 弹幕源（type 3 + danmaku.mjs?k=）应判 JS 引擎而非 CSP jar。
+    func testParseMjsSiteAsJS() throws {
+        let json = """
+        { "sites": [
+          { "key": "dm", "name": "弹幕", "type": 3,
+            "api": "https://example.com/marco/danmaku.mjs?k=abc" }
+        ] }
+        """
+        let parsed = try SubscriptionParser.parse(text: json, baseURL: base,
+                                                  subscriptionId: subscriptionId)
+        XCTAssertEqual(parsed.sites[0].kind, .quickJS)
+        XCTAssertNil(parsed.sites[0].jar)
+    }
+
     func testParseDirtyJSON() throws {
         // 注释、尾逗号、单引号、BOM。
         let dirty = "\u{FEFF}// 订阅配置\n" + """
