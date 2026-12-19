@@ -90,6 +90,38 @@ enum MMDesign {
         static let badge = Font.system(size: 10, weight: .semibold)
     }
 
+    /// 导航栏外观：bgCanvas 底 + textPrimary 字（动态色随浅/深自动切换），
+    /// 无分隔线。修复此前 AppDelegate 写死黑底白字导致浅色下四 Tab 顶部
+    /// 大片黑底、标题错位的问题；RootView onAppear 调用覆盖旧配置。
+    static func configureNavigationBar() {
+        let bg = UIColor { trait in
+            UIColor(hex: trait.userInterfaceStyle == .dark ? 0x0B0B0C : 0xF7F7F5)
+        }
+        let fg = UIColor { trait in
+            UIColor(hex: trait.userInterfaceStyle == .dark ? 0xF5F5F4 : 0x141414)
+        }
+        let appearance = UINavigationBarAppearance()
+        appearance.configureWithOpaqueBackground()
+        appearance.backgroundColor = bg
+        appearance.shadowColor = .clear
+        appearance.titleTextAttributes = [
+            .foregroundColor: fg,
+            .font: UIFont.systemFont(ofSize: 17, weight: .semibold),
+        ]
+        appearance.largeTitleTextAttributes = [
+            .foregroundColor: fg,
+            .font: UIFont.systemFont(ofSize: 28, weight: .bold),
+        ]
+        // 返回按钮/工具栏图标跟随墨色（浅黑深白）。
+        UINavigationBar.appearance().tintColor = UIColor { trait in
+            UIColor(hex: trait.userInterfaceStyle == .dark ? 0xFFFFFF : 0x141414)
+        }
+        UINavigationBar.appearance().standardAppearance = appearance
+        UINavigationBar.appearance().scrollEdgeAppearance = appearance
+        UINavigationBar.appearance().compactAppearance = appearance
+        UINavigationBar.appearance().compactScrollEdgeAppearance = appearance
+    }
+
     /// 柔和双层阴影（大范围低透明 + 近距小影），浅色用、深色弱化。
     static func softShadow(_ view: some View) -> some View {
         view
@@ -119,6 +151,28 @@ extension UIColor {
     }
 }
 
+// MARK: - 外观模式（跟随系统 / 浅色 / 深色）
+
+enum MMAppearanceMode: String, CaseIterable, Identifiable {
+    case system, light, dark
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .system: return "跟随系统"
+        case .light: return "浅色"
+        case .dark: return "深色"
+        }
+    }
+    /// nil = 跟随系统。
+    var colorScheme: ColorScheme? {
+        switch self {
+        case .system: return nil
+        case .light: return .light
+        case .dark: return .dark
+        }
+    }
+}
+
 // MARK: - Liquid Glass 材质
 
 /// 统一玻璃材质：iOS 26+ 系统 glassEffect（iOS 27 透明度滑杆自动跟随），
@@ -126,6 +180,9 @@ extension UIColor {
 struct MMGlassModifier: ViewModifier {
     var radius: CGFloat
     var dark: Bool = false
+    @Environment(\.colorScheme) private var colorScheme
+    /// 显式 dark（播放器压视频）或当前深色模式时走深色玻璃。
+    private var effectiveDark: Bool { dark || colorScheme == .dark }
 
     func body(content: Content) -> some View {
         if #available(iOS 26.0, *) {
@@ -135,7 +192,7 @@ struct MMGlassModifier: ViewModifier {
                 .background(.ultraThinMaterial)
                 .background(
                     LinearGradient(
-                        colors: dark
+                        colors: effectiveDark
                             ? [.white.opacity(0.14), .white.opacity(0.05), .white.opacity(0.09)]
                             : [.white.opacity(0.55), .white.opacity(0.28), .white.opacity(0.40)],
                         startPoint: .topLeading, endPoint: .bottomTrailing)
@@ -143,10 +200,10 @@ struct MMGlassModifier: ViewModifier {
                 .clipShape(RoundedRectangle(cornerRadius: radius))
                 .overlay(
                     RoundedRectangle(cornerRadius: radius)
-                        .stroke(dark ? Color.white.opacity(0.26) : Color.white.opacity(0.8),
+                        .stroke(effectiveDark ? Color.white.opacity(0.26) : Color.white.opacity(0.8),
                                 lineWidth: 0.5)
                 )
-                .shadow(color: .black.opacity(dark ? 0.35 : 0.10), radius: 18, x: 0, y: 10)
+                .shadow(color: .black.opacity(effectiveDark ? 0.35 : 0.10), radius: 18, x: 0, y: 10)
                 .shadow(color: .black.opacity(0.04), radius: 4, x: 0, y: 2)
         }
     }
@@ -156,6 +213,12 @@ extension View {
     /// D4 玻璃浮层（底栏/搜索/pill/圆钮/播放面板统一材质）。
     func mmGlass(radius: CGFloat, dark: Bool = false) -> some View {
         modifier(MMGlassModifier(radius: radius, dark: dark))
+    }
+
+    /// 导航栏底与页面底同色（bgCanvas），浅/深自动，消除黑底断层；
+    /// 状态栏字色随模式，大标题显式 large 防 List/ScrollView 页标题消失。
+    func mmNavigationBar() -> some View {
+        modifier(MMNavigationBarModifier())
     }
 
     /// 页面底（统一 bgCanvas）。
@@ -170,6 +233,17 @@ extension View {
     }
 }
 
+struct MMNavigationBarModifier: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
+    func body(content: Content) -> some View {
+        content
+            .navigationBarTitleDisplayMode(.large)
+            .toolbarBackground(MMDesign.bgCanvas, for: .navigationBar)
+            .toolbarBackground(.visible, for: .navigationBar)
+            .toolbarColorScheme(colorScheme == .dark ? .dark : .light, for: .navigationBar)
+    }
+}
+
 struct MMPageBackground: ViewModifier {
     func body(content: Content) -> some View {
         content
@@ -178,15 +252,56 @@ struct MMPageBackground: ViewModifier {
     }
 }
 
+// MARK: - 动效（统一 spring 约 0.35s，尊重 Reduce Motion）
+
+extension MMDesign {
+    enum Motion {
+        /// 全局统一弹性曲线：Tab/指示块/抽屉/淡入共用。
+        static let spring = Animation.spring(response: 0.38, dampingFraction: 0.82)
+        static let snappy = Animation.spring(response: 0.30, dampingFraction: 0.85)
+        static let fade = Animation.easeInOut(duration: 0.28)
+    }
+}
+
+/// 详情页共享元素感转场：iOS 18+ 海报 zoom，旧系统默认 push。
+struct MMZoomTransition: ViewModifier {
+    let id: String
+    let namespace: Namespace.ID
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, *) {
+            content.navigationTransition(.zoom(sourceID: id, in: namespace))
+        } else {
+            content
+        }
+    }
+}
+
+extension View {
+    func mmZoomTransition(id: String, namespace: Namespace.ID) -> some View {
+        modifier(MMZoomTransition(id: id, namespace: namespace))
+    }
+    /// 海报转场源标记（iOS 18+），旧系统无操作。
+    @ViewBuilder
+    func mmZoomSource(id: String, namespace: Namespace.ID) -> some View {
+        if #available(iOS 18.0, *) {
+            matchedTransitionSource(id: id, in: namespace)
+        } else {
+            self
+        }
+    }
+}
+
 // MARK: - 按压反馈
 
 struct MMPressStyle: ButtonStyle {
     var scale: CGFloat = 0.97
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .scaleEffect(configuration.isPressed ? scale : 1)
+            .scaleEffect(reduceMotion ? 1 : (configuration.isPressed ? scale : 1))
             .opacity(configuration.isPressed ? 0.88 : 1)
-            .animation(.spring(response: 0.3, dampingFraction: 0.8), value: configuration.isPressed)
+            .animation(reduceMotion ? .easeInOut(duration: 0.15) : MMDesign.Motion.snappy,
+                       value: configuration.isPressed)
     }
 }
 

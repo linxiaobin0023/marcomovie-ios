@@ -7,7 +7,7 @@ import Foundation
 /// - category/search：`{"list":[vod…], "page","pagecount","total"}`
 /// - detail：`{"list":[vod…]}`，vod 含 `vod_play_from`（`$$$` 分隔线路名）与
 ///   `vod_play_url`（`$$$` 分隔线路、`#` 分隔集、`$` 分隔集名与地址）
-/// - play：`{"parse":0/1, "url":"…", "header":{…} 或 "header":"{…}"}`
+/// - play：url 为单个地址或 [清晰度, 地址, …]，header 为对象或 JSON 文本。
 /// - vod 字段：vod_id / vod_name / vod_pic / vod_remarks / vod_year / vod_area /
 ///   vod_type / vod_content（值可能是数字，统一转字符串）
 ///
@@ -29,8 +29,8 @@ enum CspResultParser {
         return (categories, parseItems(root))
     }
 
-    static func parseList(json: String) throws -> [MediaItem] {
-        parseItems(try parseRoot(json))
+    static func parseList(json: String, mediaOnly: Bool = false) throws -> [MediaItem] {
+        parseItems(try parseRoot(json), mediaOnly: mediaOnly)
     }
 
     // MARK: - detail
@@ -74,34 +74,55 @@ enum CspResultParser {
 
     // MARK: - play
 
-    /// parse=1 表示 url 仍是待嗅探页面（需 WebView 线），此处明确报错不假装直链。
+    /// parse=1 交给上层在 JVM 队列外嗅探（PlaySniffNeeded），保留插件请求头与弹幕地址。
+    /// 移植 Codex 269c299：清晰度成对数组 + proxy 占位过滤；保留本地 danmakuURL 透传。
     static func parsePlay(json: String, episode: PlayEpisode) throws -> PlayResult {
         let root = try parseRoot(json)
-        guard let url = stringValue(root["url"]), !url.isEmpty else {
-            throw EngineError.emptyResult("CSP play 返回空 url")
+        let url = try playbackURL(root["url"])
+        var rawHeaders = root["header"] as? [String: Any]
+        if let text = root["header"] as? String {
+            rawHeaders = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any]
         }
-        let needsParse = (root["parse"] as? NSNumber)?.intValue == 1
-            || stringValue(root["parse"]) == "1"
-        if needsParse {
-            throw EngineError.parse("CSP play 返回待嗅探地址（parse=1），需 WebView 嗅探线：\(url)")
-        }
-        var headers: [String: String] = [:]
-        if let dict = root["header"] as? [String: Any] {
-            for (key, value) in dict {
-                if let text = stringValue(value) { headers[key] = text }
-            }
-        } else if let text = root["header"] as? String,
-                  let data = text.data(using: .utf8),
-                  let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
-            for (key, value) in dict {
-                if let valueText = stringValue(value) { headers[key] = valueText }
-            }
+        let headers = rawHeaders?.compactMapValues(stringValue) ?? [:]
+        let danmaku = stringValue(root["danmaku"])
+        let danmakuURL = (danmaku?.hasPrefix("http") == true) ? danmaku : nil
+        if (root["parse"] as? NSNumber)?.intValue == 1 || stringValue(root["parse"]) == "1" {
+            throw PlaySniffNeeded(url: url, headers: headers, danmakuURL: danmakuURL)
         }
         let format = url.lowercased().contains(".m3u8") ? "m3u8"
             : (url.lowercased().contains(".mp4") ? "mp4" : nil)
-        let danmaku = stringValue(root["danmaku"])
-        return PlayResult(url: url, headers: headers, format: format,
-                          danmakuURL: (danmaku?.hasPrefix("http") == true) ? danmaku : nil)
+        return PlayResult(url: url, headers: headers, format: format, danmakuURL: danmakuURL)
+    }
+
+    private static func playbackURL(_ value: Any?) throws -> String {
+        let candidates: [String]
+        if let pairs = value as? [Any] {
+            // 先取地址槽位，再过滤空值，避免把下一组的清晰度标签当成地址。
+            candidates = stride(from: 1, to: pairs.count, by: 2).compactMap { pairs[$0] as? String }
+        } else if let single = value as? String {
+            candidates = [single]
+        } else {
+            throw EngineError.emptyResult("CSP play 返回空 url")
+        }
+        var missingProxy = false
+        for candidate in candidates {
+            let text = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+            // Android 插件未取得宿主代理端口时会拼出 127.0.0.1:-1。
+            if text.hasPrefix("proxy://") || text.range(
+                of: #"^https?://(127\.0\.0\.1|localhost|\[::1\]):(-1|0)(/|$)"#,
+                options: [.regularExpression, .caseInsensitive]) != nil {
+                missingProxy = true
+                continue
+            }
+            guard let url = URL(string: text), let scheme = url.scheme?.lowercased(),
+                  ["http", "https"].contains(scheme), let host = url.host, !host.isEmpty,
+                  (1...65535).contains(url.port ?? 80) else { continue }
+            return text
+        }
+        if missingProxy {
+            throw EngineError.invalidConfig("CSP 播放依赖插件本地代理，当前没有可用的代理端口")
+        }
+        throw EngineError.emptyResult("CSP play 没有返回有效的 HTTP(S) 地址")
     }
 
     // MARK: - 内部
@@ -116,10 +137,20 @@ enum CspResultParser {
         return root
     }
 
-    private static func parseItems(_ root: [String: Any]) -> [MediaItem] {
+    private static func parseItems(_ root: [String: Any], mediaOnly: Bool = false) -> [MediaItem] {
         guard let list = root["list"] as? [[String: Any]] else { return [] }
         return list.compactMap { vod in
             guard let id = stringValue(vod["vod_id"]), !id.isEmpty else { return nil }
+            // 配置操作和文件夹也可能有 ID、标题和海报，不能当影片补到推荐中（Codex 269c299）。
+            if mediaOnly {
+                guard let title = stringValue(vod["vod_name"]),
+                      !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                      stringValue(vod["vod_tag"])?.lowercased() != "folder" else { return nil }
+                if let action = vod["action"], !(action is NSNull),
+                   let actionText = stringValue(action), !actionText.isEmpty {
+                    return nil
+                }
+            }
             return parseItem(vod, fallbackId: id)
         }
     }

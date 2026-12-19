@@ -25,6 +25,19 @@ struct SettingsView: View {
     var body: some View {
         Form {
             Section {
+                Picker("外观", selection: binding(\.appearanceMode)) {
+                    ForEach(MMAppearanceMode.allCases) { mode in
+                        Text(mode.title).tag(mode.rawValue)
+                    }
+                }
+                .pickerStyle(.segmented)
+            } header: {
+                Text("外观")
+            } footer: {
+                Text("默认跟随系统；也可固定浅色或深色，立即生效。")
+            }
+
+            Section {
                 Toggle("后台保活", isOn: binding(\.keepAliveEnabled))
             } header: {
                 Text("保活")

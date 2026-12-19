@@ -366,6 +366,8 @@ struct AppSettings: Codable, Equatable {
     var aiBaseURL: String = "https://api.openai.com/v1"
     var aiAPIKey: String = ""
     var aiModel: String = ""
+    /// 外观模式：system 跟随系统 / light 浅色 / dark 深色。
+    var appearanceMode: String = "system"
 
     init(keepAliveEnabled: Bool = false,
          updateFeedURL: String = "",
@@ -376,7 +378,7 @@ struct AppSettings: Codable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case keepAliveEnabled, updateFeedURL, preferMPVPlayer, webdavURL, webdavUsername, webdavPassword, tmdbAPIKey, hasCompletedOnboarding, dandanplayAppId, dandanplayAppSecret, assrtToken, openSubtitlesApiKey, openSubtitlesUsername, openSubtitlesPassword, aiBaseURL, aiAPIKey, aiModel
+        case keepAliveEnabled, updateFeedURL, preferMPVPlayer, webdavURL, webdavUsername, webdavPassword, tmdbAPIKey, hasCompletedOnboarding, dandanplayAppId, dandanplayAppSecret, assrtToken, openSubtitlesApiKey, openSubtitlesUsername, openSubtitlesPassword, aiBaseURL, aiAPIKey, aiModel, appearanceMode
     }
 
     init(from decoder: Decoder) throws {
@@ -407,6 +409,7 @@ struct AppSettings: Codable, Equatable {
         aiAPIKey = SecretVault.decrypt(
             try container.decodeIfPresent(String.self, forKey: .aiAPIKey) ?? "")
         aiModel = try container.decodeIfPresent(String.self, forKey: .aiModel) ?? ""
+        appearanceMode = try container.decodeIfPresent(String.self, forKey: .appearanceMode) ?? "system"
     }
 
     func encode(to encoder: Encoder) throws {
@@ -428,6 +431,7 @@ struct AppSettings: Codable, Equatable {
         try container.encode(aiBaseURL, forKey: .aiBaseURL)
         try container.encode(SecretVault.encrypt(aiAPIKey), forKey: .aiAPIKey)
         try container.encode(aiModel, forKey: .aiModel)
+        try container.encode(appearanceMode, forKey: .appearanceMode)
     }
 
     /// 落盘形态是否含旧明文敏感字段（需迁移重存）。由原始 JSON 文本检测，

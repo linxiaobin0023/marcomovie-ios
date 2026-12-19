@@ -45,8 +45,9 @@ struct SearchView: View {
                 content
             }
             .navigationTitle("搜索")
+            .mmNavigationBar()
             .mmPageBackground()
-            .searchable(text: $keyword, prompt: "输入关键词")
+            .searchable(text: $keyword, placement: .navigationBarDrawer(displayMode: .always), prompt: "输入关键词")
             .task {
                 if keyword.isEmpty, !initialKeyword.isEmpty {
                     keyword = initialKeyword

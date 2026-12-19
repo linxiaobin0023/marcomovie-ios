@@ -172,10 +172,9 @@ struct DetailView: View {
                 .frame(height: 460)
             }
             VStack(alignment: .leading, spacing: 0) {
-                Text(displayItem.title)
-                    .font(MMDesign.Typography.detailTitle)
-                    .tracking(-1.3)
-                    .foregroundColor(Theme.primaryText)
+                MMBlurRevealText(text: displayItem.title,
+                                 font: MMDesign.Typography.detailTitle,
+                                 color: Theme.primaryText)
                 if let meta = metaLine {
                     Text(meta)
                         .font(.system(size: 13.5, weight: .medium))

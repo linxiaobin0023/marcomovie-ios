@@ -26,6 +26,7 @@ import org.jsoup.Jsoup;
 import java.io.File;
 import java.util.HashMap;
 import java.util.List;
+import javax.crypto.Cipher;
 
 /**
  * 合成 spider（桌面 JVM 验证用）：模拟真实插件的典型用法——
@@ -35,6 +36,11 @@ import java.util.List;
  * ext 为本地测试 HTTP 服务 base URL。
  */
 public class Synthetic extends Spider {
+    // 动态拼接覆盖插件单参 Cipher.getInstance 路径（Codex 269c299）。
+    public static Cipher cipher(String mode) throws Exception {
+        return Cipher.getInstance("AES/" + mode + "/PKCS7Padding");
+    }
+
     private Context context;
     private String baseUrl;
 

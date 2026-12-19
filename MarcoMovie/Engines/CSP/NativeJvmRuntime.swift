@@ -22,8 +22,10 @@ import Foundation
 /// HotSpot boot path 按可执行文件相对路径探测 lib/modules，
 /// java.home 子目录布局会 Failed setting boot class path（模拟器实测）。
 final class NativeJvmRuntime: JvmRuntime {
-    private let startLock = NSLock()
-    private var configured = false
+    // JVM 进程内只能点火一次：锁与配置状态进程级（Codex 269c299），
+    // 即使未来增加运行时包装实例也不能重复 JNI_CreateJavaVM/configure。
+    private static let startLock = NSLock()
+    private static var configured = false
     private var workDir: URL?
 
     var isStarted: Bool {
@@ -44,9 +46,9 @@ final class NativeJvmRuntime: JvmRuntime {
 
     private func startOnExecutor(javaHome: URL, hostJar: URL, workDir: URL) throws {
         #if MM_CSP_JVM
-        startLock.lock()
-        defer { startLock.unlock() }
-        if isStarted && configured { return }
+        Self.startLock.lock()
+        defer { Self.startLock.unlock() }
+        if isStarted && Self.configured { return }
         try FileManager.default.createDirectory(
             at: workDir.appendingPathComponent("tmp"), withIntermediateDirectories: true)
         if !isStarted {
@@ -58,11 +60,11 @@ final class NativeJvmRuntime: JvmRuntime {
             AppLogger.shared.log("CSP", "JVM 点火成功 java.home=\(javaHome.path)")
         }
         self.workDir = workDir
-        if !configured {
+        if !Self.configured {
             // configure 必须在点火后、任何 Spider 调用前执行一次：
             // 设置沙盒 workDir（Prefers/Path/Environment 落盘根）与 androidId 指纹。
             _ = try rawCallHost("configure", workDir.path, Self.androidId())
-            configured = true
+            Self.configured = true
         }
         #else
         throw EngineError.notImplemented(
@@ -74,7 +76,7 @@ final class NativeJvmRuntime: JvmRuntime {
     /// 确保 JVM 已点火并 configure：从 bundle 取 java.home 与 host.jar，
     /// workDir 为沙盒 Application Support/csp。
     func ensureStarted() throws {
-        if isStarted && configured { return }
+        if isStarted && Self.configured { return }
         guard let resource = Bundle.main.resourceURL else {
             throw EngineError.parse("bundle resourceURL 为空")
         }

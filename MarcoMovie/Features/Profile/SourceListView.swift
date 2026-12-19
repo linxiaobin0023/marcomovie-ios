@@ -10,6 +10,7 @@ struct SourceListView: View {
     @State private var refreshingIds: Set<UUID> = []
     @State private var errorMessage: String? = nil
     @State private var noticeMessage: String? = nil
+    @ObservedObject private var cspConversion = CspConversionCenter.shared
 
     var body: some View {
         Group {
@@ -23,7 +24,7 @@ struct SourceListView: View {
                         } label: {
                             Text("导入订阅")
                                 .font(.headline)
-                                .foregroundColor(.white)
+                                .foregroundColor(MMDesign.onInk)
                                 .padding(.horizontal, 24)
                                 .padding(.vertical, 10)
                                 .background(Theme.accent)
@@ -33,6 +34,21 @@ struct SourceListView: View {
                     }
             } else {
                 List {
+                    if cspConversion.isConverting {
+                        Section {
+                            HStack(spacing: 12) {
+                                ProgressView()
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("CSP 引擎准备中…")
+                                        .font(.subheadline.weight(.medium))
+                                    Text("首次导入需转换插件（约 1–3 分钟），后台进行，不影响其他源使用。")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .padding(.vertical, 4)
+                        }
+                    }
                     if !store.subscriptions.isEmpty {
                         Section("订阅") {
                             ForEach(store.subscriptions) { subscription in
@@ -180,6 +196,8 @@ struct SourceListView: View {
             record.siteCount = parsed.sites.count
             record.updatedAt = Date()
             store.applySubscription(record, parsed: parsed)
+            // CSP jar 后台预转换（首次约 161 秒），进度在源管理页横幅展示。
+            CspEngine.prewarm(sources: parsed.sites)
             noticeMessage = "订阅「\(subscription.name)」已刷新，共 \(parsed.sites.count) 个源。"
         } catch {
             errorMessage = error.localizedDescription
@@ -323,7 +341,7 @@ struct SubscriptionImportView: View {
                     }
                     .disabled(isWorking || urlText.trimmingCharacters(in: .whitespaces).isEmpty)
                 } footer: {
-                    Text("支持 TVBox / CatVod 风格 JSON 配置。HTTP 与 JS 源可直接使用，Python / CSP 源先保留条目、引擎后续接入。")
+                    Text("支持 TVBox / CatVod 风格 JSON 配置。CSP 源首次导入会在后台转换插件（约 1–3 分钟），其余源可直接使用。")
                 }
                 if let resultMessage {
                     Section("结果") {
@@ -377,6 +395,8 @@ struct SubscriptionImportView: View {
                 createdAt: existing?.createdAt ?? Date()
             )
             store.applySubscription(record, parsed: parsed)
+            // CSP jar 后台预转换（首次约 161 秒），进度在源管理页横幅展示。
+            CspEngine.prewarm(sources: parsed.sites)
             let ready = parsed.sites.filter { $0.isEngineReady }.count
             let pending = parsed.sites.count - ready
             resultMessage = "导入成功：共 \(parsed.sites.count) 个源，可用 \(ready) 个"

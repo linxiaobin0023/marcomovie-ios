@@ -129,6 +129,19 @@ final class ModelTests: XCTestCase {
         XCTAssertEqual(decoded.durationSeconds, 2700)
     }
 
+    func testAppearanceModeDefaultRoundTripAndLegacy() throws {
+        XCTAssertEqual(AppSettings().appearanceMode, "system")
+        var settings = AppSettings()
+        settings.appearanceMode = "dark"
+        XCTAssertEqual(try roundTrip(settings).appearanceMode, "dark")
+        // 旧存档无 appearanceMode 字段 → 默认跟随系统。
+        let legacy = try JSONDecoder().decode(AppSettings.self, from: Data("{}".utf8))
+        XCTAssertEqual(legacy.appearanceMode, "system")
+        XCTAssertNil(MMAppearanceMode.system.colorScheme)
+        XCTAssertEqual(MMAppearanceMode.dark.colorScheme, .dark)
+        XCTAssertEqual(MMAppearanceMode.light.colorScheme, .light)
+    }
+
     func testDownloadRecordDefaultsAndRoundTrip() throws {
         let record = DownloadRecord(title: "示例下载", url: "https://example.com/file.mp4")
         XCTAssertEqual(record.state, "pending")

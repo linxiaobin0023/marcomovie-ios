@@ -21,7 +21,22 @@ struct ScreenshotModeView: View {
 
     var body: some View {
         Group {
-            if mode == "player", let player {
+            if mode.hasPrefix("player-ui") {
+                // 无源 mock：黑底 + 控制层，专验播放器 UI 对齐/方向。
+                PlayerView(title: "示例影片 第1集",
+                           result: PlayResult(url: "https://example.invalid/mock.mp4", format: "mp4"),
+                           lines: [PlayLine(id: "l1", name: "线路一",
+                                            episodes: [PlayEpisode(id: "e1", title: "第1集", urlHint: "x"),
+                                                       PlayEpisode(id: "e2", title: "第2集", urlHint: "y")])],
+                           initialLineIndex: 0, initialEpisodeTitle: "第1集")
+                    .onAppear {
+                        if mode == "player-ui-landscape" {
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                                OrientationManager.toggleFullscreen()
+                            }
+                        }
+                    }
+            } else if mode == "player", let player {
                 PlayerView(title: player.title, result: player.result,
                            lines: player.lines, initialLineIndex: 0,
                            initialEpisodeTitle: player.lines.first?.episodes.first?.title ?? "")
@@ -34,7 +49,7 @@ struct ScreenshotModeView: View {
                 }
             }
         }
-        .task { await load() }
+        .task { if !mode.hasPrefix("player-ui") { await load() } }
     }
 
     private func load() async {

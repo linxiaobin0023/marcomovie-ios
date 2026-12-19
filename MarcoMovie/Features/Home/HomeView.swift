@@ -65,6 +65,7 @@ struct HomeView: View {
                         categoryBar
                         if isLoading && items.isEmpty {
                             MMSkeletonGrid().padding(.top, 18)
+                                .transition(.opacity)
                         } else if items.isEmpty {
                             EmptyStateView(title: "暂无内容",
                                            message: "当前源没有返回条目，下拉刷新重试。",
@@ -75,9 +76,12 @@ struct HomeView: View {
                                 DetailView(item: item, source: source)
                             }
                             .padding(.top, 18)
+                            .transition(.opacity)
                         }
                     }
                 }
+                .animation(MMDesign.Motion.fade, value: isLoading)
+                .animation(MMDesign.Motion.fade, value: items.isEmpty)
                 .padding(.bottom, 110)
             }
             .refreshable { await reload() }

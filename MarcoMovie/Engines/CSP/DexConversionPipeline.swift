@@ -61,7 +61,8 @@ enum DexConversionPipeline {
     /// 转换管线版本：改写规则变化时 bump，旧 converted.jar 自动失效重转。
     /// v2: ASM 增加 PKCS7Padding→PKCS5Padding、/None/→/ECB/ 算法名改写。
     /// v5: 递归调用环注入 StackGuard 栈深守卫（AiNew 崩溃根治）。
-    static let converterVersion = "dex2jar-2.4+asm-frames-v6-compileonly"
+    // v7: CipherCompat 运行时 PKCS7 转发（Codex 269c299），旧 class 缓存需重建。
+    static let converterVersion = "dex2jar-2.4+asm-frames-v7-ciphercompat"
 
     static func isConverted(md5: String) -> Bool {
         guard let dir = try? jarDirectory(md5: md5) else { return false }

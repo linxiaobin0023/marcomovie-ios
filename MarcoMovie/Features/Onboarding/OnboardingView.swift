@@ -23,10 +23,7 @@ struct OnboardingView: View {
                 Image(systemName: "play.rectangle.on.rectangle")
                     .font(.system(size: 44, weight: .light))
                     .foregroundColor(MMDesign.textPrimary)
-                Text("欢迎使用\nMarco Movie")
-                    .font(.system(size: 34, weight: .bold))
-                    .tracking(-0.8)
-                    .foregroundColor(MMDesign.textPrimary)
+                MMBlurRevealText(text: "欢迎使用\nMarco Movie")
                     .padding(.top, 24)
                 Text("Marco Movie 不内置任何影视资源，片源由你自己导入。导入订阅后即可浏览、搜索和播放；也可以先跳过，看看推荐榜单。")
                     .font(.system(size: 15))
@@ -43,14 +40,17 @@ struct OnboardingView: View {
                               subtitle: "TVBox / CatVod 风格配置地址") {
                         showPasteImport = true
                     }
+                    .mmStaggerAppear(index: 0)
                     optionRow(icon: "qrcode.viewfinder", title: "扫码导入",
                               subtitle: "扫描订阅地址二维码") {
                         showScanner = true
                     }
+                    .mmStaggerAppear(index: 1)
                     optionRow(icon: "folder", title: "本地文件",
                               subtitle: "导入手机里的配置文件") {
                         showFileImporter = true
                     }
+                    .mmStaggerAppear(index: 2)
                 }
                 .padding(.top, 32)
 
@@ -62,8 +62,10 @@ struct OnboardingView: View {
                         .frame(height: 54)
                         .background(MMDesign.ink)
                         .clipShape(Capsule())
+                        .mmShine(cornerRadius: 27)
                 }
                 .buttonStyle(MMPressStyle(scale: 0.98))
+                .mmStaggerAppear(index: 3)
                 .padding(.top, 28)
 
                 Text("尚未导入片源配置，可先导入订阅源或查看推荐榜单")
@@ -370,6 +372,8 @@ struct HomeRecommendationsView: View {
                 .padding(18)
             }
             .clipShape(RoundedRectangle(cornerRadius: MMDesign.Radius.card))
+            .mmShine(cornerRadius: MMDesign.Radius.card)
+            .mmTiltGlare()
             .padding(.horizontal, MMDesign.Space.page)
         }
         .buttonStyle(MMPressStyle(scale: 0.98))

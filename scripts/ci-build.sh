@@ -199,10 +199,20 @@ else
 fi
 echo "SIMTEST simulator: $SIM_UDID"
 
+# SwiftPM 二进制缓存由两套 DerivedData 共享，冷启动双解析器并发写
+# XCFramework 会 exit 74（Codex 269c299）。先统一 resolve 再并行编译。
+XCODE_ARGS=(-project MarcoMovie.xcodeproj -scheme MarcoMovie)
+step "Resolve Swift packages"
+XCODE_ARGS+=(-clonedSourcePackagesDirPath "$PWD/build/SourcePackages")
+xcodebuild -resolvePackageDependencies "${XCODE_ARGS[@]}" \
+  -derivedDataPath build/DerivedData > resolve.log 2>&1 || tail -n 20 resolve.log
+tail -n 3 resolve.log || true
+XCODE_ARGS+=(-disableAutomaticPackageResolution -skipPackageUpdates)
+
 # ---------- 真机 Release 与模拟器 build-for-testing 并行 ----------
 step "Build device Release + simulator build-for-testing (serial=$MM_SERIAL)"
 set +e
-xcodebuild -project MarcoMovie.xcodeproj -scheme MarcoMovie \
+xcodebuild "${XCODE_ARGS[@]}" \
   -configuration Release -sdk iphoneos -destination generic/platform=iOS \
   -derivedDataPath build/DerivedData \
   CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
@@ -212,7 +222,7 @@ DEVICE_PID=$!
 if [ "$MM_SERIAL" = "1" ]; then wait $DEVICE_PID; BUILD_STATUS=$?; DEVICE_PID=""; fi
 SIM_BUILD=1
 if [ -n "$SIM_UDID" ]; then
-  xcodebuild build-for-testing -project MarcoMovie.xcodeproj -scheme MarcoMovie \
+  xcodebuild build-for-testing "${XCODE_ARGS[@]}" \
     -configuration Debug -sdk iphonesimulator -destination "generic/platform=iOS Simulator" \
     -derivedDataPath build/SimDerivedData \
     CODE_SIGNING_ALLOWED=NO COMPILER_INDEX_STORE_ENABLE=NO -jobs 4 \
@@ -273,7 +283,7 @@ if [ -n "$SIM_UDID" ] && [ "$SIM_BUILD" -eq 0 ]; then
   # 单测后台跑（test-without-building 复用 build-for-testing 产物）
   (
     UT_T0=$(date +%s)
-    xcodebuild test-without-building -project MarcoMovie.xcodeproj -scheme MarcoMovie \
+    xcodebuild test-without-building "${XCODE_ARGS[@]}" \
       -destination "id=$SIM_UDID" -derivedDataPath build/SimDerivedData \
       CODE_SIGNING_ALLOWED=NO > sim-test.log 2>&1
     echo "$? $(( $(date +%s) - UT_T0 ))" > sim-test.exit

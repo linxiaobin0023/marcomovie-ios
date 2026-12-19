@@ -20,6 +20,26 @@ struct DownloadsView: View {
 
     var body: some View {
         NavigationStack {
+            VStack(spacing: 0) {
+                // 自绘大标题：List/ScrollView 页系统大标题在 iOS 27 不渲染，统一 D4 页眉。
+                HStack {
+                    Text("下载")
+                        .font(MMDesign.Typography.largeTitle)
+                        .foregroundColor(MMDesign.textPrimary)
+                    Spacer()
+                    Button { showAddSheet = true } label: {
+                        Image(systemName: "plus")
+                            .font(.system(size: 17, weight: .medium))
+                            .foregroundColor(MMDesign.textPrimary)
+                            .frame(width: 42, height: 42)
+                            .mmGlass(radius: 21)
+                    }
+                    .buttonStyle(MMPressStyle(scale: 0.92))
+                    .accessibilityLabel("添加下载")
+                }
+                .padding(.horizontal, MMDesign.Space.page)
+                .padding(.top, 8)
+                .padding(.bottom, 4)
             Group {
                 if store.downloads.isEmpty {
                     ScrollView {
@@ -47,18 +67,11 @@ struct DownloadsView: View {
                     }
                 }
             }
-            .navigationTitle("下载")
-            .mmPageBackground()
-            .toolbar {
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button {
-                        showAddSheet = true
-                    } label: {
-                        Image(systemName: "plus")
-                    }
-                    .accessibilityLabel("添加下载")
-                }
             }
+            .navigationTitle("")
+            .navigationBarTitleDisplayMode(.inline)
+            .mmNavigationBar()
+            .mmPageBackground()
             .sheet(isPresented: $showAddSheet) {
                 addSheet
             }
