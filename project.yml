@@ -127,7 +127,7 @@ targets:
         LD_RUNPATH_SEARCH_PATHS:
           - "$(inherited)"
           - "@executable_path/Frameworks"
-        ASSETCATALOG_COMPILER_APPICON_NAME: ""
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
   # 单元测试 target：仅供本地 Xcode 运行，CI 不跑测试。
   MarcoMovieTests:
     type: bundle.unit-test

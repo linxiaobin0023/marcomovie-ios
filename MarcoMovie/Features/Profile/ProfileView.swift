@@ -38,17 +38,35 @@ struct ProfileView: View {
                     }
                     MMFormSection(title: "关于") {
                         HStack {
-                            Text("MarcoMovie")
+                            Text("BingTV")
                             Spacer()
                             Text(versionText)
                                 .foregroundColor(MMDesign.textSecondary)
                         }
                         .mmFormRow()
-                        MMFormDivider(inset: 56)
-                        Text("纯本地运行，不内置任何内容源。")
-                            .font(.system(size: 13))
-                            .foregroundColor(MMDesign.textSecondary)
-                            .mmFormRow()
+                        MMFormDivider()
+                        HStack {
+                            Text("作者")
+                            Spacer()
+                            Text("Bing")
+                                .foregroundColor(MMDesign.textSecondary)
+                        }
+                        .mmFormRow()
+                    }
+                    MMFormSection(title: "作者声明") {
+                        VStack(alignment: .leading, spacing: 14) {
+                            declarationText("BingTV 由 Bing 独立开发，仅供个人学习与自用。")
+                            declarationBlock(
+                                title: "版权声明",
+                                body: "© 2026 Bing，保留所有权利。未经作者许可，不得复制、分发或用于商业用途。本应用所含第三方开源组件的版权归其各自权利方所有，并遵循相应开源许可。"
+                            )
+                            declarationBlock(
+                                title: "免责声明",
+                                body: "BingTV 为纯本地工具，不内置、不提供、不存储任何影视内容及内容源；所有内容均来自用户自行导入的第三方源，其版权归相应权利方所有。用户应确保使用行为符合所在地法律法规；因使用第三方内容源产生的任何争议或责任，由用户自行承担，与作者无关。"
+                            )
+                        }
+                        .padding(16)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
             }
@@ -57,9 +75,24 @@ struct ProfileView: View {
         }
     }
 
+    private func declarationBlock(title: String, body: String) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(title)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundColor(MMDesign.textPrimary)
+            declarationText(body)
+        }
+    }
+
+    private func declarationText(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 13))
+            .foregroundColor(MMDesign.textSecondary)
+            .lineSpacing(4)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
     private var versionText: String {
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.0"
-        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
-        return "\(version) (\(build))"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.0"
     }
 }

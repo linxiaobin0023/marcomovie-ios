@@ -43,7 +43,7 @@ enum BackupManager {
         let stamp = ISO8601DateFormatter().string(from: Date())
             .replacingOccurrences(of: ":", with: "-")
         let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("MarcoMovie-backup-\(stamp).json")
+            .appendingPathComponent("BingTV-backup-\(stamp).json")
         try data.write(to: url, options: .atomic)
         return url
     }

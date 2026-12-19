@@ -16,7 +16,7 @@ struct SourceListView: View {
         Group {
             if store.sources.isEmpty && store.subscriptions.isEmpty {
                 EmptyStateView(title: "还没有内容源",
-                               message: "导入订阅配置，或点右上角 + 手动添加。\nMarcoMovie 不内置任何内容源。",
+                               message: "导入订阅配置，或点右上角 + 手动添加。\nBingTV 不内置任何内容源。",
                                systemImage: "antenna.radiowaves.left.and.right")
                     .overlay(alignment: .bottom) {
                         Button {
