@@ -77,6 +77,15 @@ public final class SpiderHost {
         }
     }
 
+    /** 标记已由 TrackingClassLoader 计数的 ClassNotFoundException，避免 wrap/recordLinkage 重复记两次。 */
+    private static final class TrackedClassNotFoundException extends ClassNotFoundException {
+        TrackedClassNotFoundException(String name, Throwable cause) {
+            super(name, cause);
+        }
+    }
+
+    private static final ThreadLocal<Boolean> SUPPRESS_MISSING = new ThreadLocal<Boolean>();
+
     /** 记录缺失类的插件 loader（父=host loader）。 */
     private static final class TrackingClassLoader extends URLClassLoader {
         TrackingClassLoader(URL[] urls, ClassLoader parent) {
@@ -87,8 +96,13 @@ public final class SpiderHost {
                 throws ClassNotFoundException {
             try {
                 return super.loadClass(name, resolve);
+            } catch (TrackedClassNotFoundException e) {
+                throw e;
             } catch (ClassNotFoundException e) {
-                recordMissing("class", name);
+                if (!Boolean.TRUE.equals(SUPPRESS_MISSING.get())) {
+                    recordMissing("class", name);
+                    throw new TrackedClassNotFoundException(name, e);
+                }
                 throw e;
             }
         }
@@ -155,45 +169,55 @@ public final class SpiderHost {
                         new URL[] {jarFile.toURI().toURL()},
                         SpiderHost.class.getClassLoader());
                 TrackingClassLoader raced = LOADERS.putIfAbsent(jarKey, created);
-                loader = raced != null ? raced : created;
+                if (raced != null) {
+                    try { created.close(); } catch (Exception ignored) { }
+                    loader = raced;
+                } else {
+                    loader = created;
+                }
             }
-            // 先不初始化地加载类、注入插件 Init，再触发静态初始化：
-            // 王二小等 jar 的 Spider 静态块直接 Init.context().getCacheDir()，
-            // Init 未注入时 context() 为 null → ExceptionInInitializerError 全灭。
-            Class<?> clazz = Class.forName(className, false, loader);
-            File spiderWorkDir0 = workDir != null && !workDir.isEmpty()
-                    ? new File(workDir)
-                    : new File(Environment.getDataDirectory(),
-                            "jars/" + md5Hex(jarKey));
-            File assets0 = assetsDir != null && !assetsDir.isEmpty()
-                    ? new File(assetsDir)
-                    : new File(jarFile.getParentFile(), "assets");
-            HostApplication earlyApplication = new HostApplication(
-                    new HostContext(spiderWorkDir0,
-                            assets0.isDirectory() ? assets0 : null, loader));
-            initPlugin(loader, jarKey, earlyApplication);
-            Class.forName(className, true, loader);
-            Object instance = clazz.getDeclaredConstructor().newInstance();
-            if (!(instance instanceof Spider)) {
-                throw new IllegalArgumentException("createSpider: " + className
-                        + " 未继承 com.github.catvod.crawler.Spider");
+            try {
+                // 先不初始化地加载类、注入插件 Init，再触发静态初始化：
+                // 王二小等 jar 的 Spider 静态块直接 Init.context().getCacheDir()，
+                // Init 未注入时 context() 为 null → ExceptionInInitializerError 全灭。
+                Class<?> clazz = Class.forName(className, false, loader);
+                File spiderWorkDir0 = workDir != null && !workDir.isEmpty()
+                        ? new File(workDir)
+                        : new File(Environment.getDataDirectory(),
+                                "jars/" + md5Hex(jarKey));
+                File assets0 = assetsDir != null && !assetsDir.isEmpty()
+                        ? new File(assetsDir)
+                        : new File(jarFile.getParentFile(), "assets");
+                HostApplication earlyApplication = new HostApplication(
+                        new HostContext(spiderWorkDir0,
+                                assets0.isDirectory() ? assets0 : null, loader));
+                initPlugin(loader, jarKey, earlyApplication);
+                Class.forName(className, true, loader);
+                Object instance = clazz.getDeclaredConstructor().newInstance();
+                if (!(instance instanceof Spider)) {
+                    throw new IllegalArgumentException("createSpider: " + className
+                            + " 未继承 com.github.catvod.crawler.Spider");
+                }
+                Spider spider = (Spider) instance;
+                File spiderWorkDir = workDir != null && !workDir.isEmpty()
+                        ? new File(workDir)
+                        : new File(Environment.getDataDirectory(),
+                                "jars/" + md5Hex(jarKey));
+                File assets = assetsDir != null && !assetsDir.isEmpty()
+                        ? new File(assetsDir)
+                        : new File(jarFile.getParentFile(), "assets");
+                HostContext context = new HostContext(spiderWorkDir,
+                        assets.isDirectory() ? assets : null, loader);
+                HostApplication application = new HostApplication(context);
+                initPlugin(loader, jarKey, application);
+                spider.init(application, ext == null ? "" : ext);
+                String handle = "spider-" + HANDLE_SEQ.incrementAndGet();
+                SPIDERS.put(handle, new SpiderEntry(spider, className, jarKey));
+                return handle;
+            } catch (Throwable t) {
+                releaseLoaderIfUnused(jarKey);
+                throw t;
             }
-            Spider spider = (Spider) instance;
-            File spiderWorkDir = workDir != null && !workDir.isEmpty()
-                    ? new File(workDir)
-                    : new File(Environment.getDataDirectory(),
-                            "jars/" + md5Hex(jarKey));
-            File assets = assetsDir != null && !assetsDir.isEmpty()
-                    ? new File(assetsDir)
-                    : new File(jarFile.getParentFile(), "assets");
-            HostContext context = new HostContext(spiderWorkDir,
-                    assets.isDirectory() ? assets : null, loader);
-            HostApplication application = new HostApplication(context);
-            initPlugin(loader, jarKey, application);
-            spider.init(application, ext == null ? "" : ext);
-            String handle = "spider-" + HANDLE_SEQ.incrementAndGet();
-            SPIDERS.put(handle, new SpiderEntry(spider, className, jarKey));
-            return handle;
         } catch (Throwable t) {
             throw wrap("createSpider", t);
         }
@@ -221,15 +245,20 @@ public final class SpiderHost {
                                            HostApplication application,
                                            String initName) {
         Class<?> initClass;
+        Boolean prevSuppress = SUPPRESS_MISSING.get();
+        SUPPRESS_MISSING.set(Boolean.TRUE);
         try {
             initClass = Class.forName(initName, true, loader);
         } catch (ClassNotFoundException e) {
-            return; // 无此入口类的 jar：正常路径
+            return; // 无此入口类的 jar：正常路径（不计入缺失类报告）
         } catch (Throwable t) {
             recordLinkage(t);
             System.err.println("W/SpiderHost: Init 类加载失败 jar=" + jarKey
                     + ": " + t);
             return;
+        } finally {
+            if (prevSuppress == null) SUPPRESS_MISSING.remove();
+            else SUPPRESS_MISSING.set(prevSuppress);
         }
         // init 入参形态各 jar 不一（Context / Application），逐个找
         // 单参静态 init 且入参可接受宿主 Application 的重载。
@@ -360,9 +389,22 @@ public final class SpiderHost {
                 recordLinkage(t);
                 System.err.println("W/SpiderHost: destroy 异常 "
                         + entry.className + ": " + t);
+            } finally {
+                releaseLoaderIfUnused(entry.jarPath);
             }
         }
         return "ok";
+    }
+
+    private static void releaseLoaderIfUnused(String jarKey) {
+        for (SpiderEntry entry : SPIDERS.values()) {
+            if (jarKey.equals(entry.jarPath)) return;
+        }
+        INITED_JARS.remove(jarKey);
+        TrackingClassLoader loader = LOADERS.remove(jarKey);
+        if (loader != null) {
+            try { loader.close(); } catch (Exception ignored) { }
+        }
     }
 
     /** destroySpider 别名（任务契约名）。 */
@@ -457,10 +499,15 @@ public final class SpiderHost {
     private static void recordLinkage(Throwable t) {
         Throwable current = t;
         while (current != null) {
-            if (current instanceof NoClassDefFoundError) {
-                String msg = current.getMessage();
-                recordMissing("class",
-                        msg == null ? "?" : msg.replace('/', '.'));
+            if (current instanceof TrackedClassNotFoundException) {
+                // 已由 TrackingClassLoader.loadClass 记过一次，跳过避免重复计数。
+                return;
+            } else if (current instanceof NoClassDefFoundError) {
+                if (!(current.getCause() instanceof TrackedClassNotFoundException)) {
+                    String msg = current.getMessage();
+                    recordMissing("class",
+                            msg == null ? "?" : msg.replace('/', '.'));
+                }
             } else if (current instanceof ClassNotFoundException) {
                 recordMissing("class", current.getMessage());
             } else if (current instanceof NoSuchMethodError) {

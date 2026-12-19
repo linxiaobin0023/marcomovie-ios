@@ -1,7 +1,9 @@
 package com.marcomovie.host.test;
 
 import com.marcomovie.host.CipherCompat;
+import com.marcomovie.host.FishNativeShim;
 import com.marcomovie.host.SpiderHost;
+import com.marcomovie.host.WexNativeShim;
 import com.sun.net.httpserver.HttpServer;
 
 import org.json.JSONArray;
@@ -231,5 +233,70 @@ public class TestMain {
                 && parsed.optJSONObject("d").optInt("e") == 2, parsed.toString());
         check("org.json roundtrip", new JSONObject(parsed.toString())
                 .optJSONArray("c").optString(1).equals("x"), "");
+        check("org.json getString coercion", "1.5".equals(parsed.getString("b"))
+                && "1".equals(parsed.getJSONArray("c").getString(0))
+                && "true".equals(parsed.getJSONArray("c").getString(2)), "");
+
+        // FishNativeShim 加解密与 _secText/_secAesCbc* 验真
+        byte[] extEnc = FishNativeShim.extEn("{\"url\":\"https://demo.test\"}");
+        byte[] extDec = FishNativeShim.extDe(new String(extEnc, StandardCharsets.UTF_8));
+        check("FishNative extEn/extDe roundtrip",
+                "{\"url\":\"https://demo.test\"}".equals(new String(extDec, StandardCharsets.UTF_8)), "");
+        byte[] urlEnc = FishNativeShim.urlEn("https://notice.test/cfg");
+        byte[] urlDec = FishNativeShim.urlDe(new String(urlEnc, StandardCharsets.UTF_8));
+        check("FishNative urlEn/urlDe roundtrip",
+                "https://notice.test/cfg".equals(new String(urlDec, StandardCharsets.UTF_8)), "");
+        check("FishNative cKey 32B", FishNativeShim.cKey("a", "b").length == 32, "");
+        String secLogin = FishNativeShim._secText(
+                "N1./xQiCZoNVySuaEJJHHf92OR2F+HFFRIrDbEyvOPhtZjJx3EyJxgPAMBRaszwSBjpKRdS3m2dEQrhvFlRyEeLyw==");
+        check("FishNative _secText verified vector", "login".equals(secLogin), secLogin);
+        check("FishNative _secText invalid rejected",
+                "".equals(FishNativeShim._secText("N1.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==")), "");
+        byte[] secEnc = FishNativeShim._secAesCbcEnc("0123456789abcdef", "fedcba9876543210",
+                "hello-fish".getBytes(StandardCharsets.UTF_8));
+        byte[] secDec = FishNativeShim._secAesCbcDec("0123456789abcdef", "fedcba9876543210", secEnc);
+        check("FishNative _secAesCbc roundtrip",
+                "hello-fish".equals(new String(secDec, StandardCharsets.UTF_8)), "");
+        byte[] accEnc = FishNativeShim._secAesCbcEncJsonAccess(
+                "0123456789abcdef", "fedcba9876543210", "token", "abc123",
+                "{\"pg\":1}".getBytes(StandardCharsets.UTF_8));
+        byte[] accDec = FishNativeShim._secAesCbcDec("0123456789abcdef", "fedcba9876543210", accEnc);
+        check("FishNative _secAesCbcEncJsonAccess",
+                "{\"token\":\"abc123\",\"pg\":1}".equals(new String(accDec, StandardCharsets.UTF_8)),
+                new String(accDec, StandardCharsets.UTF_8));
+
+        // WexNativeShim (LoadNiMa + MyCrypto) 验真
+        String wexEnc = WexNativeShim.loadNiMaEncode(null, "wex-secret-123");
+        String wexDec = WexNativeShim.loadNiMaDecode(null, wexEnc);
+        check("WexNative LoadNiMa roundtrip", "wex-secret-123".equals(wexDec)
+                && !WexNativeShim.loadNiMaContains("测试影片"), wexDec);
+        byte[] myKey = "0123456789abcdef".getBytes(StandardCharsets.UTF_8);
+        byte[] myIv = "abcdef0123456789".getBytes(StandardCharsets.UTF_8);
+        byte[] myCbc = WexNativeShim.myCryptoAesCbcEncrypt("hello-wex".getBytes(StandardCharsets.UTF_8), myKey, myIv);
+        byte[] myCbcDec = WexNativeShim.myCryptoAesCbcDecrypt(myCbc, myKey, myIv);
+        check("WexNative MyCrypto AES-CBC roundtrip",
+                "hello-wex".equals(new String(myCbcDec, StandardCharsets.UTF_8)), "");
+        byte[] myEcb = WexNativeShim.myCryptoAesEcbEncrypt("hello-ecb".getBytes(StandardCharsets.UTF_8), myKey);
+        byte[] myEcbDec = WexNativeShim.myCryptoAesEcbDecrypt(myEcb, myKey);
+        check("WexNative MyCrypto AES-ECB roundtrip",
+                "hello-ecb".equals(new String(myEcbDec, StandardCharsets.UTF_8)), "");
+        byte[] extPlain = "https://ydyp.test/ok".getBytes(StandardCharsets.UTF_8);
+        byte[] myCryptoKey = "grgrefrbvdregthtbvvm".getBytes(StandardCharsets.UTF_8);
+        StringBuilder extHex = new StringBuilder("ydyp");
+        int prev = 0x6D;
+        for (int i = 0; i < extPlain.length; i++) {
+            int x = (extPlain[i] & 0xFF) ^ prev ^ (myCryptoKey[i % myCryptoKey.length] & 0xFF);
+            int ror3 = ((x >>> 3) | (x << 5)) & 0xFF;
+            int c = (ror3 + 11 * i + 0x29) & 0xFF;
+            extHex.append(String.format("%02x", c));
+            prev = c;
+        }
+        byte[] myExtOut = WexNativeShim.myCryptoExtDe(extHex.toString());
+        check("WexNative MyCrypto.extDe",
+                "https://ydyp.test/ok".equals(new String(myExtOut, StandardCharsets.UTF_8)),
+                new String(myExtOut, StandardCharsets.UTF_8));
+        check("WexNative MyCrypto.md5/sha256",
+                WexNativeShim.myCryptoMd5("abc".getBytes(StandardCharsets.UTF_8)).length == 16
+                        && WexNativeShim.myCryptoSha256("abc".getBytes(StandardCharsets.UTF_8)).length == 32, "");
     }
 }

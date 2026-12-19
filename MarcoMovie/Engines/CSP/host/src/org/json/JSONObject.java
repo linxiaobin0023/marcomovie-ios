@@ -151,6 +151,8 @@ public class JSONObject {
     public String getString(String name) throws JSONException {
         Object v = get(name);
         if (v instanceof String) return (String) v;
+        // AOSP org.json 语义：Number / Boolean 等非 null 值转字符串（csp_AppYQK channelId 等）。
+        if (v != null && v != NULL) return String.valueOf(v);
         throw typeError(name, v, "String");
     }
 

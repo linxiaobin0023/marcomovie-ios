@@ -71,7 +71,7 @@ public final class Unsafe {
             Method m = internal.getClass()
                     .getMethod("arrayBaseOffset", Class.class);
             m.setAccessible(true);
-            return ((Integer) m.invoke(internal, arrayClass)).intValue();
+            return ((Number) m.invoke(internal, arrayClass)).intValue();
         } catch (Throwable t) {
             return fallback;
         }
@@ -83,7 +83,7 @@ public final class Unsafe {
             Method m = internal.getClass()
                     .getMethod("arrayIndexScale", Class.class);
             m.setAccessible(true);
-            return ((Integer) m.invoke(internal, arrayClass)).intValue();
+            return ((Number) m.invoke(internal, arrayClass)).intValue();
         } catch (Throwable t) {
             return fallback;
         }
@@ -94,7 +94,7 @@ public final class Unsafe {
             Object internal = loadInternal();
             Method m = internal.getClass().getMethod("addressSize");
             m.setAccessible(true);
-            return ((Integer) m.invoke(internal)).intValue();
+            return ((Number) m.invoke(internal)).intValue();
         } catch (Throwable t) {
             return 8;
         }
@@ -357,22 +357,22 @@ public final class Unsafe {
 
     public int arrayBaseOffset(Class<?> arrayClass) {
         Object r = call("arrayBaseOffset", null, new Class<?>[] {Class.class}, new Object[] {arrayClass});
-        return ((Integer) r).intValue();
+        return ((Number) r).intValue();
     }
 
     public int arrayIndexScale(Class<?> arrayClass) {
         Object r = call("arrayIndexScale", null, new Class<?>[] {Class.class}, new Object[] {arrayClass});
-        return ((Integer) r).intValue();
+        return ((Number) r).intValue();
     }
 
     public int addressSize() {
         Object r = call("addressSize", null, new Class<?>[] {}, new Object[] {});
-        return ((Integer) r).intValue();
+        return ((Number) r).intValue();
     }
 
     public int pageSize() {
         Object r = call("pageSize", null, new Class<?>[] {}, new Object[] {});
-        return ((Integer) r).intValue();
+        return ((Number) r).intValue();
     }
 
     public Object allocateInstance(Class<?> cls) throws InstantiationException {

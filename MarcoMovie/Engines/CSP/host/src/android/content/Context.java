@@ -66,6 +66,12 @@ public abstract class Context {
         return dir;
     }
 
+    public File getNoBackupFilesDir() {
+        File dir = new File(base(), "no_backup");
+        if (!dir.exists()) dir.mkdirs();
+        return dir;
+    }
+
     public File getCacheDir() {
         File dir = new File(base(), "cache");
         if (!dir.exists()) dir.mkdirs();

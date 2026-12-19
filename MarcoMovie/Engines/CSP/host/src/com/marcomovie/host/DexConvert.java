@@ -124,6 +124,8 @@ public final class DexConvert {
                 new HashMap<String, Set<String>>();
         for (ClassNode node : nodes.values()) {
             if (node == null) continue;
+            fixInterfaceCompatibility(node);
+            rewriteKnownNativeClasses(node);
             rewriteTypeTokenNews(node, hierarchy, synthesized);
             rewriteNetworkCalls(node);
             rewriteNewObject(node, hierarchy, synthesized, neededCtors);
@@ -787,6 +789,8 @@ public final class DexConvert {
      * 构造器内直调祖先 <init>（dex2jar 跳过中间父类，如
      * Pan123.<init> 调 Object.<init> 而非 BaseMineProvider）：
      * JVM 要求 owner 为直接父类，改写并合成父类构造器。
+     * 必须只改写针对 uninitializedThis 的首个 super/this 构造调用，
+     * 绝不触碰构造器内部 `new Object()` 等字段初始化语句。
      */
     private static void rewriteSuperInit(
             ClassNode node, Hierarchy hierarchy,
@@ -795,12 +799,24 @@ public final class DexConvert {
         for (MethodNode method : node.methods) {
             if (!"<init>".equals(method.name)
                     || method.instructions == null) continue;
+            int pendingNews = 0;
             for (AbstractInsnNode insn : method.instructions.toArray()) {
+                if (insn.getOpcode() == Opcodes.NEW) {
+                    pendingNews++;
+                    continue;
+                }
                 if (!(insn instanceof MethodInsnNode)) continue;
                 MethodInsnNode m = (MethodInsnNode) insn;
-                if (m.getOpcode() == Opcodes.INVOKESPECIAL
-                        && "<init>".equals(m.name)
-                        && !m.owner.equals(node.superName)
+                if (m.getOpcode() != Opcodes.INVOKESPECIAL
+                        || !"<init>".equals(m.name)) {
+                    continue;
+                }
+                if (pendingNews > 0) {
+                    pendingNews--;
+                    continue;
+                }
+                // 首个未配对 NEW 的 <init> 即当前对象的 super/this 构造调用。
+                if (!m.owner.equals(node.superName)
                         && !m.owner.equals(node.name)
                         && hierarchy.isAssignable(m.owner, node.name)) {
                     m.owner = node.superName;
@@ -808,8 +824,190 @@ public final class DexConvert {
                         needCtor(neededCtors, node.superName, m.desc);
                     }
                 }
+                break;
             }
         }
+    }
+
+    /**
+     * dex2jar 默认写出 Java 6 (V1_6=50) 类文件；若接口含 Java 8 default/static/bridge
+     * 方法（如 protobuf MessageOrBuilder 的 0x1041 bridge 方法），OpenJDK 验证器直接抛
+     * ClassFormatError("has illegal modifiers")。按 JVMS §4.6 将此类接口提升至 V1_8/V1_9。
+     */
+    private static void fixInterfaceCompatibility(ClassNode node) {
+        if ((node.access & Opcodes.ACC_INTERFACE) == 0) return;
+        int major = node.version & 0xFFFF;
+        int minVersion = major;
+        for (MethodNode m : node.methods) {
+            if ("<clinit>".equals(m.name)) continue;
+            boolean hasCode = m.instructions != null && m.instructions.size() > 0;
+            m.access &= ~(Opcodes.ACC_FINAL | Opcodes.ACC_SYNCHRONIZED | Opcodes.ACC_NATIVE);
+            if (!hasCode) {
+                m.access |= Opcodes.ACC_ABSTRACT | Opcodes.ACC_PUBLIC;
+                m.access &= ~(Opcodes.ACC_PRIVATE | Opcodes.ACC_PROTECTED | Opcodes.ACC_STATIC);
+            } else {
+                m.access &= ~Opcodes.ACC_ABSTRACT;
+                if ((m.access & Opcodes.ACC_PRIVATE) != 0) {
+                    if (minVersion < Opcodes.V9) minVersion = Opcodes.V9;
+                } else {
+                    m.access = (m.access & ~Opcodes.ACC_PROTECTED) | Opcodes.ACC_PUBLIC;
+                    if (minVersion < Opcodes.V1_8) minVersion = Opcodes.V1_8;
+                }
+            }
+        }
+        if (minVersion > major) {
+            node.version = minVersion;
+        }
+    }
+
+    /**
+     * 已知 Android native 壳/加密库纯 Java 改写（iOS 无 ELF .so 加载能力）：
+     *   - com/github/catvod/utils/FishNative  → FishNativeShim（摸鱼儿 FishGuard-v8.so）
+     *   - com/wexfnw/libso/LoadNiMa           → WexNativeShim（王二小 libwex_v8.so）
+     *   - com/github/catvod/spider/MyCrypto   → WexNativeShim（王二小 libdecjni.so）
+     *   - com/github/catvod/spider/GoProxy    → 空实现（王二小 libwexproxy.so 本地代理守护）
+     * 直接改写目标类方法体并剥离 ACC_NATIVE，同时拦截直调与反射调用。
+     */
+    private static void rewriteKnownNativeClasses(ClassNode node) {
+        String name = node.name;
+        if ("com/github/catvod/utils/FishNative".equals(name)) {
+            for (MethodNode m : node.methods) {
+                if ("load".equals(m.name) || "loadAndRegister".equals(m.name)) {
+                    replaceWithDefaultReturn(m);
+                } else if ((m.access & Opcodes.ACC_NATIVE) != 0) {
+                    if (hostHasStaticMethod(FishNativeShim.class, m.name, m.desc)) {
+                        replaceWithStaticForward(m, "com/marcomovie/host/FishNativeShim", m.name);
+                    } else {
+                        replaceWithDefaultReturn(m);
+                    }
+                }
+            }
+        } else if ("com/wexfnw/libso/LoadNiMa".equals(name)) {
+            for (MethodNode m : node.methods) {
+                if ("<clinit>".equals(m.name) || ("init".equals(m.name) && "()V".equals(m.desc))) {
+                    replaceWithDefaultReturn(m);
+                } else if ((m.access & Opcodes.ACC_NATIVE) != 0) {
+                    String target = mapLoadNiMaMethod(m.name);
+                    if (target != null && hostHasStaticMethod(WexNativeShim.class, target, m.desc)) {
+                        replaceWithStaticForward(m, "com/marcomovie/host/WexNativeShim", target);
+                    } else {
+                        replaceWithDefaultReturn(m);
+                    }
+                }
+            }
+        } else if ("com/github/catvod/spider/MyCrypto".equals(name)) {
+            for (MethodNode m : node.methods) {
+                if ("<clinit>".equals(m.name)) {
+                    replaceWithDefaultReturn(m);
+                } else if ((m.access & Opcodes.ACC_NATIVE) != 0) {
+                    String target = mapMyCryptoMethod(m.name);
+                    if (target != null && hostHasStaticMethod(WexNativeShim.class, target, m.desc)) {
+                        replaceWithStaticForward(m, "com/marcomovie/host/WexNativeShim", target);
+                    } else {
+                        replaceWithDefaultReturn(m);
+                    }
+                }
+            }
+        } else if ("com/github/catvod/spider/GoProxy".equals(name)) {
+            for (MethodNode m : node.methods) {
+                if ("load".equals(m.name) || (m.access & Opcodes.ACC_NATIVE) != 0) {
+                    replaceWithDefaultReturn(m);
+                }
+            }
+        }
+    }
+
+    private static String mapLoadNiMaMethod(String name) {
+        if ("init".equals(name)) return "loadNiMaInit";
+        if ("contains".equals(name)) return "loadNiMaContains";
+        if ("decode".equals(name)) return "loadNiMaDecode";
+        if ("decodedata".equals(name)) return "loadNiMaDecodeData";
+        if ("encode".equals(name)) return "loadNiMaEncode";
+        if ("helloJNI".equals(name)) return "loadNiMaHelloJNI";
+        return null;
+    }
+
+    private static String mapMyCryptoMethod(String name) {
+        if ("Awdm".equals(name)) return "myCryptoAwdm";
+        if ("extDe".equals(name)) return "myCryptoExtDe";
+        if ("md5".equals(name)) return "myCryptoMd5";
+        if ("sha1".equals(name)) return "myCryptoSha1";
+        if ("sha256".equals(name)) return "myCryptoSha256";
+        if ("aesCbcEncrypt".equals(name)) return "myCryptoAesCbcEncrypt";
+        if ("aesCbcDecrypt".equals(name)) return "myCryptoAesCbcDecrypt";
+        if ("aesEcbEncrypt".equals(name)) return "myCryptoAesEcbEncrypt";
+        if ("aesEcbDecrypt".equals(name)) return "myCryptoAesEcbDecrypt";
+        if ("rungo".equals(name)) return "myCryptoRungo";
+        return null;
+    }
+
+    private static boolean hostHasStaticMethod(Class<?> clazz, String name, String desc) {
+        for (java.lang.reflect.Method m : clazz.getDeclaredMethods()) {
+            if (!m.getName().equals(name)) continue;
+            if (!java.lang.reflect.Modifier.isStatic(m.getModifiers())) continue;
+            if (org.objectweb.asm.Type.getMethodDescriptor(m).equals(desc)) return true;
+        }
+        return false;
+    }
+
+    private static void replaceWithStaticForward(MethodNode method,
+                                                 String targetOwner,
+                                                 String targetName) {
+        method.access &= ~Opcodes.ACC_NATIVE;
+        InsnList insns = new InsnList();
+        int slot = (method.access & Opcodes.ACC_STATIC) != 0 ? 0 : 1;
+        for (org.objectweb.asm.Type arg : org.objectweb.asm.Type.getArgumentTypes(method.desc)) {
+            insns.add(new org.objectweb.asm.tree.VarInsnNode(arg.getOpcode(Opcodes.ILOAD), slot));
+            slot += arg.getSize();
+        }
+        insns.add(new MethodInsnNode(Opcodes.INVOKESTATIC, targetOwner, targetName, method.desc, false));
+        org.objectweb.asm.Type ret = org.objectweb.asm.Type.getReturnType(method.desc);
+        insns.add(new InsnNode(ret.getOpcode(Opcodes.IRETURN)));
+        method.instructions = insns;
+        method.tryCatchBlocks = new ArrayList<TryCatchBlockNode>();
+        method.localVariables = null;
+        method.maxStack = Math.max(4, slot + 2);
+        method.maxLocals = Math.max(4, slot + 2);
+    }
+
+    private static void replaceWithDefaultReturn(MethodNode method) {
+        method.access &= ~Opcodes.ACC_NATIVE;
+        InsnList insns = new InsnList();
+        org.objectweb.asm.Type ret = org.objectweb.asm.Type.getReturnType(method.desc);
+        switch (ret.getSort()) {
+            case org.objectweb.asm.Type.VOID:
+                insns.add(new InsnNode(Opcodes.RETURN));
+                break;
+            case org.objectweb.asm.Type.BOOLEAN:
+            case org.objectweb.asm.Type.BYTE:
+            case org.objectweb.asm.Type.CHAR:
+            case org.objectweb.asm.Type.SHORT:
+            case org.objectweb.asm.Type.INT:
+                insns.add(new InsnNode(Opcodes.ICONST_0));
+                insns.add(new InsnNode(Opcodes.IRETURN));
+                break;
+            case org.objectweb.asm.Type.LONG:
+                insns.add(new InsnNode(Opcodes.LCONST_0));
+                insns.add(new InsnNode(Opcodes.LRETURN));
+                break;
+            case org.objectweb.asm.Type.FLOAT:
+                insns.add(new InsnNode(Opcodes.FCONST_0));
+                insns.add(new InsnNode(Opcodes.FRETURN));
+                break;
+            case org.objectweb.asm.Type.DOUBLE:
+                insns.add(new InsnNode(Opcodes.DCONST_0));
+                insns.add(new InsnNode(Opcodes.DRETURN));
+                break;
+            default:
+                insns.add(new InsnNode(Opcodes.ACONST_NULL));
+                insns.add(new InsnNode(Opcodes.ARETURN));
+                break;
+        }
+        method.instructions = insns;
+        method.tryCatchBlocks = new ArrayList<TryCatchBlockNode>();
+        method.localVariables = null;
+        method.maxStack = 2;
+        method.maxLocals = 8;
     }
 
     /**
@@ -891,12 +1089,25 @@ public final class DexConvert {
                     continue;
                 }
                 String target = concreteTarget(
-                        candidate, hierarchy, synthesized, neededCtors);
+                        candidate, initCall.desc, hierarchy, synthesized, neededCtors);
                 if (target == null || target.equals(newType)) continue;
                 typeInsn.desc = target;
-                // 合成实现类构造器为 ()V；具体类沿用原 <init> 描述符。
+                // 合成实现类构造器为 ()V；若目标类已有同签名构造器（如
+                // BitArray.clone 跳过非平凡 <init>()V），附加 Void 哨兵参数
+                // 走独立纯转发构造器，避免误触发原构造器副作用。
                 if (target.endsWith("$mmImpl")) {
                     initCall.desc = "()V";
+                } else if (hierarchy.existingCtors.contains(
+                        target + " " + initCall.desc)
+                        && !target.equals(initCall.owner)) {
+                    int rp = initCall.desc.lastIndexOf(')');
+                    if (rp >= 0) {
+                        method.instructions.insertBefore(initCall,
+                                new InsnNode(Opcodes.ACONST_NULL));
+                        initCall.desc = initCall.desc.substring(0, rp)
+                                + "Ljava/lang/Void;)"
+                                + initCall.desc.substring(rp + 1);
+                    }
                 }
                 initCall.owner = target;
                 needCtor(neededCtors, target, initCall.desc);
@@ -914,40 +1125,61 @@ public final class DexConvert {
         String fieldType = null;
         int limit = localSlot >= 0 ? insns.length
                 : Math.min(insns.length, from + 8);
+        boolean seenInit = false;
         for (int j = from + 1; j < limit; j++) {
             AbstractInsnNode insn = insns[j];
+            if (localSlot < 0 && !seenInit) {
+                if (insn instanceof MethodInsnNode
+                        && insn.getOpcode() == Opcodes.INVOKESPECIAL
+                        && "<init>".equals(((MethodInsnNode) insn).name)) {
+                    seenInit = true;
+                }
+                continue;
+            }
             boolean receiverMatches = localSlot >= 0
                     && receiverIsLocal(insns, j, localSlot);
             if (insn instanceof FieldInsnNode) {
                 FieldInsnNode f = (FieldInsnNode) insns[j];
                 if (fieldOwner == null
+                        && (localSlot < 0 || receiverMatches)
                         && hierarchy.nodesByName.containsKey(f.owner)
                         && isStrictSubclass(f.owner, newType, hierarchy)) {
                     fieldOwner = f.owner;
                 }
-                if (fieldType == null && f.desc.startsWith("L")
+                if (fieldType == null
+                        && (localSlot < 0 || valueIsLocal(insns, j, localSlot))
+                        && f.desc.startsWith("L")
                         && f.desc.endsWith(";")) {
                     String t = f.desc.substring(1, f.desc.length() - 1);
                     if (isStrictSubclass(t, newType, hierarchy)) {
                         fieldType = t;
                     }
                 }
+                // 栈顶新建对象被 PUTSTATIC/PUTFIELD 直接消费后，后续指令属其他语句，立即止扫。
+                if (localSlot < 0
+                        && (f.getOpcode() == Opcodes.PUTSTATIC
+                                || f.getOpcode() == Opcodes.PUTFIELD)) {
+                    break;
+                }
             } else if (insn instanceof TypeInsnNode
                     && insn.getOpcode() == Opcodes.CHECKCAST) {
                 String t = ((TypeInsnNode) insn).desc;
                 if (checkcast == null && !t.startsWith("[")
+                        && (localSlot < 0 || receiverMatches)
                         && isStrictSubclass(t, newType, hierarchy)) {
                     checkcast = t;
                 }
             } else if (insn instanceof MethodInsnNode) {
                 MethodInsnNode m = (MethodInsnNode) insn;
                 if (invokeOwner == null
+                        && (localSlot < 0 || receiverMatches)
                         && (m.getOpcode() == Opcodes.INVOKEVIRTUAL
                                 || m.getOpcode() == Opcodes.INVOKEINTERFACE)
                         && isStrictSubclass(m.owner, newType, hierarchy)) {
                     invokeOwner = m.owner;
                 }
                 if (argType == null
+                        && (localSlot < 0 || valueIsLocal(insns, j, localSlot))
                         && m.getOpcode() != Opcodes.INVOKESPECIAL) {
                     for (org.objectweb.asm.Type arg
                             : org.objectweb.asm.Type
@@ -960,6 +1192,14 @@ public final class DexConvert {
                             break;
                         }
                     }
+                }
+                if (localSlot < 0) break;
+            } else if (localSlot < 0) {
+                int op = insn.getOpcode();
+                if (op == Opcodes.NEW || op == Opcodes.ARETURN
+                        || op == Opcodes.ATHROW || op == Opcodes.POP
+                        || op == Opcodes.AASTORE) {
+                    break;
                 }
             }
             if (localSlot >= 0
@@ -995,6 +1235,20 @@ public final class DexConvert {
         return checkcast;
     }
 
+    /** 紧前窗口内是否有 ALOAD 指定局部（用于判断该局部是否作为字段值或方法参数传入）。 */
+    private static boolean valueIsLocal(AbstractInsnNode[] insns,
+                                        int index, int localSlot) {
+        for (int k = Math.max(0, index - 6); k < index; k++) {
+            if (insns[k] instanceof org.objectweb.asm.tree.VarInsnNode
+                    && insns[k].getOpcode() == Opcodes.ALOAD
+                    && ((org.objectweb.asm.tree.VarInsnNode) insns[k]).var
+                            == localSlot) {
+                return true;
+            }
+        }
+        return false;
+    }
+
 
     /** 指令接收者是否为 ALOAD 指定局部（向前窗口内最早的 ALOAD）。 */
     private static boolean receiverIsLocal(AbstractInsnNode[] insns,
@@ -1027,13 +1281,26 @@ public final class DexConvert {
      * （抽象方法默认返回），保证验证器与运行期都不抛。
      */
     private static String concreteTarget(
-            String candidate, Hierarchy hierarchy,
+            String candidate, String initDesc, Hierarchy hierarchy,
             Map<String, byte[]> synthesized,
             Map<String, Set<String>> neededCtors) {
         ClassNode target = hierarchy.nodesByName.get(candidate);
         if (target == null) {
-            // host 类（如 java/util/ArrayList 被降级时）可直接实例化。
-            return candidate;
+            // host 类（如 java/util/ArrayList 被降级时）：仅在确为可实例化具体类
+            // 且具备对应构造器时才改写，杜绝把 new Object() 错改成 new java/util/Map()。
+            try {
+                Class<?> clazz = Class.forName(
+                        candidate.replace('/', '.'), false,
+                        DexConvert.class.getClassLoader());
+                int mod = clazz.getModifiers();
+                if (clazz.isInterface() || java.lang.reflect.Modifier.isAbstract(mod)
+                        || !hostHasCtor(candidate, initDesc)) {
+                    return null;
+                }
+                return candidate;
+            } catch (Throwable t) {
+                return null;
+            }
         }
         boolean isInterface = (target.access & Opcodes.ACC_INTERFACE) != 0;
         boolean isAbstract = (target.access & Opcodes.ACC_ABSTRACT) != 0;

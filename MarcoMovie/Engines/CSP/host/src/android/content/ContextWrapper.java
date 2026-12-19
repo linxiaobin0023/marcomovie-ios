@@ -19,6 +19,7 @@ public class ContextWrapper extends Context {
     }
 
     @Override public File getFilesDir() { return base != null ? base.getFilesDir() : super.getFilesDir(); }
+    @Override public File getNoBackupFilesDir() { return base != null ? base.getNoBackupFilesDir() : super.getNoBackupFilesDir(); }
     @Override public File getCacheDir() { return base != null ? base.getCacheDir() : super.getCacheDir(); }
     @Override public File getExternalFilesDir(String type) {
         return base != null ? base.getExternalFilesDir(type) : super.getExternalFilesDir(type);

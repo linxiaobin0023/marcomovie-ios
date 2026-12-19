@@ -75,4 +75,4 @@ cp "$PROJECT_DIR/scripts/csp-java.security" "$DEST/conf/security/java.security"
 cp "$PROJECT_DIR/scripts/csp-crypto-policy/unlimited/"*.policy \
   "$DEST/conf/security/policy/unlimited/"
 
-echo "CSP JVM 资源已装入 $DEST（java_bundle-$BUNDLE_KIND + host.jar $(du -h "$HOST_JAR" | cut -f1)）"
+echo "CSP JVM 资源已装入 ${DEST}（java_bundle-${BUNDLE_KIND} + host.jar $(du -h "$HOST_JAR" | cut -f1)）"

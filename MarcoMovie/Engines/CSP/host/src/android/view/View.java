@@ -16,6 +16,10 @@ public class View {
     public interface OnFocusChangeListener {
         void onFocusChange(View v, boolean hasFocus);
     }
+    public interface OnAttachStateChangeListener {
+        void onViewAttachedToWindow(View v);
+        void onViewDetachedFromWindow(View v);
+    }
     public static class LayoutParams {
         public static final int MATCH_PARENT = -1, WRAP_CONTENT = -2, FILL_PARENT = -1;
         public int width, height;

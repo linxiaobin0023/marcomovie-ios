@@ -96,7 +96,17 @@ final class JSEngine: SourceEngine {
 
     func home(config: SourceConfig) async throws -> (categories: [MediaCategory], items: [MediaItem]) {
         let json = try await call(config: config, method: "home", args: [true])
-        let result = try CmsParser.parseHome(data: Data(json.utf8))
+        var result = try CmsParser.parseHome(data: Data(json.utf8))
+        if result.items.isEmpty {
+            // drpy2 / CatVodOpen 语义：home() 仅返回分类与筛选器，首页推荐条目在 homeVod()；
+            // 未实现 homeVod 时静默返回空串，不刷异常日志。
+            if let vodJSON = try? await call(config: config, method: "__mm_homeVod_opt", args: []),
+               !vodJSON.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               let vodItems = try? CmsParser.parseList(data: Data(vodJSON.utf8)),
+               !vodItems.isEmpty {
+                result = (result.categories, vodItems)
+            }
+        }
         AppLogger.shared.log("JS", "home 源=\(config.name) 分类=\(result.categories.count) 条目=\(result.items.count)")
         if result.categories.isEmpty && result.items.isEmpty {
             throw EngineError.emptyResult("JS 源「\(config.name)」首页没有返回分类和条目")
@@ -2011,10 +2021,12 @@ private final class JSRuntime {
       var aliases = { home: 'homeContent', category: 'categoryContent',
                       search: 'searchContent', detail: 'detailContent',
                       play: 'playerContent' };
+      var detailFromContent = false;
       Object.keys(aliases).forEach(function(name) {
         if (typeof spider[name] !== 'function'
             && typeof spider[aliases[name]] === 'function') {
           spider[name] = spider[aliases[name]];
+          if (name === 'detail') detailFromContent = true;
         }
       });
       if (typeof spider.home !== 'function'
@@ -2022,6 +2034,15 @@ private final class JSRuntime {
         spider.home = spider.homeVideoContent;
       }
       __mm_spider = spider;
+      globalThis.__mm_detailPrefersString = !detailFromContent
+        && (typeof spider.DRPY === 'function'
+            || typeof spider.getRule === 'function'
+            || typeof spider.homeVod === 'function');
+    }
+
+    function __mm_isArgShapeError(error) {
+      var msg = String(error && error.message || error || '');
+      return /is not a function|split|startsWith|replace|substring|slice|trim|match|Cannot read/i.test(msg);
     }
 
     function __mm_call(method, argsJSON, callId) {
@@ -2031,6 +2052,9 @@ private final class JSRuntime {
         if (method === '__mm_init') {
           fn = __mm_spider.init;
           if (typeof fn !== 'function') { __mm_done(callId, 'null'); return; }
+        } else if (method === '__mm_homeVod_opt') {
+          fn = __mm_spider.homeVod;
+          if (typeof fn !== 'function') { __mm_done(callId, ''); return; }
         } else {
           fn = __mm_spider[method];
           if (typeof fn !== 'function') {
@@ -2038,12 +2062,42 @@ private final class JSRuntime {
             return;
           }
         }
-        var result = fn.apply(__mm_spider, args);
-        Promise.resolve(result).then(function(value) {
-          __mm_done(callId, typeof value === 'string' ? value : JSON.stringify(value === undefined ? null : value));
-        }, function(error) {
-          __mm_fail(callId, String((error && error.message || error) + '\\n' + (error && error.stack || '')));
-        });
+        // detail 入参形态兼容：drpy2 / CatVodOpen（含 DRPY/getRule/homeVod）期望 String vod_url，
+        // Java 风格 detailContent / 传统 CatVod JS 期望 [id] 数组；首形态抛入参 TypeError 时自动切另一形态重试。
+        var primaryArgs = args;
+        var fallbackArgs = null;
+        if (method === 'detail' && args.length === 1
+            && Array.isArray(args[0]) && args[0].length > 0 && typeof args[0][0] === 'string') {
+          if (globalThis.__mm_detailPrefersString) {
+            primaryArgs = [args[0][0]];
+            fallbackArgs = args;
+          } else {
+            fallbackArgs = [args[0][0]];
+          }
+        }
+        function invokeWith(callArgs, allowFallback) {
+          var result;
+          try {
+            result = fn.apply(__mm_spider, callArgs);
+          } catch (syncErr) {
+            if (allowFallback && fallbackArgs && __mm_isArgShapeError(syncErr)) {
+              invokeWith(fallbackArgs, false);
+              return;
+            }
+            __mm_fail(callId, String((syncErr && syncErr.message || syncErr) + '\\n' + (syncErr && syncErr.stack || '')));
+            return;
+          }
+          Promise.resolve(result).then(function(value) {
+            __mm_done(callId, typeof value === 'string' ? value : JSON.stringify(value === undefined ? null : value));
+          }, function(error) {
+            if (allowFallback && fallbackArgs && __mm_isArgShapeError(error)) {
+              invokeWith(fallbackArgs, false);
+              return;
+            }
+            __mm_fail(callId, String((error && error.message || error) + '\\n' + (error && error.stack || '')));
+          });
+        }
+        invokeWith(primaryArgs, true);
       } catch (error) {
         __mm_fail(callId, String((error && error.message || error) + '\\n' + (error && error.stack || '')));
       }
