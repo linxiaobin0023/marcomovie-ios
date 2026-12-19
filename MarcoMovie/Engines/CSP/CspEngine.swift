@@ -61,28 +61,58 @@ final class CspEngine: SourceEngine {
     // MARK: - SourceEngine
 
     func home(config: SourceConfig) async throws -> (categories: [MediaCategory], items: [MediaItem]) {
+        let page = try await loadHome(config: config)
+        return (page.categories, page.items)
+    }
+
+    // 自测直接记录本次调用的来源，避免另存“最后一次结果”导致多站并发串号。
+    func loadHome(config: SourceConfig) async throws -> (
+        categories: [MediaCategory], items: [MediaItem], itemSource: String?
+    ) {
         try await withSpider(config, method: "homeContent") { [runtime] handle in
             let json = try runtime.invokeSpider(handle: handle, method: "homeContent", argsJSON: "[true]")
-            var home = try CspResultParser.parseHome(json: json)
-            // CatVod 允许分类与首页推荐分开返回；未实现 homeVideoContent 的基类返回空串。
-            if home.items.isEmpty {
-                try self.checkAvailability(config)
+            let home = try CspResultParser.parseHome(json: json)
+            if !home.items.isEmpty { return (home.categories, home.items, "homeContent") }
+
+            // 三次请求共享一个实例、串行队列和超时预算。可选推荐接口可能返回空串或异常。
+            try self.checkAvailability(config)
+            do {
                 let video = try runtime.invokeSpider(handle: handle, method: "homeVideoContent", argsJSON: "[]")
                 if !video.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    home.items = try CspResultParser.parseList(json: video)
+                    let items = try CspResultParser.parseList(json: video)
+                    if !items.isEmpty { return (home.categories, items, "homeVideoContent") }
                 }
+            } catch {
+                guard !home.categories.isEmpty else { throw error }
+                AppLogger.shared.log("CSP", "\(config.name) homeVideoContent 失败，尝试首分类")
             }
-            if home.categories.isEmpty && home.items.isEmpty {
+            guard let first = home.categories.first else {
                 throw EngineError.emptyResult("CSP 源「\(config.name)」首页没有返回分类和条目")
             }
-            return home
+
+            try self.checkAvailability(config)
+            do {
+                let items = try self.categoryPage(handle: handle, id: first.id, page: 1, mediaOnly: true)
+                if !items.isEmpty { return (home.categories, items, "categoryContent") }
+            } catch {
+                AppLogger.shared.log("CSP", "\(config.name) 首分类补取失败，保留分类列表")
+            }
+            // 推荐接口失败时仍保留分类列表，用户可以继续点分类浏览。
+            // 失败信息已写入日志，不能用它掩盖可用的分类入口。
+            return (home.categories, [], nil)
         }
     }
 
     func category(config: SourceConfig, categoryId: String, page: Int) async throws -> [MediaItem] {
-        let json = try await invoke(config: config, method: "categoryContent",
-                                    args: [categoryId, String(page), false, [String: String]()])
-        return try CspResultParser.parseList(json: json)
+        try await withSpider(config, method: "categoryContent") { handle in
+            try self.categoryPage(handle: handle, id: categoryId, page: page, mediaOnly: false)
+        }
+    }
+
+    private func categoryPage(handle: String, id: String, page: Int, mediaOnly: Bool) throws -> [MediaItem] {
+        let json = try invoke(handle: handle, method: "categoryContent",
+                              args: [id, String(page), false, [String: String]()])
+        return try CspResultParser.parseList(json: json, mediaOnly: mediaOnly)
     }
 
     func search(config: SourceConfig, keyword: String, page: Int) async throws -> [MediaItem] {
@@ -103,7 +133,15 @@ final class CspEngine: SourceEngine {
 
     func play(config: SourceConfig, episode: PlayEpisode) async throws -> PlayResult {
         let json = try await playerContent(config: config, episode: episode)
-        return try CspResultParser.parsePlay(json: json, episode: episode)
+        do {
+            return try CspResultParser.parsePlay(json: json, episode: episode)
+        } catch let page as PlaySniffNeeded {
+            return try await resolvePage(page)
+        }
+    }
+
+    func resolvePage(_ page: PlaySniffNeeded) async throws -> PlayResult {
+        try await WebViewEngine.sniff(url: page.url, headers: page.headers, timeout: callTimeout)
     }
 
     // MARK: - 串行 Spider 调用
@@ -116,10 +154,14 @@ final class CspEngine: SourceEngine {
     }
 
     private func invoke(config: SourceConfig, method: String, args: [Any]) async throws -> String {
-        let argsJSON = String(decoding: try JSONSerialization.data(withJSONObject: args), as: UTF8.self)
-        return try await withSpider(config, method: method) { [runtime] handle in
-            try runtime.invokeSpider(handle: handle, method: method, argsJSON: argsJSON)
+        try await withSpider(config, method: method) { handle in
+            try self.invoke(handle: handle, method: method, args: args)
         }
+    }
+
+    private func invoke(handle: String, method: String, args: [Any]) throws -> String {
+        let argsJSON = String(decoding: try JSONSerialization.data(withJSONObject: args), as: UTF8.self)
+        return try runtime.invokeSpider(handle: handle, method: method, argsJSON: argsJSON)
     }
 
     private func checkAvailability(_ config: SourceConfig) throws {

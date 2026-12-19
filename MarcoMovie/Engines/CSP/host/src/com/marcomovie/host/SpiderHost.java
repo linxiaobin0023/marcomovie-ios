@@ -10,6 +10,7 @@ import org.json.JSONObject;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.ClassVisitor;
 import org.objectweb.asm.ClassWriter;
+import org.objectweb.asm.MethodVisitor;
 import org.objectweb.asm.Opcodes;
 
 import java.io.ByteArrayOutputStream;
@@ -487,18 +488,33 @@ public final class SpiderHost {
                 }
             }
         };
-        // 部分 DEX 035 已含接口默认方法。dex2jar 按版本写成 Java 6，
-        // JVM 会将带代码的接口桥接方法拒为非法修饰符。
-        ClassVisitor visitor = writer;
-        if ((reader.getAccess() & Opcodes.ACC_INTERFACE) != 0) {
-            visitor = new ClassVisitor(Opcodes.ASM9, writer) {
-                @Override public void visit(int version, int access, String name, String signature,
-                                            String superName, String[] interfaces) {
-                    super.visit(Math.max(version, Opcodes.V1_8), access, name, signature,
-                            superName, interfaces);
+        ClassVisitor visitor = new ClassVisitor(Opcodes.ASM9, writer) {
+            @Override public void visit(int version, int access, String name, String signature,
+                                        String superName, String[] interfaces) {
+                // DEX 035 也可含接口默认方法，dex2jar 默认写成 Java 6 会被 JVM 拒绝。
+                if ((access & Opcodes.ACC_INTERFACE) != 0) {
+                    version = Math.max(version, Opcodes.V1_8);
                 }
-            };
-        }
+                super.visit(version, access, name, signature, superName, interfaces);
+            }
+
+            @Override public MethodVisitor visitMethod(int access, String name, String descriptor,
+                                                       String signature, String[] exceptions) {
+                MethodVisitor method = super.visitMethod(access, name, descriptor, signature, exceptions);
+                return new MethodVisitor(Opcodes.ASM9, method) {
+                    @Override public void visitMethodInsn(int opcode, String owner, String name,
+                                                          String descriptor, boolean isInterface) {
+                        // 算法名可能在运行时拼接。只转发单参调用，保留指定 provider 的重载。
+                        if (opcode == Opcodes.INVOKESTATIC && "javax/crypto/Cipher".equals(owner)
+                                && "getInstance".equals(name)
+                                && "(Ljava/lang/String;)Ljavax/crypto/Cipher;".equals(descriptor)) {
+                            owner = "com/marcomovie/host/CipherCompat";
+                        }
+                        super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+                    }
+                };
+            }
+        };
         reader.accept(visitor, ClassReader.EXPAND_FRAMES);
         return writer.toByteArray();
     }

@@ -30,7 +30,9 @@ final class CspJarStore {
         case .failed(let error): throw error
         case .preparing(_, let progress):
             // 冷启动的首页加载可能与后台恢复同时发生，已导入的版本可直接使用。
-            if let jar = try cached(ref) { return jar }
+            if let md5 = try cachedDigest(ref), let jar = try DexConversionPipeline.cached(md5: md5) {
+                return jar
+            }
             throw EngineError.emptyResult("CSP 插件正在\(progress)，请稍后刷新")
         case nil:
             throw EngineError.invalidConfig("CSP 插件尚未导入，请刷新订阅或重新保存源")
@@ -57,11 +59,10 @@ final class CspJarStore {
         }
     }
 
-    private func cached(_ ref: CspJarReference) throws -> PreparedJar? {
-        if let md5 = ref.md5 { return try DexConversionPipeline.cached(md5: md5) }
+    private func cachedDigest(_ ref: CspJarReference) throws -> String? {
+        if let md5 = ref.md5 { return md5 }
         let version = try DexConversionPipeline.versionFile(address: ref.address)
-        guard let md5 = try? String(contentsOf: version, encoding: .utf8) else { return nil }
-        return try DexConversionPipeline.cached(md5: md5)
+        return try? String(contentsOf: version, encoding: .utf8)
     }
 
     private func prepare(_ ref: CspJarReference, restore: Bool, data: Data?) async throws -> PreparedJar {
@@ -70,10 +71,18 @@ final class CspJarStore {
             throw EngineError.notImplemented(kind: .cspJar, integrationPath: "当前构建未包含 OpenJDK")
         }
         #endif
-        if data == nil, (restore || ref.md5 != nil), let jar = try cached(ref) { return jar }
+        var input = data
+        if input == nil, (restore || ref.md5 != nil), let digest = try cachedDigest(ref) {
+            if let jar = try DexConversionPipeline.cached(md5: digest) { return jar }
+            // 转换器升级或上次被中断时，优先复用通过内容校验的原始 dex。
+            let source = try DexConversionPipeline.jarDirectory(md5: digest).appendingPathComponent("spider.jar")
+            if let raw = try? Data(contentsOf: source), DexConversionPipeline.md5Hex(of: raw) == digest {
+                input = raw
+            }
+        }
         let bytes: Data
-        if let data {
-            bytes = data
+        if let input {
+            bytes = input
         } else {
             guard let url = URL(string: ref.address), let scheme = url.scheme?.lowercased(),
                   ["https", "http"].contains(scheme), url.host != nil else {

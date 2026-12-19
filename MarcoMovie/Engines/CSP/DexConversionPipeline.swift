@@ -44,7 +44,8 @@ struct CspJarManifest: Equatable {
 }
 
 enum DexConversionPipeline {
-    static let converterVersion = "dex2jar-2.4+asm-frames-v2"
+    // v3 在 ASM 重写时接入 Android 的 AES 填充名适配，旧 class 缓存需重建。
+    static let converterVersion = "dex2jar-2.4+asm-frames-v3"
     typealias PreparedJar = (convertedJar: URL, manifest: CspJarManifest)
 
     // MARK: - 缓存布局

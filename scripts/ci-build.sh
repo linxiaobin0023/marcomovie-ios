@@ -6,7 +6,7 @@
 # 1) fetch-python 与 XcodeGen 安装并行；Vendor 缓存到 $HOME/.cache 复用
 #    （注意：GitHub runner 是临时机，跨 run 命中需 workflow 里加 actions/cache，
 #     本脚本只保证同机复用与缓存目录就绪）。
-# 2) 真机 Release 构建与模拟器 build-for-testing 并行（不同 DerivedData）；
+# 2) SwiftPM 先统一解析，再并行编译真机与模拟器（不同 DerivedData）；
 #    单测改 test-without-building 复用产物，不再第三次编译。
 # 3) 五份配置自测各开一个克隆模拟器并行跑；单测与配置自测并行。
 # 4) 每步打印 [TIMING] 耗时，下轮可直接定位瓶颈。
@@ -135,10 +135,22 @@ if [ "${MM_SIM_TESTS:-1}" = 1 ]; then
 fi
 echo "SIMTEST simulator: $SIM_UDID"
 
+# SwiftPM 的二进制下载缓存由两套 DerivedData 共享。冷启动时两个解析器
+# 并发写同一批 XCFramework 会同时失败（exit 74）。先让一个解析器完成，
+# 然后所有构建及测试复用同一份 checkout、二进制和 Package.resolved。
+XCODE_ARGS=(-project MarcoMovie.xcodeproj -scheme MarcoMovie)
+if [ -n "$SIM_UDID" ]; then
+  step "Resolve Swift packages"
+  XCODE_ARGS+=(-clonedSourcePackagesDirPath "$PWD/$BUILD_DIR/SourcePackages")
+  xcodebuild -resolvePackageDependencies "${XCODE_ARGS[@]}" \
+    -derivedDataPath "$BUILD_DIR/DerivedData" > build.log 2>&1
+  tail -n 8 build.log
+  XCODE_ARGS+=(-disableAutomaticPackageResolution -skipPackageUpdates)
+fi
+
 # ---------- 真机 Release 与模拟器 build-for-testing 并行 ----------
 step "Build device Release + simulator build-for-testing (parallel)"
-set +e
-xcodebuild -project MarcoMovie.xcodeproj -scheme MarcoMovie \
+xcodebuild "${XCODE_ARGS[@]}" \
   -configuration Release -sdk iphoneos -destination generic/platform=iOS \
   -derivedDataPath "$BUILD_DIR/DerivedData" \
   CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
@@ -147,16 +159,17 @@ xcodebuild -project MarcoMovie.xcodeproj -scheme MarcoMovie \
 DEVICE_PID=$!
 SIM_BUILD=1
 if [ -n "$SIM_UDID" ]; then
-  xcodebuild build-for-testing -project MarcoMovie.xcodeproj -scheme MarcoMovie \
+  xcodebuild build-for-testing "${XCODE_ARGS[@]}" \
     -configuration Debug -sdk iphonesimulator -destination "id=$SIM_UDID" \
     -derivedDataPath "$BUILD_DIR/SimDerivedData" \
     CODE_SIGNING_ALLOWED=NO COMPILER_INDEX_STORE_ENABLE=NO \
     > sim-build.log 2>&1 &
   SIM_PID=$!
-  wait $SIM_PID; SIM_BUILD=$?
+  SIM_BUILD=0
+  wait "$SIM_PID" || SIM_BUILD=$?
 fi
-wait $DEVICE_PID; BUILD_STATUS=$?
-set -e
+BUILD_STATUS=0
+wait "$DEVICE_PID" || BUILD_STATUS=$?
 tail -n 5 build.log || true
 if [ -n "$SIM_UDID" ]; then
   echo "SIMTEST simulator build exit: $SIM_BUILD"
@@ -165,7 +178,7 @@ fi
 if [ "$BUILD_STATUS" -ne 0 ]; then
   echo "BUILD FAILED (exit $BUILD_STATUS). Last errors:"
   grep -E "error:" build.log | head -n 50 || true
-  ERRORS=$(grep -E "error:" build.log | head -n 20 | sed 's/%/%25/g' | tr '\n' '|' | cut -c1-3000)
+  ERRORS=$(grep -m 20 -E "error:" build.log | sed 's/%/%25/g' | tr '\n' '|' | cut -c1-3000 || true)
   if [ -z "$ERRORS" ]; then ERRORS="no error: lines; build.log tail: $(tail -n 20 build.log | sed 's/%/%25/g' | tr '\n' '|' | cut -c1-2500)"; fi
   echo "::error title=BUILDERROR::$ERRORS"
   exit "$BUILD_STATUS"
@@ -190,12 +203,32 @@ fi
 # 全部 report-only，不阻塞 IPA 产出。单测在主模拟器跑，
 # 配置自测每份一个新建模拟器并行跑，两者互不干扰。
 run_sim_report() {
+  local udid="$1" file="$2" output="$3" attempt
+  # 其他构建可能在自测期间关停模拟器。只重试启动失败或进程中途退出，
+  # 插件返回错误、导入失败和整轮超时都保留原结果。
+  for attempt in 1 2; do
+    rm -f "$output" || return 1
+    if [ "$attempt" -gt 1 ]; then
+      echo "$file interrupted, restarting simulator and retrying once"
+    fi
+    xcrun simctl bootstatus "$udid" -b || continue
+    xcrun simctl install "$udid" "$SIM_APP" || continue
+    if collect_sim_report "$@"; then
+      return 0
+    elif [ "$?" -ne 2 ]; then
+      break
+    fi
+  done
+  echo "::warning title=SIMTEST::$file incomplete on $udid"
+  return 1
+}
+
+collect_sim_report() {
   local udid="$1" file="$2" output="$3" timeout="$4"
   shift 4
   local container report launch pid start jar
-  rm -f "$output"
-  container=$(xcrun simctl get_app_container "$udid" app.marcomovie.ios data) || return 1
-  [ -n "$container" ] || return 1
+  container=$(xcrun simctl get_app_container "$udid" app.marcomovie.ios data) || return 2
+  [ -n "$container" ] || return 2
   report="$container/Documents/$file"
   xcrun simctl terminate "$udid" app.marcomovie.ios 2>/dev/null
   rm -f "$report" || return 1
@@ -207,7 +240,7 @@ run_sim_report() {
       set -- -MMCspTest "$container/Documents/mm-csp-input.jar" "$3" "$4"
     fi
   fi
-  launch=$(xcrun simctl launch "$udid" app.marcomovie.ios "$@") || return 1
+  launch=$(xcrun simctl launch "$udid" app.marcomovie.ios "$@") || return 2
   pid="${launch##*: }"
   start=$SECONDS
   while [ $((SECONDS - start)) -lt "$timeout" ]; do
@@ -217,19 +250,20 @@ run_sim_report() {
     fi
     if [[ "$pid" =~ ^[0-9]+$ ]] && ! kill -0 "$pid" 2>/dev/null; then
       echo "$file process exited early"
-      break
+      return 2
     fi
     sleep 3
   done
   xcrun simctl terminate "$udid" app.marcomovie.ios 2>/dev/null
   [ -f "$report" ] && cp "$report" "$output"
   echo "$file waited $((SECONDS - start))s"
-  [ -s "$output" ]
+  [ -s "$output" ] && grep -Eq '"done"[[:space:]]*:[[:space:]]*true' "$output"
 }
 
 step "Simulator smoke + unit tests + config tests (parallel, report-only)"
 set +e
 trap - ERR
+rm -f build/csp-test.json build/config-logs/config-[0-9]*.json build/config-logs/config-[0-9]*.log
 if [ -n "$SIM_UDID" ] && [ "$SIM_BUILD" -eq 0 ]; then
   SIM_APP=$(find "$BUILD_DIR/SimDerivedData/Build/Products/Debug-iphonesimulator" -maxdepth 1 -name "*.app" | head -n 1)
   echo "SIMTEST sim app: $SIM_APP"
@@ -254,7 +288,7 @@ if [ -n "$SIM_UDID" ] && [ "$SIM_BUILD" -eq 0 ]; then
   rm -f build/sim-test.exit
   (
     UT_T0=$(date +%s)
-    xcodebuild test-without-building -project MarcoMovie.xcodeproj -scheme MarcoMovie \
+    xcodebuild test-without-building "${XCODE_ARGS[@]}" \
       -destination "id=$SIM_UDID" -derivedDataPath "$BUILD_DIR/SimDerivedData" \
       CODE_SIGNING_ALLOWED=NO > sim-test.log 2>&1
     echo "$? $(( $(date +%s) - UT_T0 ))" > build/sim-test.exit
@@ -279,11 +313,6 @@ for runtime, devices in json.load(sys.stdin)["devices"].items():
     local idx="$1" url="$2" udid="$3" log="$4" output="build/config-logs/config-$1.json"
     {
       echo "CONFIGTEST #$idx (sim $udid)"
-      rm -f "$output"
-      if ! xcrun simctl bootstatus "$udid" -b || ! xcrun simctl install "$udid" "$SIM_APP"; then
-        echo "CONFIGTEST boot/install failed"
-        return 0
-      fi
       if run_sim_report "$udid" config-test.json "$output" "${MM_CONFIG_TEST_TIMEOUT:-1800}" -MMConfigTest "$url"; then
         python3 - "$output" <<'PYEOF'
 import json, re, sys
@@ -330,7 +359,7 @@ parts.append(f"done={r['done']} importFailed={bool(r.get('importError'))}")
 print("::notice title=CONFIGTEST::" + esc(" | ".join(parts)[:3000]))
 PYEOF
       else
-        echo "CONFIGTEST no report file (app crash or launch arg not received?)"
+        echo "CONFIGTEST incomplete report for #$idx"
       fi
     } > "$log" 2>&1
   }
@@ -400,7 +429,6 @@ PYEOF
   if [ -z "${MM_CSP_TEST_API:-}" ] && [ "${CSP_TEST_JAR##*/}" = niuhu-spider.jar ]; then
     CSP_TEST_API=csp_ShortHema
   fi
-  rm -f build/csp-test.json
   if [ "$CSP_OK" != 1 ]; then
     echo 'CSPTEST skipped: 构建未包含 CSP JVM'
   elif [[ "$CSP_TEST_JAR" != http://* && "$CSP_TEST_JAR" != https://* && ! -f "$CSP_TEST_JAR" ]]; then
@@ -413,11 +441,11 @@ import json
 with open('build/csp-test.json', encoding='utf-8') as f:
     r = json.load(f)
 keys = ('done', 'ok', 'stage', 'ping', 'convertMs', 'homeMs', 'categoryCount',
-        'itemCount', 'episodes', 'playParse', 'playDirect', 'elapsedMs')
+        'itemSource', 'itemCount', 'episodes', 'playParse', 'playDirect', 'sniffFormat', 'elapsedMs')
 print('CSPTEST summary', ' '.join(f'{k}={r[k]}' for k in keys if k in r))
 PYEOF
     else
-      echo 'CSPTEST no report file (app crash or launch arg not received?)'
+      echo 'CSPTEST incomplete report'
     fi
   fi
   xcrun simctl shutdown "$SIM_UDID" 2>/dev/null

@@ -231,7 +231,8 @@ bool mm_jvm_start(const char *javaHome, const char *hostJar, const char *workDir
         // Zero 纯解释：关分层编译。CodeCache 大小与点火无关
         // （160K 默认值与 32m 同样在 commit RWX 时被拒，修复见文件头
         // mprotect 降级）；显式给足免得 dex 转换期频繁扩容 commit。
-        {"-Xint", NULL}, {"-XX:-TieredCompilation", NULL},
+        {"-Xint", NULL}, {"-XX:-UseCompiler", NULL},
+        {"-XX:-TieredCompilation", NULL},
         {"-XX:ReservedCodeCacheSize=32m", NULL},
         {"-XX:InitialCodeCacheSize=32m", NULL},
         {"-XX:NonNMethodCodeHeapSize=16m", NULL},

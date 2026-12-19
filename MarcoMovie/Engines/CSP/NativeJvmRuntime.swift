@@ -22,19 +22,21 @@ final class NativeJvmRuntime: JvmRuntime {
     static let shared = NativeJvmRuntime()
     private init() {}
 
-    // CspWorker 串行执行 JNI。配置状态还可由自测从队列外读取。
-    private let startLock = NSLock()
-    private var configured = false
+    // JVM 进程内只能点火一次。锁和配置状态必须是进程级，即使未来增加
+    // 运行时包装实例，也不能再次调用 JNI_CreateJavaVM 或重复 configure。
+    // CspWorker 串行执行 JNI，isStarted 仅供自测和状态读取。
+    private static let startLock = NSLock()
+    private static var configured = false
 
     var isStarted: Bool {
-        startLock.withLock { configured }
+        Self.startLock.withLock { Self.configured }
     }
 
     func start(javaHome: URL, hostJar: URL, workDir: URL) throws {
         #if MM_CSP_JVM
-        startLock.lock()
-        defer { startLock.unlock() }
-        if configured { return }
+        Self.startLock.lock()
+        defer { Self.startLock.unlock() }
+        if Self.configured { return }
         try FileManager.default.createDirectory(
             at: workDir.appendingPathComponent("tmp"), withIntermediateDirectories: true)
         if !mm_jvm_is_started() {
@@ -46,7 +48,7 @@ final class NativeJvmRuntime: JvmRuntime {
             AppLogger.shared.log("CSP", "JVM 点火成功 java.home=\(javaHome.path)")
         }
         _ = try rawCallHost("configure", workDir.path, Self.androidId())
-        configured = true
+        Self.configured = true
         #else
         throw EngineError.notImplemented(
             kind: .cspJar,

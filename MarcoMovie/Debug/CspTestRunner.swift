@@ -21,6 +21,7 @@ enum CspTestRunner {
         var homeMs: Int?
         var categoryCount: Int?
         var itemCount: Int?
+        var itemSource: String?
         var firstTitles: [String]?
         var categoryItems: Int?
         var searchItems: Int?
@@ -29,6 +30,9 @@ enum CspTestRunner {
         var playParse: Int?
         var playDirect: Bool?
         var playFormat: String?
+        var playHeaderCount: Int?
+        var sniffFormat: String?
+        var sniffError: String?
         var probeCode: String?
         var missingClasses: [String]?
         var elapsedMs: Int?
@@ -86,7 +90,8 @@ enum CspTestRunner {
             report.stage = "home"
             write(report)
             let homeStart = Date()
-            let home = try await engine.home(config: config)
+            let home = try await engine.loadHome(config: config)
+            report.itemSource = home.itemSource
             report.homeMs = Int(Date().timeIntervalSince(homeStart) * 1000)
             report.categoryCount = home.categories.count
             report.itemCount = home.items.count
@@ -124,22 +129,29 @@ enum CspTestRunner {
             let root = try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any]
             let parse = (root?["parse"] as? NSNumber)?.intValue ?? (root?["parse"] as? String).flatMap(Int.init)
             report.playParse = parse
-            if parse == 1 {
-                guard !synthetic, let url = root?["url"] as? String, !url.isEmpty else {
-                    throw EngineError.emptyResult("play 待嗅探地址为空或与合成预期不符")
-                }
-                report.playDirect = false
-            } else {
+            do {
                 let result = try CspResultParser.parsePlay(json: json, episode: episode)
-                guard parse == nil || parse == 0, let url = URL(string: result.url),
-                      let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme),
-                      url.host != nil else { throw EngineError.parse("play 未返回有效 HTTP 地址") }
+                guard parse == nil || parse == 0 else { throw EngineError.parse("未知的 CSP parse 值") }
+                report.playHeaderCount = result.headers.count
                 report.playFormat = result.format
                 report.probeCode = result.headers["X-Probe-Code"]
                 if synthetic && (report.probeCode != "200" || result.url != episode.urlHint) {
                     throw EngineError.parse("合成 spider 播放探测失败")
                 }
                 report.playDirect = true
+            } catch let page as PlaySniffNeeded {
+                guard !synthetic else { throw EngineError.parse("合成插件意外返回 parse=1") }
+                report.playDirect = false
+                report.playHeaderCount = page.headers.count
+                // 插件返回待嗅探标记即完成契约验收，后续 WebView 结果独立记录。
+                write(report)
+                do {
+                    let resolved = try await engine.resolvePage(page)
+                    report.sniffFormat = resolved.format ?? "unknown"
+                } catch {
+                    report.sniffError = error.localizedDescription.replacingOccurrences(
+                        of: #"https?://\S+"#, with: "[URL]", options: .regularExpression)
+                }
             }
             report.ok = true
         } catch {

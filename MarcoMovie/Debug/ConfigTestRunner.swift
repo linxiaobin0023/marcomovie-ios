@@ -19,6 +19,7 @@ enum ConfigTestRunner {
         var elapsedMs: Int?
         var itemCount: Int?
         var categoryCount: Int?
+        var itemSource: String?
     }
 
     private struct Report: Codable {
@@ -81,8 +82,7 @@ enum ConfigTestRunner {
             "导入成功 sites=\(parsed.sites.count) lives=\(parsed.livesCount) parses=\(parsed.parsesCount)")
 
         // 试跑顺序：新引擎（drpy/Python/JS）优先，CMS 已大量验证排后，
-        // 避免 30 个名额被 CMS 占满、新引擎永远测不到。sorted 为稳定排序，
-        // 同 kind 内保持订阅原序。
+        // 避免 30 个名额被 CMS 占满、新引擎永远测不到，同 kind 内保持订阅原序。
         func testPriority(_ kind: SourceKind) -> Int {
             switch kind {
             case .nodeDrpy: return 0
@@ -92,9 +92,15 @@ enum ConfigTestRunner {
             case .cspJar, .webView: return 4
             }
         }
-        let orderedSites = parsed.sites.sorted {
-            testPriority($0.kind) < testPriority($1.kind)
-        }
+        // Swift 的 sort 不保证同优先级稳定。显式保留订阅原序，
+        // 这样 CSP 的前 30 个样本与用户配置顺序一致。
+        let orderedSites = parsed.sites.enumerated().sorted { left, right in
+            let leftPriority = testPriority(left.element.kind)
+            let rightPriority = testPriority(right.element.kind)
+            return leftPriority == rightPriority
+                ? left.offset < right.offset
+                : leftPriority < rightPriority
+        }.map(\.element)
         var cspTested = 0
         for site in orderedSites {
             let tested = site.kind == .cspJar ? cspTested : report.tested - cspTested
@@ -156,10 +162,13 @@ enum ConfigTestRunner {
         let engine = EngineRegistry.shared.engine(for: site)
         do {
             let home: (categories: [MediaCategory], items: [MediaItem])
-            if site.kind == .cspJar {
+            var itemSource: String?
+            if let csp = engine as? CspEngine {
                 // CSP 自身处理 JNI 等待超时和源降级，外层 task group 不能中断 JNI。
-                home = try await engine.home(config: site)
-                if home.items.isEmpty && home.categories.isEmpty {
+                let page = try await csp.loadHome(config: site)
+                home = (page.categories, page.items)
+                itemSource = page.itemSource
+                guard !home.items.isEmpty || !home.categories.isEmpty else {
                     throw EngineError.emptyResult("CSP home 缺少分类和条目")
                 }
             } else {
@@ -171,7 +180,7 @@ enum ConfigTestRunner {
                               engine: site.kind.rawValue, status: "ok", api: site.api, message: nil,
                               elapsedMs: Int(Date().timeIntervalSince(start) * 1000),
                               itemCount: home.items.count,
-                              categoryCount: home.categories.count)
+                              categoryCount: home.categories.count, itemSource: itemSource)
         } catch {
             return SiteResult(key: site.siteKey ?? site.name, name: site.name,
                               engine: site.kind.rawValue, status: "error", api: site.api,

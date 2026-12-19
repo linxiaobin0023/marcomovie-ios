@@ -1,5 +1,6 @@
 package com.marcomovie.host.test;
 
+import com.marcomovie.host.CipherCompat;
 import com.marcomovie.host.SpiderHost;
 import com.sun.net.httpserver.HttpServer;
 
@@ -11,7 +12,13 @@ import java.io.OutputStream;
 import java.lang.reflect.Field;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.security.NoSuchAlgorithmException;
+import java.util.Arrays;
 import java.util.Map;
+import javax.crypto.Cipher;
+import javax.crypto.IllegalBlockSizeException;
+import javax.crypto.NoSuchPaddingException;
+import javax.crypto.spec.SecretKeySpec;
 
 /**
  * 桌面 JVM 验证入口：本地 HTTP 服务 + 合成 spider jar，
@@ -29,6 +36,35 @@ public class TestMain {
         System.out.println((ok ? "PASS " : "FAIL ") + name
                 + (detail == null || detail.isEmpty() ? "" : " :: " + detail));
         if (!ok) failures++;
+    }
+
+    private static void checkCipher(ClassLoader loader, boolean converted) throws Exception {
+        SecretKeySpec key = new SecretKeySpec(new byte[16], "AES");
+        byte[] block = new byte[16];
+        for (String mode : new String[] { "CBC", "ECB" }) {
+            Cipher encrypt = Cipher.getInstance("AES/" + mode + "/PKCS5Padding");
+            encrypt.init(Cipher.ENCRYPT_MODE, key);
+            byte[] ciphertext = encrypt.doFinal(block);
+            Cipher decrypt = converted
+                    ? (Cipher) loader.loadClass("com.github.catvod.spider.Synthetic")
+                            .getMethod("cipher", String.class).invoke(null, mode)
+                    : CipherCompat.getInstance("AES/" + mode + "/PKCS7Padding");
+            decrypt.init(Cipher.DECRYPT_MODE, key, encrypt.getParameters());
+            check("AES " + mode + " padding", ciphertext.length == 32
+                    && Arrays.equals(block, decrypt.doFinal(ciphertext)), "");
+            try {
+                decrypt.doFinal(new byte[3]);
+                check("invalid ciphertext rejected", false, mode);
+            } catch (IllegalBlockSizeException expected) {
+                check("invalid ciphertext rejected", true, mode);
+            }
+        }
+        try {
+            CipherCompat.getInstance("AES/CBC/UnknownPadding");
+            check("unknown padding rejected", false, "");
+        } catch (NoSuchAlgorithmException | NoSuchPaddingException expected) {
+            check("unknown padding rejected", true, "");
+        }
     }
 
     public static void main(String[] args) throws Exception {
@@ -116,6 +152,7 @@ public class TestMain {
         Map<?, ?> loaders = (Map<?, ?>) registry.get(null);
         String jarPath = new File(jarToLoad).getCanonicalPath();
         ClassLoader loader = (ClassLoader) loaders.get(jarPath);
+        checkCipher(loader, convertedJar != null);
         String sibling = SpiderHost.createSpider(jarToLoad, payload);
         check("share loader", loader != null && loader == loaders.get(jarPath), "");
         SpiderHost.destroySpider(sibling, "");
