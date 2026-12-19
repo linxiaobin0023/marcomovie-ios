@@ -239,7 +239,7 @@ final class TorrentManager: NSObject, ObservableObject {
     }
 
     /// 边下边播：元数据到达且主视频文件已选定时返回本地 Range 播放 URL。
-    /// 未就绪返回 nil（UI 提示等待元数据/缓冲）。
+    /// 修复快照冻结 bug：闭包按区间实时查询 libtorrent 活跃分片位图，支持尾部 moov 原子与任意拖动。
     func streamingURL(for record: DownloadRecord) -> URL? {
         #if MM_BT_ENGINE
         guard let handle = handles[record.id] else { return nil }
@@ -248,37 +248,87 @@ final class TorrentManager: NSObject, ObservableObject {
         guard snapshot.hasMetadata,
               let file = mainVideoFile(in: snapshot, preferredIndex: record.fileIndex)
         else { return nil }
+        // 多文件种子优先把带宽集中到当前播放的视频文件，同时开启顺序 + 首尾片优先。
+        if snapshot.files.count > 1 {
+            handle.setAllFilesPriority(.lowPriority)
+            handle.setFilePriority(.topPriority, at: Int(file.index))
+        }
+        handle.setSequentialDownload(true)
+        handle.setFirstLastPriorityDownload(true)
+
         let fileURL = DownloadManager.downloadsDirectory
             .appendingPathComponent(file.path)
-        let pieces = snapshot.pieces?.map { $0.boolValue } ?? []
         let begin = Int(file.begin_idx)
         let end = Int(file.end_idx)
         let fileSize = Int64(file.size)
-        let pieceLength = file.num_pieces > 0
-            ? Int64(ceil(Double(fileSize) / Double(max(1, end - begin + 1))))
-            : fileSize
+        let targetFileIndex = file.index
+
+        // 计算目标文件在整个种子字节流里的精确偏移与标准分片长度。
+        var fileByteOffset: Int64 = 0
+        for entry in snapshot.files {
+            if entry.index == targetFileIndex { break }
+            fileByteOffset += Int64(entry.size)
+        }
+        let totalPieces = snapshot.pieces?.count ?? 0
+        let pieceLength = Self.inferPieceLength(totalBytes: Int64(snapshot.total),
+                                                totalPieces: totalPieces,
+                                                fallbackFileSize: fileSize,
+                                                filePieceCount: max(1, end - begin + 1))
+        let snapshotLock = NSLock()
+        var lastRefresh = Date()
+
         return TorrentStreamServer.shared.register(
             token: record.infoHash ?? record.id.uuidString,
             target: .init(
                 fileURL: fileURL,
                 fileSize: fileSize,
                 contentType: Self.contentType(for: file.path),
-                availableBytes: {
-                    // 连续可用水位：从文件首片起连续已下载的片数 × 片长。
-                    guard !pieces.isEmpty else {
-                        return Int64(file.downloaded)
+                isRangeAvailable: { [weak handle] start, endInclusive in
+                    guard let handle else { return false }
+                    // 节流刷新快照（最多 ~10Hz），确保边下边播能实时看到新落盘的分片。
+                    snapshotLock.withLock {
+                        let now = Date()
+                        if now.timeIntervalSince(lastRefresh) >= 0.1 {
+                            lastRefresh = now
+                            handle.updateSnapshot()
+                        }
                     }
-                    var count = 0
-                    var index = begin
-                    while index <= end, index < pieces.count, pieces[index] {
-                        count += 1
-                        index += 1
+                    let live = handle.snapshot
+                    if live.isFinished || live.isSeed { return true }
+                    guard let livePieces = live.pieces, !livePieces.isEmpty else {
+                        if let liveFile = live.files.first(where: { $0.index == targetFileIndex }) {
+                            return Int64(liveFile.downloaded) > endInclusive
+                        }
+                        return false
                     }
-                    return min(fileSize, Int64(count) * pieceLength)
+                    guard pieceLength > 0 else { return false }
+                    let firstPiece = max(begin, min(end, Int((fileByteOffset + start) / pieceLength)))
+                    let lastPiece = max(begin, min(end, Int((fileByteOffset + endInclusive) / pieceLength)))
+                    guard firstPiece <= lastPiece, lastPiece < livePieces.count else { return false }
+                    for idx in firstPiece...lastPiece {
+                        if !livePieces[idx].boolValue { return false }
+                    }
+                    return true
                 }))
         #else
         return nil
         #endif
+    }
+
+    /// 推断标准 BT 分片大小（通常为 2 的幂且 >= 16KiB），确保任意偏移→分片映射精确。
+    static func inferPieceLength(totalBytes: Int64, totalPieces: Int,
+                                 fallbackFileSize: Int64, filePieceCount: Int) -> Int64 {
+        if totalPieces > 1, totalBytes > 0 {
+            var p: Int64 = 16 * 1024
+            while p <= 64 * 1024 * 1024 {
+                if Int64(totalPieces - 1) * p < totalBytes && totalBytes <= Int64(totalPieces) * p {
+                    return p
+                }
+                p <<= 1
+            }
+            return (totalBytes + Int64(totalPieces) - 1) / Int64(totalPieces)
+        }
+        return max(1, (fallbackFileSize + Int64(filePieceCount) - 1) / Int64(filePieceCount))
     }
 
     static func contentType(for path: String) -> String {
@@ -408,6 +458,7 @@ final class TorrentManager: NSObject, ObservableObject {
             pollTimer?.invalidate()
             pollTimer = nil
         }
+        TorrentStreamServer.shared.notifyDataAvailable()
         refreshKeepAlive()
     }
 
@@ -472,7 +523,8 @@ extension TorrentManager: SessionDelegate {
 
     func torrentManager(_ manager: Session,
                         didReceiveUpdateForTorrent torrent: TorrentHandle) {
-        // 进度由 1 秒轮询统一回写，此处不做事避免高频刷新。
+        // 立刻唤醒正在等分片落盘的边下边播连接（消除 250ms 盲轮询延迟）。
+        TorrentStreamServer.shared.notifyDataAvailable()
     }
 
     func torrentManager(_ manager: Session, didErrorOccur error: Error) {

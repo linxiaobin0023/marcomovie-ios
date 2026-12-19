@@ -23,6 +23,7 @@ struct SearchView: View {
     @State private var loadMoreFailed = false
     @State private var aggregatePage = 1
     @State private var aggregateHasMore = false
+    @State private var activeSearchTask: Task<Void, Never>? = nil
 
     private struct SearchGroup: Identifiable {
         let source: SourceConfig
@@ -69,15 +70,17 @@ struct SearchView: View {
             .mmAnimation(MMDesign.Motion.fade, value: isLoading)
             .mmAnimation(MMDesign.Motion.spring, value: hasSearched)
             .mmAnimation(MMDesign.Motion.spring, value: results.isEmpty)
-            .mmAnimation(MMDesign.Motion.spring, value: groups.count)
             .task {
                 if keyword.isEmpty, !initialKeyword.isEmpty {
                     keyword = initialKeyword
-                    await search()
+                    triggerSearch()
                 }
             }
             .onSubmit(of: .search) {
-                Task { await search() }
+                triggerSearch()
+            }
+            .onDisappear {
+                activeSearchTask?.cancel()
             }
             .alert("出错了", isPresented: errorBinding) {
                 Button("好", role: .cancel) { errorMessage = nil }
@@ -96,7 +99,7 @@ struct SearchView: View {
                 .font(.system(size: 15))
                 .foregroundColor(MMDesign.textPrimary)
                 .submitLabel(.search)
-                .onSubmit { Task { await search() } }
+                .onSubmit { triggerSearch() }
             if !keyword.isEmpty {
                 Button { keyword = "" } label: {
                     Image(systemName: "xmark.circle.fill")
@@ -232,7 +235,7 @@ struct SearchView: View {
                            systemImage: "film")
         } else {
             ScrollView {
-                VStack(alignment: .leading, spacing: Theme.spacingL) {
+                LazyVStack(alignment: .leading, spacing: Theme.spacingL) {
                     if isLoading {
                         HStack(spacing: Theme.spacingS) {
                             ProgressView()
@@ -266,7 +269,7 @@ struct SearchView: View {
                 }
                 .padding(.vertical, Theme.spacingM)
             }
-            .refreshable { await search() }
+            .refreshable { await search(forceRefresh: true) }
         }
     }
 
@@ -275,11 +278,16 @@ struct SearchView: View {
                 set: { if !$0 { errorMessage = nil } })
     }
 
-    private func search() async {
+    private func triggerSearch(forceRefresh: Bool = false) {
+        activeSearchTask?.cancel()
+        activeSearchTask = Task { await search(forceRefresh: forceRefresh) }
+    }
+
+    private func search(forceRefresh: Bool = false) async {
         let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         if scope == 1 {
-            await aggregateSearch(keyword: trimmed)
+            await aggregateSearch(keyword: trimmed, forceRefresh: forceRefresh)
         } else {
             await singleSearch(keyword: trimmed)
         }
@@ -289,27 +297,59 @@ struct SearchView: View {
         guard let source = store.currentSource else { return }
         isLoading = true
         defer { isLoading = false }
+        let start = CFAbsoluteTimeGetCurrent()
         do {
-            let engine = EngineRegistry.shared.engine(for: source)
-            results = try await engine.search(config: source, keyword: trimmed, page: 1)
+            let items = try await Self.searchWithTimeout(source: source, keyword: trimmed, page: 1, timeoutSeconds: 10)
+            guard !Task.isCancelled else { return }
+            let elapsed = (CFAbsoluteTimeGetCurrent() - start) * 1000
+            SourceHealthTracker.shared.record(sourceId: source.id, elapsedMs: elapsed, succeeded: !items.isEmpty)
+            results = Self.dedupe(items)
             page = 1
             hasMore = !results.isEmpty
             hasSearched = true
-            AppLogger.shared.log("SEARCH", "源 \(source.name) 搜索「\(trimmed)」: \(results.count) 条")
+            AppLogger.shared.log("SEARCH", "源 \(source.name) 搜索「\(trimmed)」: \(results.count) 条 \(Int(elapsed))ms")
         } catch {
+            guard !Task.isCancelled else { return }
+            SourceHealthTracker.shared.record(sourceId: source.id, elapsedMs: (CFAbsoluteTimeGetCurrent() - start) * 1000, succeeded: false)
             AppLogger.shared.log("SEARCH", "搜索「\(trimmed)」失败: \(error.localizedDescription)")
             errorMessage = error.localizedDescription
         }
     }
 
-    /// 聚合搜索：全部可搜源并发（单源 15 秒超时），谁先回来谁先展示；
-    /// 失败/超时只计数不弹窗。结果按源顺序稳定排列。
-    private func aggregateSearch(keyword trimmed: String) async {
-        let sources = searchableSources
-        guard !sources.isEmpty else {
+    /// 聚合搜索（智能分层竞速 + 并发闸门 + 可真退出硬超时 + 180ms 批量合入 UI）：
+    /// 1. 按 SourceHealthTracker 历史延迟与引擎速度排序，快源优先调度，首批结果百毫秒级出屏；
+    /// 2. 滑动窗口总并发上限 8（CSP 串行不挤爆线程、避免耗尽 GCD 64 线程池）；
+    /// 3. 单源 8 秒真正可退出的硬超时（不再被不可取消的底层任务拖到 30s）。
+    private func aggregateSearch(keyword trimmed: String, forceRefresh: Bool = false) async {
+        let rawSources = searchableSources
+        guard !rawSources.isEmpty else {
             errorMessage = "没有可搜索的源（引擎待接入的源不参与聚合搜索）。"
             return
         }
+        // 按历史响应速度 + 引擎类型分层排序，确保最快出首批结果。
+        let ordered = rawSources.enumerated().sorted { a, b in
+            SourceHealthTracker.shared.searchPriorityScore(for: a.element)
+                < SourceHealthTracker.shared.searchPriorityScore(for: b.element)
+        }
+
+        let cacheKey = "agg#\(trimmed.lowercased())#\(rawSources.count)"
+        if !forceRefresh,
+           case .fresh(let cached) = LocalCache.shared.lookup(namespace: "search", key: cacheKey, as: [CachedSearchGroup].self, readDisk: false) {
+            let restored = cached.compactMap { entry -> SearchGroup? in
+                guard let src = store.source(byId: entry.sourceId), !entry.items.isEmpty else { return nil }
+                return SearchGroup(source: src, items: entry.items)
+            }
+            if !restored.isEmpty {
+                hasSearched = true
+                groups = restored
+                aggregatePage = 1
+                aggregateHasMore = true
+                failedSourceCount = 0
+                isLoading = false
+                return
+            }
+        }
+
         isLoading = true
         hasSearched = true
         groups = []
@@ -319,33 +359,79 @@ struct SearchView: View {
         loadMoreFailed = false
         defer { isLoading = false }
 
+        let maxConcurrent = 8
+        var collected: [(Int, SearchGroup)] = []
+        var failures = 0
+        var lastFlush = CFAbsoluteTimeGetCurrent()
+        var pendingUIUpdate = false
+
         await withTaskGroup(of: (Int, SearchGroup?, Bool).self) { group in
-            for (index, source) in sources.enumerated() {
-                group.addTask {
-                    do {
-                        let items = try await Self.searchWithTimeout(source: source, keyword: trimmed)
-                        let deduped = Self.dedupe(items)
-                        return (index, deduped.isEmpty ? nil : SearchGroup(source: source, items: deduped), false)
-                    } catch {
-                        return (index, nil, true)
+            var nextIdx = 0
+            func enqueueNext() {
+                while nextIdx < ordered.count {
+                    let (origIndex, source) = ordered[nextIdx]
+                    nextIdx += 1
+                    group.addTask {
+                        if Task.isCancelled { return (origIndex, nil, false) }
+                        let t0 = CFAbsoluteTimeGetCurrent()
+                        do {
+                            let items = try await Self.searchWithTimeout(source: source, keyword: trimmed, page: 1, timeoutSeconds: 8)
+                            let elapsed = (CFAbsoluteTimeGetCurrent() - t0) * 1000
+                            let deduped = Self.dedupe(items)
+                            SourceHealthTracker.shared.record(sourceId: source.id, elapsedMs: elapsed, succeeded: !deduped.isEmpty)
+                            return (origIndex, deduped.isEmpty ? nil : SearchGroup(source: source, items: deduped), false)
+                        } catch {
+                            let elapsed = (CFAbsoluteTimeGetCurrent() - t0) * 1000
+                            SourceHealthTracker.shared.record(sourceId: source.id, elapsedMs: elapsed, succeeded: false)
+                            return (origIndex, nil, true)
+                        }
                     }
+                    break
                 }
             }
-            var collected: [(Int, SearchGroup)] = []
-            var failures = 0
+
+            for _ in 0..<min(maxConcurrent, ordered.count) {
+                enqueueNext()
+            }
+
             for await (index, result, failed) in group {
+                if Task.isCancelled {
+                    group.cancelAll()
+                    break
+                }
                 if let result {
                     collected.append((index, result))
-                    groups = collected.sorted { $0.0 < $1.0 }.map { $0.1 }
+                    pendingUIUpdate = true
                 } else if failed {
                     failures += 1
-                    failedSourceCount = failures
                 }
+                let now = CFAbsoluteTimeGetCurrent()
+                // 首批立即出屏，后续每 180ms 批量刷新一次，杜绝高频整页重排。
+                if pendingUIUpdate && (collected.count == 1 || now - lastFlush >= 0.18) {
+                    groups = collected.map { $0.1 }
+                    failedSourceCount = failures
+                    lastFlush = now
+                    pendingUIUpdate = false
+                }
+                enqueueNext()
             }
         }
+
+        guard !Task.isCancelled else { return }
+        groups = collected.map { $0.1 }
+        failedSourceCount = failures
         aggregateHasMore = !groups.isEmpty
+        if !groups.isEmpty {
+            let cachedPayload = groups.map { CachedSearchGroup(sourceId: $0.source.id, items: $0.items) }
+            LocalCache.shared.store(cachedPayload, namespace: "search", key: cacheKey, ttl: 300, staleTTL: 300, persistToDisk: false)
+        }
         let total = groups.reduce(0) { $0 + $1.items.count }
-        AppLogger.shared.log("SEARCH", "聚合搜索「\(trimmed)」: \(sources.count) 源, 命中 \(groups.count) 源共 \(total) 条, 失败/无结果 \(failedSourceCount)")
+        AppLogger.shared.log("SEARCH", "聚合搜索「\(trimmed)」: \(rawSources.count) 源, 命中 \(groups.count) 源共 \(total) 条, 失败/无结果 \(failedSourceCount)")
+    }
+
+    private struct CachedSearchGroup: Codable {
+        let sourceId: UUID
+        let items: [MediaItem]
     }
 
     private static func dedupe(_ items: [MediaItem]) -> [MediaItem] {
@@ -353,22 +439,79 @@ struct SearchView: View {
         return items.filter { seen.insert($0.id).inserted }
     }
 
-    /// 单源搜索 15 秒超时：慢源不拖住聚合结果。
-    private static func searchWithTimeout(source: SourceConfig, keyword: String) async throws -> [MediaItem] {
-        try await withThrowingTaskGroup(of: [MediaItem].self) { group in
-            group.addTask {
-                try await EngineRegistry.shared.engine(for: source)
-                    .search(config: source, keyword: keyword, page: 1)
+    /// 真正可立即退出的单源搜索超时：不依赖底层 continuation 是否配合取消，
+    /// 超时或父 Task 取消时立刻释放调用方并向底层任务发送 cancel()。
+    private static func searchWithTimeout(source: SourceConfig,
+                                          keyword: String,
+                                          page: Int = 1,
+                                          timeoutSeconds: TimeInterval = 8) async throws -> [MediaItem] {
+        let stateLock = NSLock()
+        var resumed = false
+        var continuationRef: CheckedContinuation<[MediaItem], Error>?
+
+        let workTask = Task.detached(priority: .userInitiated) {
+            try await EngineRegistry.shared.engine(for: source)
+                .search(config: source, keyword: keyword, page: page)
+        }
+        let timerTask = Task.detached(priority: .utility) {
+            try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            workTask.cancel()
+            stateLock.lock()
+            let shouldResume = !resumed
+            resumed = true
+            let cont = continuationRef
+            continuationRef = nil
+            stateLock.unlock()
+            if shouldResume {
+                cont?.resume(throwing: EngineError.network("搜索超时"))
             }
-            group.addTask {
-                try await Task.sleep(nanoseconds: 15_000_000_000)
-                throw EngineError.network("搜索超时")
+        }
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                stateLock.lock()
+                if resumed {
+                    stateLock.unlock()
+                    cont.resume(throwing: EngineError.network("搜索超时"))
+                    return
+                }
+                continuationRef = cont
+                stateLock.unlock()
+
+                Task.detached(priority: .userInitiated) {
+                    do {
+                        let value = try await workTask.value
+                        timerTask.cancel()
+                        stateLock.lock()
+                        let shouldResume = !resumed
+                        resumed = true
+                        let c = continuationRef
+                        continuationRef = nil
+                        stateLock.unlock()
+                        if shouldResume { c?.resume(returning: value) }
+                    } catch {
+                        timerTask.cancel()
+                        stateLock.lock()
+                        let shouldResume = !resumed
+                        resumed = true
+                        let c = continuationRef
+                        continuationRef = nil
+                        stateLock.unlock()
+                        if shouldResume { c?.resume(throwing: error) }
+                    }
+                }
             }
-            defer { group.cancelAll() }
-            guard let first = try await group.next() else {
-                throw EngineError.network("搜索无响应")
-            }
-            return first
+        } onCancel: {
+            workTask.cancel()
+            timerTask.cancel()
+            stateLock.lock()
+            let shouldResume = !resumed
+            resumed = true
+            let c = continuationRef
+            continuationRef = nil
+            stateLock.unlock()
+            if shouldResume { c?.resume(throwing: CancellationError()) }
         }
     }
 
@@ -418,18 +561,24 @@ struct SearchView: View {
         var anyFresh = false
         var anyError = false
         await withTaskGroup(of: (UUID, [MediaItem], Bool).self) { group in
-            for g in current {
+            var idx = 0
+            let limit = 6
+            func enqueue() {
+                guard idx < current.count else { return }
+                let g = current[idx]
+                idx += 1
                 group.addTask {
                     do {
-                        let items = try await EngineRegistry.shared.engine(for: g.source)
-                            .search(config: g.source, keyword: trimmed, page: nextPage)
+                        let items = try await Self.searchWithTimeout(source: g.source, keyword: trimmed, page: nextPage, timeoutSeconds: 10)
                         return (g.source.id, items, false)
                     } catch {
                         return (g.source.id, [], true)
                     }
                 }
             }
+            for _ in 0..<min(limit, current.count) { enqueue() }
             for await (sourceId, fetched, failed) in group {
+                enqueue()
                 if failed { anyError = true; continue }
                 guard let idx = groups.firstIndex(where: { $0.source.id == sourceId }) else { continue }
                 let existing = Set(groups[idx].items.map { $0.id })

@@ -36,43 +36,59 @@ final class PythonRuntime {
         }
         let payloadB64 = payloadData.base64EncodedString()
         let outPath = NSTemporaryDirectory() + "mm-py-\(UUID().uuidString).json"
+        let pending = PendingCall()
 
-        return try await withCheckedThrowingContinuation { continuation in
-            let pending = PendingCall(continuation)
-            queue.async { [weak self] in
-                guard let self else { return }
-                do {
-                    try self.ensureInitialized()
-                    let driver = Self.bootstrap
-                        + "\n_mm_run('\(payloadB64)', '\(outPath)')\n"
-                    let rc = driver.withCString { PyRun_SimpleString($0) }
-                    guard rc == 0, let data = FileManager.default.contents(atPath: outPath),
-                          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                        throw EngineError.parse("Python 运行时无返回 method=\(method) rc=\(rc)")
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                pending.attach(continuation)
+                if Task.isCancelled {
+                    pending.resume(throwing: CancellationError())
+                    return
+                }
+                let timeoutWork = DispatchWorkItem {
+                    pending.resume(throwing: EngineError.network(
+                        "Python 源 \(method) 调用超时（\(Int(timeout))s）"))
+                }
+                pending.setTimeoutWork(timeoutWork)
+                DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: timeoutWork)
+
+                queue.async { [weak self] in
+                    guard let self else {
+                        pending.resume(throwing: EngineError.parse("Python 运行时已释放"))
+                        return
                     }
-                    try? FileManager.default.removeItem(atPath: outPath)
-                    if obj["ok"] as? Bool == true {
-                        let result = obj["result"] ?? [String: Any]()
-                        if let string = result as? String {
-                            pending.resume(returning: string)
-                        } else {
-                            let json = try JSONSerialization.data(withJSONObject: result)
-                            pending.resume(returning: String(decoding: json, as: UTF8.self))
+                    // 已超时或调用方已取消：跳过排队中的 Python 执行，不占 GIL。
+                    if pending.isResolved { return }
+                    defer { try? FileManager.default.removeItem(atPath: outPath) }
+                    do {
+                        try self.ensureInitialized()
+                        let driver = "_mm_run('\(payloadB64)', '\(outPath)')\n"
+                        let rc = driver.withCString { PyRun_SimpleString($0) }
+                        guard rc == 0, let data = FileManager.default.contents(atPath: outPath),
+                              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                            throw EngineError.parse("Python 运行时无返回 method=\(method) rc=\(rc)")
                         }
-                    } else {
-                        let tb = (obj["error"] as? String) ?? "未知 Python 错误"
-                        AppLogger.shared.log("PY", "源脚本异常 method=\(method)\n\(tb)")
-                        let lastLine = tb.split(separator: "\n").last.map(String.init) ?? tb
-                        throw EngineError.parse("Python 源脚本异常：\(lastLine)")
+                        if obj["ok"] as? Bool == true {
+                            let result = obj["result"] ?? [String: Any]()
+                            if let string = result as? String {
+                                pending.resume(returning: string)
+                            } else {
+                                let json = try JSONSerialization.data(withJSONObject: result)
+                                pending.resume(returning: String(decoding: json, as: UTF8.self))
+                            }
+                        } else {
+                            let tb = (obj["error"] as? String) ?? "未知 Python 错误"
+                            AppLogger.shared.log("PY", "源脚本异常 method=\(method)\n\(tb)")
+                            let lastLine = tb.split(separator: "\n").last.map(String.init) ?? tb
+                            throw EngineError.parse("Python 源脚本异常：\(lastLine)")
+                        }
+                    } catch {
+                        pending.resume(throwing: error)
                     }
-                } catch {
-                    pending.resume(throwing: error)
                 }
             }
-            DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
-                pending.resume(throwing: EngineError.network(
-                    "Python 源 \(method) 调用超时（\(Int(timeout))s）"))
-            }
+        } onCancel: {
+            pending.resume(throwing: CancellationError())
         }
     }
 
@@ -89,25 +105,76 @@ final class PythonRuntime {
         }
         setenv("PYTHONHOME", pythonHome, 1)
         setenv("PYTHONPATH", pythonHome + "/lib/python3.11/site-packages", 1)
-        setenv("PYTHONDONTWRITEBYTECODE", "1", 1)  // bundle 只读，禁止写 .pyc
+        // 把 .pyc 缓存写到可写的 Caches 目录，加速冷启动模块导入（bundle 保持只读）。
+        if let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first {
+            let pycacheDir = caches.appendingPathComponent("BingTVPyCache", isDirectory: true)
+            try? FileManager.default.createDirectory(at: pycacheDir, withIntermediateDirectories: true)
+            unsetenv("PYTHONDONTWRITEBYTECODE")
+            setenv("PYTHONPYCACHEPREFIX", pycacheDir.path, 1)
+        } else {
+            setenv("PYTHONDONTWRITEBYTECODE", "1", 1)
+        }
         Py_Initialize()
         guard Py_IsInitialized() != 0 else {
             initError = "Py_Initialize 失败"
             throw EngineError.notImplemented(kind: .python, integrationPath: initError!)
         }
+        // bootstrap 只在解释器初始化时执行一次，保证 _mm_registry 与连接池跨调用持久复用！
+        let rc = Self.bootstrap.withCString { PyRun_SimpleString($0) }
+        guard rc == 0 else {
+            initError = "Python 宿主 bootstrap 初始化失败 rc=\(rc)"
+            throw EngineError.parse(initError!)
+        }
         initialized = true
-        AppLogger.shared.log("PY", "CPython 解释器已初始化 home=\(pythonHome)")
+        AppLogger.shared.log("PY", "CPython 解释器与宿主注册表已初始化 home=\(pythonHome)")
     }
 
-    /// 一次性 resume 守卫（超时与完成竞态）。
+    /// 一次性 resume 守卫（超时、取消与完成竞态，处理 onCancel 早于 attach 的边界）。
     private final class PendingCall {
         private var continuation: CheckedContinuation<String, Error>?
+        private var timeoutWork: DispatchWorkItem?
+        private var resolved = false
+        private var earlyError: Error?
         private let lock = NSLock()
-        init(_ continuation: CheckedContinuation<String, Error>) { self.continuation = continuation }
-        func resume(returning value: String) { take()?.resume(returning: value) }
-        func resume(throwing error: Error) { take()?.resume(throwing: error) }
-        private func take() -> CheckedContinuation<String, Error>? {
+
+        var isResolved: Bool {
             lock.lock(); defer { lock.unlock() }
+            return resolved
+        }
+
+        func attach(_ continuation: CheckedContinuation<String, Error>) {
+            var immediate: Error?
+            lock.lock()
+            if resolved {
+                immediate = earlyError ?? CancellationError()
+            } else {
+                self.continuation = continuation
+            }
+            lock.unlock()
+            if let immediate {
+                continuation.resume(throwing: immediate)
+            }
+        }
+
+        func setTimeoutWork(_ work: DispatchWorkItem) {
+            lock.lock(); defer { lock.unlock() }
+            if resolved {
+                work.cancel()
+            } else {
+                timeoutWork = work
+            }
+        }
+
+        func resume(returning value: String) { take(error: nil)?.resume(returning: value) }
+        func resume(throwing error: Error) { take(error: error)?.resume(throwing: error) }
+        private func take(error: Error?) -> CheckedContinuation<String, Error>? {
+            lock.lock(); defer { lock.unlock() }
+            if !resolved {
+                resolved = true
+                earlyError = error
+            }
+            timeoutWork?.cancel()
+            timeoutWork = nil
             let c = continuation; continuation = nil; return c
         }
     }
@@ -139,12 +206,22 @@ class _BaseSpider:
     def delCache(self, key): self._cache.pop(key, None)
     def log(self, msg): print("[pyspider]", msg, flush=True)
     def getProxyUrl(self): return ""
+    _session = None
+    def _get_session(self):
+        s = self._session
+        if s is None:
+            import requests
+            from requests.adapters import HTTPAdapter
+            s = requests.Session()
+            adapter = HTTPAdapter(pool_connections=16, pool_maxsize=32)
+            s.mount("http://", adapter)
+            s.mount("https://", adapter)
+            self._session = s
+        return s
     def fetch(self, url, params=None, headers=None, timeout=15, **kw):
-        import requests
-        return requests.get(url, params=params, headers=headers, timeout=timeout, **kw)
+        return self._get_session().get(url, params=params, headers=headers, timeout=timeout, **kw)
     def post(self, url, data=None, headers=None, timeout=15, **kw):
-        import requests
-        return requests.post(url, data=data, headers=headers, timeout=timeout, **kw)
+        return self._get_session().post(url, data=data, headers=headers, timeout=timeout, **kw)
     def html(self, url, headers=None, timeout=15):
         return self.fetch(url, headers=headers, timeout=timeout).text
 
@@ -350,10 +427,22 @@ except Exception:
     sys.modules["Crypto.Cipher.PKCS1_v1_5"] = _pkcs
 
 
-_mm_registry = {}
+if "_mm_registry" not in globals():
+    _mm_registry = {}
 
 def _mm_load(key, path, ext):
-    if key in _mm_registry: return
+    if key in _mm_registry:
+        # 刷新 LRU 位置，保持热源不被驱逐
+        sp = _mm_registry.pop(key)
+        _mm_registry[key] = sp
+        return
+    if len(_mm_registry) >= 24:
+        old_key = next(iter(_mm_registry))
+        old_sp = _mm_registry.pop(old_key, None)
+        try:
+            if old_sp is not None: old_sp.destroy()
+        except Exception:
+            pass
     name = "mm_spider_" + key
     spec = importlib.util.spec_from_file_location(name, path)
     mod = importlib.util.module_from_spec(spec)

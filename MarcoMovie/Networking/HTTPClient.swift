@@ -41,9 +41,15 @@ final class HTTPClient {
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 30
         config.timeoutIntervalForResource = 60
+        config.httpMaximumConnectionsPerHost = 12
         config.httpCookieStorage = HTTPCookieStorage.shared
         config.httpCookieAcceptPolicy = .always
         config.httpShouldSetCookies = true
+        let cacheDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("BingTVHTTP", isDirectory: true)
+        config.urlCache = URLCache(memoryCapacity: 16 * 1024 * 1024,
+                                   diskCapacity: 48 * 1024 * 1024,
+                                   directory: cacheDir)
         session = URLSession(configuration: config)
     }
 

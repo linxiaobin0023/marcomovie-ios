@@ -232,20 +232,33 @@ enum CloudService {
         }
     }
 
-    static func playURL(account: CloudAccount, item: CloudItem)
+    static func playURL(account: CloudAccount, item: CloudItem, bypassCache: Bool = false)
         async throws -> (result: PlayResult, updatedSecrets: [String: String]?) {
+        let shouldCache = account.kind != .emby && account.kind != .jellyfin
+        let cacheKey = "\(account.id.uuidString)::\(item.id)::\(item.playKey)"
+        if shouldCache && !bypassCache,
+           case .fresh(let cached) = LocalCache.shared.lookup(
+               namespace: "cloud-play", key: cacheKey, as: PlayResult.self, readDisk: false) {
+            return (cached, nil)
+        }
+        let resolved: (result: PlayResult, updatedSecrets: [String: String]?)
         switch account.kind {
         case .emby, .jellyfin, .alist:
-            return (try await MediaServerClient.playURL(account: account, item: item), nil)
+            resolved = (try await MediaServerClient.playURL(account: account, item: item), nil)
         case .aliyun:
-            return try await AliyunPan.playURL(account: account, item: item)
+            resolved = try await AliyunPan.playURL(account: account, item: item)
         case .baidu:
-            return (try await BaiduPan.playURL(account: account, item: item), nil)
+            resolved = (try await BaiduPan.playURL(account: account, item: item), nil)
         case .quark:
-            return (try await QuarkPan.playURL(account: account, item: item), nil)
+            resolved = (try await QuarkPan.playURL(account: account, item: item), nil)
         case .pan115:
-            return (try await Pan115.playURL(account: account, item: item), nil)
+            resolved = (try await Pan115.playURL(account: account, item: item), nil)
         }
+        if shouldCache {
+            LocalCache.shared.store(resolved.result, namespace: "cloud-play", key: cacheKey,
+                                    ttl: 240, staleTTL: 240, persistToDisk: false)
+        }
+        return resolved
     }
 
     static func startQRLogin(kind: CloudProviderKind) async throws -> QRLoginSession {

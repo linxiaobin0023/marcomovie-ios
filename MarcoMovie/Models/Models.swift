@@ -36,6 +36,8 @@ struct SourceConfig: Identifiable, Codable, Equatable {
     var ext: String?
     /// CSP JAR 地址（kind == .cspJar 时使用）。
     var jar: String?
+    /// 订阅 spider/jar 附带的 `;md5;<hash>` 校验值（命中本地缓存时可跳过整包重新下载）。
+    var jarMD5: String?
     /// 该源请求时附加的自定义请求头。
     var headers: [String: String]
     var enabled: Bool
@@ -62,6 +64,7 @@ struct SourceConfig: Identifiable, Codable, Equatable {
          api: String,
          ext: String? = nil,
          jar: String? = nil,
+         jarMD5: String? = nil,
          headers: [String: String] = [:],
          enabled: Bool = true,
          order: Int = 0,
@@ -78,6 +81,7 @@ struct SourceConfig: Identifiable, Codable, Equatable {
         self.api = api
         self.ext = ext
         self.jar = jar
+        self.jarMD5 = jarMD5
         self.headers = headers
         self.enabled = enabled
         self.order = order
@@ -462,30 +466,34 @@ struct AppSettings: Codable, Equatable {
         try container.encode(preferMPVPlayer, forKey: .preferMPVPlayer)
         try container.encode(webdavURL, forKey: .webdavURL)
         try container.encode(webdavUsername, forKey: .webdavUsername)
-        try container.encode(SecretVault.encrypt(webdavPassword), forKey: .webdavPassword)
-        try container.encode(SecretVault.encrypt(tmdbAPIKey), forKey: .tmdbAPIKey)
+        try container.encode(SecretVault.encryptCached(webdavPassword), forKey: .webdavPassword)
+        try container.encode(SecretVault.encryptCached(tmdbAPIKey), forKey: .tmdbAPIKey)
         try container.encode(hasCompletedOnboarding, forKey: .hasCompletedOnboarding)
         try container.encode(dandanplayAppId, forKey: .dandanplayAppId)
-        try container.encode(SecretVault.encrypt(dandanplayAppSecret), forKey: .dandanplayAppSecret)
-        try container.encode(SecretVault.encrypt(assrtToken), forKey: .assrtToken)
-        try container.encode(SecretVault.encrypt(openSubtitlesApiKey), forKey: .openSubtitlesApiKey)
+        try container.encode(SecretVault.encryptCached(dandanplayAppSecret), forKey: .dandanplayAppSecret)
+        try container.encode(SecretVault.encryptCached(assrtToken), forKey: .assrtToken)
+        try container.encode(SecretVault.encryptCached(openSubtitlesApiKey), forKey: .openSubtitlesApiKey)
         try container.encode(openSubtitlesUsername, forKey: .openSubtitlesUsername)
-        try container.encode(SecretVault.encrypt(openSubtitlesPassword), forKey: .openSubtitlesPassword)
+        try container.encode(SecretVault.encryptCached(openSubtitlesPassword), forKey: .openSubtitlesPassword)
         try container.encode(aiBaseURL, forKey: .aiBaseURL)
-        try container.encode(SecretVault.encrypt(aiAPIKey), forKey: .aiAPIKey)
+        try container.encode(SecretVault.encryptCached(aiAPIKey), forKey: .aiAPIKey)
         try container.encode(aiModel, forKey: .aiModel)
         try container.encode(appearanceMode, forKey: .appearanceMode)
     }
+
+    private static let plaintextSecretRegexes: [NSRegularExpression] = {
+        ["webdavPassword", "tmdbAPIKey", "dandanplayAppSecret", "assrtToken",
+         "openSubtitlesApiKey", "openSubtitlesPassword", "aiAPIKey"].compactMap {
+            try? NSRegularExpression(pattern: "\"\($0)\"\\s*:\\s*\"([^\"]+)\"")
+        }
+    }()
 
     /// 落盘形态是否含旧明文敏感字段（需迁移重存）。由原始 JSON 文本检测，
     /// 因为内存中已是解密后的明文，无法从 settings 本身判断。
     static func storedJSONHasPlaintextSecrets(_ data: Data) -> Bool {
         guard let text = String(data: data, encoding: .utf8) else { return false }
-        for field in ["webdavPassword", "tmdbAPIKey", "dandanplayAppSecret", "assrtToken", "openSubtitlesApiKey", "openSubtitlesPassword", "aiAPIKey"] {
-            // 匹配 "field" : "value" 且 value 非空、非 enc:v1: 前缀
-            let pattern = "\"\(field)\"\\s*:\\s*\"([^\"]+)\""
-            guard let regex = try? NSRegularExpression(pattern: pattern) else { continue }
-            let range = NSRange(text.startIndex..., in: text)
+        let range = NSRange(text.startIndex..., in: text)
+        for regex in plaintextSecretRegexes {
             for match in regex.matches(in: text, range: range) {
                 if let r = Range(match.range(at: 1), in: text) {
                     let value = String(text[r])

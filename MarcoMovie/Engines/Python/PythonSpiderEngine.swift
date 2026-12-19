@@ -23,9 +23,18 @@ import CryptoKit
 final class PythonSpiderEngine: SourceEngine {
     let kind: SourceKind = .python
 
+    private struct ScriptMeta {
+        let path: String
+        let contentHash: String
+        let mtime: Date?
+        let cachedAt: Date
+    }
+
     private let callTimeout: TimeInterval
     private let cacheDirectory: URL
     private let cacheTTL: TimeInterval = 6 * 3600
+    private var scriptMetaCache: [String: ScriptMeta] = [:]
+    private let metaLock = NSLock()
 
     init(callTimeout: TimeInterval = 30) {
         self.callTimeout = callTimeout
@@ -89,13 +98,40 @@ final class PythonSpiderEngine: SourceEngine {
     // MARK: 脚本获取与调用
 
     private func call(config: SourceConfig, method: String, args: [Any]) async throws -> String {
-        let scriptPath = try await localScriptPath(config: config)
-        // 注册键含脚本内容哈希：脚本更新后自动重建 Spider 实例。
-        let content = FileManager.default.contents(atPath: scriptPath) ?? Data()
-        let key = Self.md5Hex(String(decoding: content, as: UTF8.self) + "|" + (config.ext ?? ""))
+        let meta = try await resolveScriptMeta(config: config)
+        let ext = config.ext ?? ""
+        let key = ext.isEmpty ? meta.contentHash : Self.md5Hex(meta.contentHash + "|" + ext)
         return try await PythonRuntime.shared.call(
-            key: key, scriptPath: scriptPath, ext: config.ext ?? "",
+            key: key, scriptPath: meta.path, ext: ext,
             method: method, args: args, timeout: callTimeout)
+    }
+
+    /// 内存缓存 (api -> path + contentHash)，热路径 O(1) 命中，不再每次调用读盘算 MD5。
+    private func resolveScriptMeta(config: SourceConfig) async throws -> ScriptMeta {
+        let api = config.api.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isRemote = api.hasPrefix("http://") || api.hasPrefix("https://")
+        let cached = metaLock.withLock { scriptMetaCache[api] }
+
+        if let cached {
+            if isRemote {
+                if Date().timeIntervalSince(cached.cachedAt) < cacheTTL {
+                    return cached
+                }
+            } else {
+                let mtime = (try? FileManager.default.attributesOfItem(atPath: cached.path)[.modificationDate] as? Date)
+                if mtime == cached.mtime {
+                    return cached
+                }
+            }
+        }
+
+        let scriptPath = try await localScriptPath(config: config)
+        let content = FileManager.default.contents(atPath: scriptPath) ?? Data()
+        let contentHash = Self.md5Hex(data: content)
+        let mtime = (try? FileManager.default.attributesOfItem(atPath: scriptPath)[.modificationDate] as? Date)
+        let meta = ScriptMeta(path: scriptPath, contentHash: contentHash, mtime: mtime, cachedAt: Date())
+        metaLock.withLock { scriptMetaCache[api] = meta }
+        return meta
     }
 
     /// api 为 http(s) .py 地址时下载到沙盒缓存（TTL 6h，刷新失败用旧缓存，
@@ -139,7 +175,11 @@ final class PythonSpiderEngine: SourceEngine {
     }
 
     static func md5Hex(_ text: String) -> String {
-        Insecure.MD5.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
+        md5Hex(data: Data(text.utf8))
+    }
+
+    static func md5Hex(data: Data) -> String {
+        Insecure.MD5.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 }
 #endif

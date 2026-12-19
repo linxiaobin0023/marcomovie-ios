@@ -1,14 +1,146 @@
+import ImageIO
 import SwiftUI
 import UIKit
 
+// MARK: - 专业零依赖图片管道（独立大连接池 + 180MB 磁盘缓存 + 请求去重 + 后台降采样解码）
+
+/// 海报内存缓存（带像素成本上限与系统内存警告自动回收）。
+final class PosterImageCache {
+    static let shared = PosterImageCache()
+    private let cache = NSCache<NSString, UIImage>()
+
+    private init() {
+        cache.countLimit = 240
+        cache.totalCostLimit = 64 * 1024 * 1024 // 64 MB 解码后像素上限
+    }
+
+    func image(for url: URL, maxPixel: Int = 480) -> UIImage? {
+        cache.object(forKey: key(url: url, maxPixel: maxPixel))
+            ?? (maxPixel <= 480 ? cache.object(forKey: key(url: url, maxPixel: 960)) : nil)
+    }
+
+    func store(_ image: UIImage, for url: URL, maxPixel: Int = 480) {
+        let cost = Int(image.size.width * image.scale * image.size.height * image.scale * 4)
+        cache.setObject(image, forKey: key(url: url, maxPixel: maxPixel), cost: max(cost, 1))
+    }
+
+    private func key(url: URL, maxPixel: Int) -> NSString {
+        "\(maxPixel)|\(url.absoluteString)" as NSString
+    }
+}
+
+/// 独立海报网络与解码管线：
+/// - 独立 URLSession（12 并发/域 + 180MB 磁盘 URLCache），不被豆瓣/引擎请求阻塞；
+/// - in-flight 并发合并，详情页多集复用同海报只下一次；
+/// - ImageIO 后台按目标尺寸降采样 + `preparingForDisplay()` 后台解码，主线程零解码掉帧。
+final class PosterImageLoader {
+    static let shared = PosterImageLoader()
+
+    private let session: URLSession
+    private let lock = NSLock()
+    private var inFlight: [String: Task<UIImage?, Never>] = [:]
+
+    private init() {
+        let config = URLSessionConfiguration.default
+        config.httpMaximumConnectionsPerHost = 12
+        config.timeoutIntervalForRequest = 10
+        config.timeoutIntervalForResource = 20
+        config.requestCachePolicy = .returnCacheDataElseLoad
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
+        let diskDir = caches.appendingPathComponent("BingTVPosterCache", isDirectory: true)
+        config.urlCache = URLCache(
+            memoryCapacity: 32 * 1024 * 1024,
+            diskCapacity: 180 * 1024 * 1024,
+            directory: diskDir
+        )
+        session = URLSession(configuration: config)
+    }
+
+    func load(url: URL, maxPixel: Int = 480) async -> UIImage? {
+        if let hit = PosterImageCache.shared.image(for: url, maxPixel: maxPixel) {
+            return hit
+        }
+        let key = "\(maxPixel)|\(url.absoluteString)"
+        let sharedTask: Task<UIImage?, Never> = lock.withLock {
+            if let existing = inFlight[key] {
+                return existing
+            }
+            let task = Task.detached(priority: .userInitiated) { [session] () -> UIImage? in
+                var request = URLRequest(url: url)
+                request.timeoutInterval = 10
+                request.cachePolicy = .returnCacheDataElseLoad
+                if url.host?.contains("doubanio.com") == true {
+                    request.setValue("https://movie.douban.com/", forHTTPHeaderField: "Referer")
+                }
+                request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15",
+                                 forHTTPHeaderField: "User-Agent")
+                do {
+                    let (data, response) = try await session.data(for: request)
+                    if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                        return nil
+                    }
+                    guard let image = Self.decodeDownsampled(data: data, maxPixel: maxPixel) else {
+                        return nil
+                    }
+                    PosterImageCache.shared.store(image, for: url, maxPixel: maxPixel)
+                    return image
+                } catch {
+                    return nil
+                }
+            }
+            inFlight[key] = task
+            return task
+        }
+
+        let result = await sharedTask.value
+        lock.withLock {
+            if inFlight[key] == sharedTask {
+                inFlight[key] = nil
+            }
+        }
+        return result
+    }
+
+    /// 后台预取海报（不阻塞主流程）。
+    func prefetch(urls: [String?], maxPixel: Int = 480) {
+        for raw in urls {
+            guard let raw, !raw.isEmpty, let url = URL(string: raw) else { continue }
+            if PosterImageCache.shared.image(for: url, maxPixel: maxPixel) != nil { continue }
+            Task.detached(priority: .utility) {
+                _ = await PosterImageLoader.shared.load(url: url, maxPixel: maxPixel)
+            }
+        }
+    }
+
+    private static func decodeDownsampled(data: Data, maxPixel: Int) -> UIImage? {
+        let cfData = data as CFData
+        let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        if let source = CGImageSourceCreateWithData(cfData, sourceOptions as CFDictionary) {
+            let thumbOptions: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixel,
+            ]
+            if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary) {
+                let ui = UIImage(cgImage: cgImage)
+                return ui.preparingForDisplay() ?? ui
+            }
+        }
+        guard let fallback = UIImage(data: data) else { return nil }
+        return fallback.preparingForDisplay() ?? fallback
+    }
+}
+
 // MARK: - 海报图
 
-/// 海报图：AsyncImage 加载，固定 2:3 裁切；占位为深色渐变 + 图标，
-/// 贴近安卓版海报墙观感（无系统灰底）。
+/// 海报图：同步命中内存缓存零首帧闪烁 + 后台降采样解码 + 独立大磁盘缓存。
 struct PosterView: View {
     let urlString: String?
     var fillFrame: Bool = false
     var cornerRadius: CGFloat = MMDesign.Radius.poster
+    /// 最大解码像素边长（常规海报卡 480，Hero/详情头图可传 960）。
+    var maxPixel: Int = 480
     /// 海报图加载完成回调（缓存命中也回调），详情页据此提取主色做背景融合。
     var onImageLoaded: ((UIImage) -> Void)? = nil
 
@@ -20,23 +152,25 @@ struct PosterView: View {
     @State private var loadedImage: UIImage? = nil
     @State private var loadFailed = false
 
+    private var displayImage: UIImage? {
+        if let loadedImage { return loadedImage }
+        if let url { return PosterImageCache.shared.image(for: url, maxPixel: maxPixel) }
+        return nil
+    }
+
     var body: some View {
         Group {
-            if let loadedImage {
+            if let image = displayImage {
                 Color.clear
                     .overlay {
-                        Image(uiImage: loadedImage)
+                        Image(uiImage: image)
                             .resizable()
                             .scaledToFill()
                     }
             } else if loadFailed || url == nil {
                 placeholder
             } else {
-                ZStack {
-                    placeholderGradient
-                    ProgressView()
-                        .tint(MMDesign.textTertiary)
-                }
+                placeholderGradient
             }
         }
         .task(id: urlString) { await load() }
@@ -50,33 +184,24 @@ struct PosterView: View {
         )
     }
 
-    /// 自定义加载：豆瓣图床防盗链需 Referer，AsyncImage 无法带头。
     private func load() async {
-        guard let url else { return }
-        if let cached = PosterImageCache.shared.image(for: url) {
-            loadedImage = cached
+        loadFailed = false
+        guard let url else {
+            loadedImage = nil
+            return
+        }
+        if let cached = PosterImageCache.shared.image(for: url, maxPixel: maxPixel) {
+            if loadedImage !== cached { loadedImage = cached }
             onImageLoaded?(cached)
             return
         }
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 12
-        if url.host?.contains("doubanio.com") == true {
-            request.setValue("https://movie.douban.com/", forHTTPHeaderField: "Referer")
-        }
-        request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15",
-                         forHTTPHeaderField: "User-Agent")
-        do {
-            let (data, response) = try await URLSession.shared.data(for: request)
-            guard (response as? HTTPURLResponse)?.statusCode == 200,
-                  let image = UIImage(data: data) else {
-                loadFailed = true
-                return
-            }
-            PosterImageCache.shared.store(image, for: url)
+        let image = await PosterImageLoader.shared.load(url: url, maxPixel: maxPixel)
+        guard !Task.isCancelled else { return }
+        if let image {
             loadedImage = image
             onImageLoaded?(image)
-        } catch {
-            if !Task.isCancelled { loadFailed = true }
+        } else {
+            loadFailed = true
         }
     }
 
@@ -102,9 +227,8 @@ struct MediaCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
-            PosterView(urlString: item.posterURL)
+            PosterView(urlString: item.posterURL, maxPixel: 420)
                 .overlay(alignment: .topLeading) {
-                    // 豆瓣分角标：查到才显示，无数据不占位。
                     DoubanRatingBadge(title: item.title, year: item.year, compact: true)
                         .padding(6)
                 }
@@ -186,11 +310,6 @@ struct MediaGrid<Destination: View>: View {
 
 // MARK: - 上拉加载哨兵
 
-/// 上拉加载更多页脚：以「进入屏幕附近」为触发条件，而非 onAppear。
-/// 旧实现把 onAppear 挂在非懒加载 VStack 的页脚上：分类还在加载时页脚就已
-/// appear，触发被 isLoading 守卫吞掉，之后滚动到真正底部也不会再触发，
-/// 表现为上拉永远没数据。这里用全局坐标实时判断可见性，加载结束时若页脚
-/// 仍在屏幕内（内容太短）会自动续触发下一页，直到填满或到底。
 struct MMLoadMoreFooter: View {
     let isLoadingMore: Bool
     let hasMore: Bool
@@ -224,13 +343,12 @@ struct MMLoadMoreFooter: View {
             GeometryReader { geo in
                 Color.clear
                     .onAppear { updateVisibility(minY: geo.frame(in: .global).minY) }
-                    .onChange(of: Int(geo.frame(in: .global).minY / 40)) { _ in
+                    .onChange(of: Int(geo.frame(in: .global).minY / 80)) { _ in
                         updateVisibility(minY: geo.frame(in: .global).minY)
                     }
             }
         )
         .onChange(of: isLoadingMore) { loading in
-            // 一页加载完页脚仍在屏幕内：继续下一页（短列表自动填满）。
             if !loading && isNearViewport && hasMore { action() }
         }
         .onChange(of: hasMore) { more in
@@ -328,24 +446,18 @@ struct SectionHeader: View {
     }
 }
 
-
-/// 海报内存缓存（NSCache，系统内存紧张时自动回收）。
-final class PosterImageCache {
-    static let shared = PosterImageCache()
-    private let cache = NSCache<NSURL, UIImage>()
-    func image(for url: URL) -> UIImage? { cache.object(forKey: url as NSURL) }
-    func store(_ image: UIImage, for url: URL) { cache.setObject(image, forKey: url as NSURL) }
-}
-
 // MARK: - 海报主色提取（详情背景取色融合）
 
-/// 从海报图提取主导色：降采样到 24×24 后按 RGB 量化分桶，
-/// 像素权重随饱和度提升（彩色像素比黑白灰更能代表海报气质），
-/// 近黑/近白像素不进桶（只进全图平均兜底）；胜出桶取桶内平均色，
-/// 再把明度压到适合做深色背景的区间。结果按 cacheKey（海报 URL）缓存，
-/// 同一张海报只算一次。
 enum PosterColorExtractor {
-    private static let cache = NSCache<NSString, UIColor>()
+    private static let cache: NSCache<NSString, UIColor> = {
+        let c = NSCache<NSString, UIColor>()
+        c.countLimit = 160
+        return c
+    }()
+
+    static func cachedColor(for cacheKey: String) -> Color? {
+        cache.object(forKey: cacheKey as NSString).map(Color.init)
+    }
 
     static func dominantColor(for image: UIImage, cacheKey: String) -> Color? {
         if let cached = cache.object(forKey: cacheKey as NSString) {
@@ -356,6 +468,18 @@ enum PosterColorExtractor {
         return Color(color)
     }
 
+    /// 后台线程提取主色，避免在主线程阻塞渲染。
+    static func dominantColorAsync(for image: UIImage, cacheKey: String) async -> Color? {
+        if let cached = cache.object(forKey: cacheKey as NSString) {
+            return Color(cached)
+        }
+        return await Task.detached(priority: .utility) { () -> Color? in
+            guard let color = extract(image) else { return nil }
+            cache.setObject(color, forKey: cacheKey as NSString)
+            return Color(color)
+        }.value
+    }
+
     private struct Bucket {
         var count = 0
         var r = 0.0, g = 0.0, b = 0.0
@@ -363,14 +487,8 @@ enum PosterColorExtractor {
     }
 
     private static func extract(_ image: UIImage) -> UIColor? {
-        let side = 24
-        let size = CGSize(width: side, height: side)
-        let thumb = UIGraphicsImageRenderer(size: size).image { _ in
-            image.draw(in: CGRect(origin: .zero, size: size))
-        }
-        guard let cgImage = thumb.cgImage else { return nil }
-        let width = cgImage.width, height = cgImage.height
-        guard width > 0, height > 0 else { return nil }
+        guard let cgImage = image.cgImage else { return nil }
+        let width = 24, height = 24
         var pixels = [UInt8](repeating: 0, count: width * height * 4)
         guard let context = CGContext(
             data: &pixels, width: width, height: height,
@@ -378,6 +496,7 @@ enum PosterColorExtractor {
             space: CGColorSpaceCreateDeviceRGB(),
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
         else { return nil }
+        context.interpolationQuality = .low
         context.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
 
         var buckets: [Int: Bucket] = [:]
@@ -385,7 +504,6 @@ enum PosterColorExtractor {
         for offset in stride(from: 0, to: pixels.count, by: 4) {
             let alpha = Double(pixels[offset + 3]) / 255
             guard alpha > 0.5 else { continue }
-            // 预乘 alpha 还原。
             let r = min(1, Double(pixels[offset]) / 255 / alpha)
             let g = min(1, Double(pixels[offset + 1]) / 255 / alpha)
             let b = min(1, Double(pixels[offset + 2]) / 255 / alpha)
@@ -415,7 +533,6 @@ enum PosterColorExtractor {
         let n = Double(chosen.count)
         let base = UIColor(red: chosen.r / n, green: chosen.g / n,
                            blue: chosen.b / n, alpha: 1)
-        // 归一化：饱和度略提（灰海报保持灰，不硬染），明度压进深色背景区间。
         var hue: CGFloat = 0, sat: CGFloat = 0, bri: CGFloat = 0, alp: CGFloat = 0
         guard base.getHue(&hue, saturation: &sat, brightness: &bri, alpha: &alp) else {
             return base

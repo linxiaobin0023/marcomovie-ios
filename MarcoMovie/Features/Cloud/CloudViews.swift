@@ -393,14 +393,15 @@ struct CloudQRLoginView: View {
         }
     }
 
+    private static let qrCIContext = CIContext()
+
     static func makeQRCode(_ content: String) -> UIImage? {
         let filter = CIFilter.qrCodeGenerator()
         filter.message = Data(content.utf8)
         filter.correctionLevel = "M"
         guard let output = filter.outputImage else { return nil }
         let scaled = output.transformed(by: CGAffineTransform(scaleX: 12, y: 12))
-        let context = CIContext()
-        guard let cg = context.createCGImage(scaled, from: scaled.extent) else { return nil }
+        guard let cg = qrCIContext.createCGImage(scaled, from: scaled.extent) else { return nil }
         return UIImage(cgImage: cg)
     }
 
@@ -477,7 +478,7 @@ struct CloudBrowseView: View {
                             .font(MMDesign.Typography.body)
                             .foregroundColor(MMDesign.textSecondary)
                             .multilineTextAlignment(.center)
-                        Button("重试") { Task { await load() } }
+                        Button("重试") { Task { await load(forceRefresh: true) } }
                             .font(.system(size: 15, weight: .semibold))
                             .foregroundColor(MMDesign.onInk)
                             .padding(.horizontal, 28)
@@ -504,8 +505,8 @@ struct CloudBrowseView: View {
         .navigationTitle(title)
         .mmNavigationBar()
         .mmPageBackground()
-        .task { await load() }
-        .refreshable { await load() }
+        .task { await load(forceRefresh: false) }
+        .refreshable { await load(forceRefresh: true) }
         .fullScreenCover(item: $playing) { context in
             PlayerView(title: context.title, result: context.result)
         }
@@ -567,14 +568,9 @@ struct CloudBrowseView: View {
 
     @ViewBuilder
     private func thumb(_ item: CloudItem) -> some View {
-        if let thumb = item.thumbnailURL, let url = URL(string: thumb) {
-            AsyncImage(url: url) { image in
-                image.resizable().scaledToFill()
-            } placeholder: {
-                MMDesign.bgSubtle
-            }
-            .frame(width: 52, height: 52)
-            .clipShape(RoundedRectangle(cornerRadius: 14))
+        if let thumb = item.thumbnailURL, URL(string: thumb) != nil {
+            PosterView(urlString: thumb, fillFrame: true, cornerRadius: 14)
+                .frame(width: 52, height: 52)
         } else {
             Image(systemName: item.isFolder ? "folder.fill" : (item.isVideo ? "film" : "doc"))
                 .font(.system(size: 20, weight: .medium))
@@ -595,8 +591,25 @@ struct CloudBrowseView: View {
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
-    private func load() async {
-        loading = items.isEmpty
+    private func load(forceRefresh: Bool = false) async {
+        let cacheKey = "\(account.id.uuidString)::\(parentId ?? "root")"
+        if !forceRefresh {
+            switch LocalCache.shared.lookup(namespace: "cloud-browse", key: cacheKey, as: [CloudItem].self) {
+            case .fresh(let cached):
+                items = cached
+                loading = false
+                errorText = nil
+                return
+            case .stale(let cached):
+                items = cached
+                loading = false
+                errorText = nil
+            case .miss:
+                loading = items.isEmpty
+            }
+        } else {
+            loading = items.isEmpty
+        }
         errorText = nil
         do {
             let (loaded, updated) = try await CloudService.browse(
@@ -605,12 +618,17 @@ struct CloudBrowseView: View {
                 store.updateCloudSecrets(id: account.id, secrets: updated)
             }
             // 文件夹在前，其余按名称。
-            items = loaded.sorted {
+            let sorted = loaded.sorted {
                 if $0.isFolder != $1.isFolder { return $0.isFolder }
                 return $0.name.localizedStandardCompare($1.name) == .orderedAscending
             }
+            items = sorted
+            LocalCache.shared.store(sorted, namespace: "cloud-browse", key: cacheKey,
+                                    ttl: 90, staleTTL: 1800)
         } catch {
-            errorText = error.localizedDescription
+            if items.isEmpty {
+                errorText = error.localizedDescription
+            }
         }
         loading = false
     }

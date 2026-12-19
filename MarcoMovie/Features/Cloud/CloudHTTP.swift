@@ -9,6 +9,7 @@ enum CloudHTTP {
     private static let session: URLSession = {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 30
+        config.httpMaximumConnectionsPerHost = 10
         config.httpShouldSetCookies = false
         config.httpCookieAcceptPolicy = .never
         return URLSession(configuration: config)

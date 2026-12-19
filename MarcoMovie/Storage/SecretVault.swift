@@ -3,19 +3,14 @@ import Foundation
 
 /// 敏感字段加密存储（WebDAV 密码、TMDB API Key 等）。
 ///
-/// 设计：
-/// - AES-256-GCM（CryptoKit），密文格式 `enc:v1:<base64(nonce‖ciphertext‖tag)>`，
-///   写进 store.json 的对应字段；明文只存在于内存中的 AppSettings。
-/// - 密钥：优先 Keychain（kSecClassGenericPassword）；LiveContainer guest 的
-///   Keychain 访问组不生效时回退到 Application Support/MarcoMovie/vault.key
-///   文件（0600 权限）。回退路径下密钥与密文同目录，防的是 store.json 被
-///   单独导出/同步（WebDAV 备份、日志、截图）时密码裸奔，不是防整机取证。
-/// - 旧明文迁移：decode 时遇到非 `enc:v1:` 前缀的值按明文读入，
-///   下次 save 自动加密落盘（AppStore.load 后若检测到明文会立即 save 一次）。
+/// 优化：线程安全锁保护 Keychain 密钥与会话内密文缓存（未修改的敏感字段重复保存 store.json
+/// 时直接复用上次已生成的合法 AES-256-GCM 密文，避免播放每 5 秒重复跑 7 次加密）。
 enum SecretVault {
     private static let prefix = "enc:v1:"
     private static let keychainService = "app.marcomovie.ios.vault"
     private static let keychainAccount = "aes256gcm"
+    private static let lock = NSLock()
+    private static var cipherCache: [String: String] = [:]
 
     // MARK: - 对外接口
 
@@ -23,17 +18,33 @@ enum SecretVault {
         value.hasPrefix(prefix)
     }
 
-    /// 加密；空串保持空串（未配置语义）。加密失败回落明文并记日志，避免丢凭据。
+    /// 加密；空串保持空串（未配置语义）。每次调用生成随机 nonce，加密失败回落明文。
     static func encrypt(_ plaintext: String) -> String {
         guard !plaintext.isEmpty, !isEncrypted(plaintext) else { return plaintext }
         do {
             let sealed = try AES.GCM.seal(Data(plaintext.utf8), using: key())
             guard let combined = sealed.combined else { return plaintext }
-            return prefix + combined.base64EncodedString()
+            let encoded = prefix + combined.base64EncodedString()
+            lock.lock()
+            if cipherCache.count > 128 { cipherCache.removeAll(keepingCapacity: true) }
+            cipherCache[plaintext] = encoded
+            lock.unlock()
+            return encoded
         } catch {
             AppLogger.shared.log("VAULT", "加密失败，回落明文: \(error.localizedDescription)")
             return plaintext
         }
+    }
+
+    /// 落盘专用缓存加密：同明文在当前进程内复用已生成的有效 `enc:v1:` 密文，
+    /// 避免高频持久化（播放进度/下载更新）反复重加密未变更凭据。
+    static func encryptCached(_ plaintext: String) -> String {
+        guard !plaintext.isEmpty, !isEncrypted(plaintext) else { return plaintext }
+        lock.lock()
+        let hit = cipherCache[plaintext]
+        lock.unlock()
+        if let hit { return hit }
+        return encrypt(plaintext)
     }
 
     /// 解密；非密文格式原样返回（旧明文兼容）。解密失败返回空串并记日志。
@@ -47,7 +58,14 @@ enum SecretVault {
         do {
             let box = try AES.GCM.SealedBox(combined: combined)
             let data = try AES.GCM.open(box, using: key())
-            return String(data: data, encoding: .utf8) ?? ""
+            let plain = String(data: data, encoding: .utf8) ?? ""
+            if !plain.isEmpty {
+                lock.lock()
+                if cipherCache.count > 128 { cipherCache.removeAll(keepingCapacity: true) }
+                cipherCache[plain] = stored
+                lock.unlock()
+            }
+            return plain
         } catch {
             AppLogger.shared.log("VAULT", "解密失败（密钥变更？）: \(error.localizedDescription)")
             return ""
@@ -59,27 +77,36 @@ enum SecretVault {
     private static var cachedKey: SymmetricKey?
 
     private static func key() -> SymmetricKey {
-        if let cachedKey = cachedKey { return cachedKey }
+        lock.lock()
+        if let cachedKey = cachedKey {
+            lock.unlock()
+            return cachedKey
+        }
+        lock.unlock()
+
+        let resolved: SymmetricKey
         if let data = keychainLoad(), data.count == 32 {
-            let k = SymmetricKey(data: data)
-            cachedKey = k
-            return k
-        }
-        if let data = fileLoad(), data.count == 32 {
-            let k = SymmetricKey(data: data)
-            cachedKey = k
-            // 顺手尝试迁入 Keychain（成功与否都不影响本次使用）。
+            resolved = SymmetricKey(data: data)
+        } else if let data = fileLoad(), data.count == 32 {
+            resolved = SymmetricKey(data: data)
             keychainStore(data)
-            return k
+        } else {
+            let k = SymmetricKey(size: .bits256)
+            let data = k.withUnsafeBytes { Data($0) }
+            if !keychainStore(data) {
+                fileStore(data)
+            }
+            AppLogger.shared.log("VAULT", "已生成新加密密钥")
+            resolved = k
         }
-        let k = SymmetricKey(size: .bits256)
-        let data = k.withUnsafeBytes { Data($0) }
-        if !keychainStore(data) {
-            fileStore(data)
+
+        lock.lock()
+        if cachedKey == nil {
+            cachedKey = resolved
         }
-        cachedKey = k
-        AppLogger.shared.log("VAULT", "已生成新加密密钥")
-        return k
+        let finalKey = cachedKey!
+        lock.unlock()
+        return finalKey
     }
 
     private static func keychainLoad() -> Data? {

@@ -299,7 +299,7 @@ final class WebViewEngine: SourceEngine {
 
 // MARK: - 主线程串行执行器
 
-/// 所有 WebView 会话排队串行：前一个结束（成功/失败/超时）才开始下一个。
+/// 所有 WebView 会话排队串行：支持调用方取消立即释放队列，并复用预编译规则与暖 WebView 池。
 @MainActor
 final class WebViewSessionRunner {
     static let shared = WebViewSessionRunner()
@@ -309,10 +309,107 @@ final class WebViewSessionRunner {
         let previous = tail
         let task = Task { @MainActor () async throws -> T in
             await previous?.value
+            try Task.checkCancellation()
             return try await work()
         }
         tail = Task { _ = try? await task.value }
-        return try await task.value
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+}
+
+/// WKContentRuleList 静态编译缓存 + 暖 WKWebView 复用池（省去 400~800ms 进程冷启动，
+/// 并从 WebKit 底层拦截无用图片/字体/样式与常见广告域名）。
+@MainActor
+private final class WebViewResourcePool {
+    static let shared = WebViewResourcePool()
+
+    private var extractRuleList: WKContentRuleList?
+    private var sniffRuleList: WKContentRuleList?
+    private var didAttemptRules = false
+    private var pooledExtractView: WKWebView?
+    private var pooledSniffView: WKWebView?
+
+    private static let extractRulesJSON = """
+    [
+      {"trigger":{"url-filter":".*","resource-type":["image","font","style-sheet","media"]},"action":{"type":"block"}},
+      {"trigger":{"url-filter":".*(doubleclick|googlesyndication|google-analytics|googletagmanager|cnzz\\\\.com|hm\\\\.baidu\\\\.com|umeng\\\\.com|51\\\\.la).*"},"action":{"type":"block"}}
+    ]
+    """
+
+    private static let sniffRulesJSON = """
+    [
+      {"trigger":{"url-filter":".*","resource-type":["image","font"]},"action":{"type":"block"}},
+      {"trigger":{"url-filter":".*(doubleclick|googlesyndication|google-analytics|googletagmanager|cnzz\\\\.com|hm\\\\.baidu\\\\.com|umeng\\\\.com|51\\\\.la).*"},"action":{"type":"block"}}
+    ]
+    """
+
+    func ensureRulesCompiled() async {
+        guard !didAttemptRules else { return }
+        didAttemptRules = true
+        let store = WKContentRuleListStore.default()
+        if let compiled = await compile(store: store, id: "mm-block-extract-v1", json: Self.extractRulesJSON) {
+            extractRuleList = compiled
+        }
+        if let compiled = await compile(store: store, id: "mm-block-sniff-v1", json: Self.sniffRulesJSON) {
+            sniffRuleList = compiled
+        }
+    }
+
+    private func compile(store: WKContentRuleListStore?, id: String, json: String) async -> WKContentRuleList? {
+        guard let store else { return nil }
+        return await withCheckedContinuation { cont in
+            store.compileContentRuleList(forIdentifier: id, encodedContentRuleList: json) { list, _ in
+                cont.resume(returning: list)
+            }
+        }
+    }
+
+    func checkout(mode: WebPageSession.Mode, handler: WKScriptMessageHandler) async -> WKWebView {
+        await ensureRulesCompiled()
+        let existing = (mode == .extract) ? pooledExtractView : pooledSniffView
+        if let existing {
+            if mode == .extract { pooledExtractView = nil } else { pooledSniffView = nil }
+            let controller = existing.configuration.userContentController
+            controller.removeScriptMessageHandler(forName: WebViewScripts.bridgeName)
+            controller.add(handler, name: WebViewScripts.bridgeName)
+            return existing
+        }
+        let configuration = WKWebViewConfiguration()
+        configuration.allowsInlineMediaPlayback = true
+        configuration.mediaTypesRequiringUserActionForPlayback = []
+        configuration.websiteDataStore = .default()
+        let controller = configuration.userContentController
+        controller.add(handler, name: WebViewScripts.bridgeName)
+        controller.addUserScript(WKUserScript(
+            source: WebViewScripts.bridgeScript,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: false))
+        if mode == .extract, let extractRuleList {
+            controller.add(extractRuleList)
+        } else if mode == .sniff, let sniffRuleList {
+            controller.add(sniffRuleList)
+        }
+        return WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 844),
+                         configuration: configuration)
+    }
+
+    func checkin(_ webView: WKWebView, mode: WebPageSession.Mode) {
+        webView.stopLoading()
+        webView.navigationDelegate = nil
+        webView.uiDelegate = nil
+        webView.configuration.userContentController
+            .removeScriptMessageHandler(forName: WebViewScripts.bridgeName)
+        // 清空残留页面/视频音频解码器，保留 WebContent 进程热态供下次复用。
+        webView.loadHTMLString("", baseURL: nil)
+        if mode == .extract {
+            if pooledExtractView == nil { pooledExtractView = webView }
+        } else {
+            if pooledSniffView == nil { pooledSniffView = webView }
+        }
     }
 }
 
@@ -381,41 +478,41 @@ final class WebPageSession: NSObject {
     private func run(userAgent: String,
                      load: @escaping (WKWebView) -> Void) async throws -> WebPageOutcome {
         startedAt = Date()
-        let configuration = WKWebViewConfiguration()
-        configuration.allowsInlineMediaPlayback = true
-        configuration.mediaTypesRequiringUserActionForPlayback = []
-        // 持久化数据存储：站点 Cookie/登录态跨调用保留。
-        configuration.websiteDataStore = .default()
-        let controller = configuration.userContentController
-        controller.add(self, name: WebViewScripts.bridgeName)
-        controller.addUserScript(WKUserScript(
-            source: WebViewScripts.bridgeScript,
-            injectionTime: .atDocumentStart,
-            forMainFrameOnly: false))
-        let webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 844),
-                                configuration: configuration)
+        let webView = await WebViewResourcePool.shared.checkout(mode: mode, handler: self)
         webView.customUserAgent = userAgent
         webView.navigationDelegate = self
         webView.uiDelegate = self
         self.webView = webView
 
-        return try await withCheckedThrowingContinuation { continuation in
-            self.continuation = continuation
-            deadlineTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: UInt64(self?.timeout ?? 30) * 1_000_000_000)
-                guard !Task.isCancelled else { return }
-                self?.handleDeadline()
-            }
-            if mode == .sniff {
-                pollTask = Task { @MainActor [weak self] in
-                    while !Task.isCancelled {
-                        try? await Task.sleep(nanoseconds: 2_000_000_000)
-                        guard !Task.isCancelled, let self, !self.finished else { return }
-                        self.evaluateScanAndPlay()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                if Task.isCancelled {
+                    WebViewResourcePool.shared.checkin(webView, mode: mode)
+                    self.webView = nil
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                self.continuation = continuation
+                deadlineTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: UInt64((self?.timeout ?? 30) * 1_000_000_000))
+                    guard !Task.isCancelled else { return }
+                    self?.handleDeadline()
+                }
+                if mode == .sniff {
+                    pollTask = Task { @MainActor [weak self] in
+                        while !Task.isCancelled {
+                            try? await Task.sleep(nanoseconds: 1_200_000_000)
+                            guard !Task.isCancelled, let self, !self.finished else { return }
+                            self.evaluateScanAndPlay()
+                        }
                     }
                 }
+                load(webView)
             }
-            load(webView)
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.finish(.failure(CancellationError()))
+            }
         }
     }
 
@@ -428,11 +525,7 @@ final class WebPageSession: NSObject {
         pollTask?.cancel()
         graceTask?.cancel()
         if let webView {
-            webView.stopLoading()
-            webView.navigationDelegate = nil
-            webView.uiDelegate = nil
-            webView.configuration.userContentController
-                .removeScriptMessageHandler(forName: WebViewScripts.bridgeName)
+            WebViewResourcePool.shared.checkin(webView, mode: mode)
         }
         webView = nil
         let continuation = self.continuation
@@ -451,10 +544,11 @@ final class WebPageSession: NSObject {
             "WebView \(what)超时（\(Int(timeout))s），候选 \(candidates.count) 个")))
     }
 
-    /// 嗅探成功：先取站点 Cookie（播放请求可能需要），再 resume。
+    /// 嗅探成功：立刻停止继续加载，取站点 Cookie 后归还 WebView 池并 resume。
     private func finishSniff(url: String) {
         guard !finished else { return }
         let pageURL = webView?.url?.absoluteString ?? candidatePageURL ?? ""
+        webView?.stopLoading()
         guard let cookieStore = webView?.configuration.websiteDataStore.httpCookieStore,
               let host = URL(string: url)?.host else {
             finish(.success(.sniffed(url: url, pageURL: pageURL, cookieHeader: nil)))
@@ -466,9 +560,14 @@ final class WebPageSession: NSObject {
         pollTask?.cancel()
         graceTask?.cancel()
         let webView = self.webView
+        let mode = self.mode
+        self.webView = nil
         cookieStore.getAllCookies { [weak self] cookies in
             MainActor.assumeIsolated {
-                guard let self else { return }
+                guard let self else {
+                    if let webView { WebViewResourcePool.shared.checkin(webView, mode: mode) }
+                    return
+                }
                 let matched = cookies.filter { cookie in
                     let domain = cookie.domain.hasPrefix(".")
                         ? String(cookie.domain.dropFirst()) : cookie.domain
@@ -476,12 +575,9 @@ final class WebPageSession: NSObject {
                 }
                 let header = matched.isEmpty ? nil
                     : matched.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
-                webView?.stopLoading()
-                webView?.navigationDelegate = nil
-                webView?.uiDelegate = nil
-                webView?.configuration.userContentController
-                    .removeScriptMessageHandler(forName: WebViewScripts.bridgeName)
-                self.webView = nil
+                if let webView {
+                    WebViewResourcePool.shared.checkin(webView, mode: mode)
+                }
                 let continuation = self.continuation
                 self.continuation = nil
                 continuation?.resume(returning: .sniffed(
@@ -501,13 +597,13 @@ final class WebPageSession: NSObject {
         AppLogger.shared.log("WEBVIEW", "候选 score=\(value) source=\(source) url=\(url.prefix(120))")
         guard value > bestScore else { return }
         bestScore = value
-        // 高分候选短等更优者（清晰度/正片），低分多等一会儿；
-        // 太低分只作超时兜底，不主动结束。
+        // 明确命中的高分直链（.m3u8/.mp4 via video/source/fetch/xhr/navigation，score >= 75）
+        // 仅等待 150ms 收尾即立刻返回，消除原先 0.8~2.5s 空等。
         let delay: TimeInterval?
         switch value {
-        case 85...: delay = 0.8
-        case 60...: delay = 2.5
-        case 40...: delay = 5
+        case 75...: delay = 0.15
+        case 60...: delay = 0.6
+        case 40...: delay = 2.0
         default: delay = nil
         }
         guard let delay else { return }
@@ -531,10 +627,10 @@ final class WebPageSession: NSObject {
     private func beginExtraction() {
         guard mode == .extract, !finished, !extractionStarted else { return }
         extractionStarted = true
-        // 给 SPA 一点渲染时间再提取。
+        // 资源拦截后 DOM 更快就绪，等待 200ms 即可尝试提取（空结果仍会自动等待重试）。
         graceTask?.cancel()
         graceTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 600_000_000)
+            try? await Task.sleep(nanoseconds: 200_000_000)
             guard !Task.isCancelled else { return }
             self?.performExtraction()
         }

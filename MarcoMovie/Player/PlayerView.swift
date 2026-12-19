@@ -29,6 +29,10 @@ struct PlayerView: View {
     var initialEpisodeTitle: String = ""
     /// 解析某线路某集的播放直链（详情页经引擎解析并记录历史）。
     var onResolveEpisode: ((PlayLine, PlayEpisode) async throws -> PlayResult)? = nil
+    /// 播放开始后通知详情页预解析下一集（零等待连播）。
+    var onPreloadNextEpisode: ((PlayLine, PlayEpisode) -> Void)? = nil
+    /// 从小窗移交的已加载会话标志（true 时直接接管不断流）。
+    private let reusingLoadedPlayback: Bool
 
     @State private var title: String
     @State private var result: PlayResult
@@ -36,11 +40,16 @@ struct PlayerView: View {
     @State private var currentEpisodeTitle: String
     @State private var resolvingEpisodeId: String?
 
-    @StateObject private var avEngine = AVPlayerEngine()
-    @StateObject private var mpvEngine = MPVPlayerEngine()
+    @StateObject private var ownedSession: PlayerSession
+    @ObservedObject private var avEngine: AVPlayerEngine
+    @ObservedObject private var mpvEngine: MPVPlayerEngine
     @State private var kind: PlayerEngineKind
     @Environment(\.dismiss) private var dismiss
     @State private var didLoad = false
+    @State private var didAutoFallback = false
+    @State private var didPreloadNextForEpisode = false
+    @State private var fallbackWatchdog: Task<Void, Never>?
+    @State private var danmakuTask: Task<Void, Never>?
     @State private var isPictureInPictureActive = false
     @State private var isViewVisible = false
     @State private var showResumeToast = false
@@ -84,7 +93,10 @@ struct PlayerView: View {
          lines: [PlayLine] = [],
          initialLineIndex: Int = 0,
          initialEpisodeTitle: String = "",
-         onResolveEpisode: ((PlayLine, PlayEpisode) async throws -> PlayResult)? = nil) {
+         onResolveEpisode: ((PlayLine, PlayEpisode) async throws -> PlayResult)? = nil,
+         session: PlayerSession? = nil,
+         reusingLoadedPlayback: Bool = false,
+         onPreloadNextEpisode: ((PlayLine, PlayEpisode) -> Void)? = nil) {
         self.mediaTitle = mediaTitle ?? title
         self.resumePosition = resumePosition
         self.onProgress = onProgress
@@ -94,12 +106,25 @@ struct PlayerView: View {
         self.initialLineIndex = initialLineIndex
         self.initialEpisodeTitle = initialEpisodeTitle
         self.onResolveEpisode = onResolveEpisode
+        self.onPreloadNextEpisode = onPreloadNextEpisode
+        self.reusingLoadedPlayback = reusingLoadedPlayback
+        let resolvedSession = session ?? PlayerSession()
+        _ownedSession = StateObject(wrappedValue: resolvedSession)
+        _avEngine = ObservedObject(wrappedValue: resolvedSession.avEngine)
+        _mpvEngine = ObservedObject(wrappedValue: resolvedSession.mpvEngine)
         _title = State(initialValue: title)
         _result = State(initialValue: result)
         _currentLineIndex = State(initialValue: initialLineIndex)
         _drawerLineIndex = State(initialValue: initialLineIndex)
         _currentEpisodeTitle = State(initialValue: initialEpisodeTitle)
-        _kind = State(initialValue: PlayerEngineSelection.preferredKind(for: result))
+        let initialKind: PlayerEngineKind
+        if reusingLoadedPlayback, resolvedSession.activeURL == result.url,
+           let active = resolvedSession.activeKind {
+            initialKind = active
+        } else {
+            initialKind = PlayerEngineSelection.preferredKind(for: result)
+        }
+        _kind = State(initialValue: initialKind)
     }
 
     /// 当前线路内下一集（选集上下文优先，无上下文用详情页传入的 hasNextEpisode）。
@@ -316,19 +341,58 @@ struct PlayerView: View {
                 avEngine.setRate(savedRate)
                 mpvEngine.setRate(savedRate)
             }
-            AppLogger.shared.log("PLAYER", "自动选引擎 \(kind.displayName) format=\(result.format ?? "未知")")
             skipMarks = SkipMarkStore.marks(for: title)
-            loadSourceDanmaku()
-            loadCurrent(startAt: resumePosition)
-            playCurrent()
-            if resumePosition > 0 {
-                withMMAnimation(MMDesign.Motion.spring) { showResumeToast = true }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
-                    withMMAnimation(MMDesign.Motion.fade) { showResumeToast = false }
+            let canReuse = reusingLoadedPlayback
+                && ownedSession.activeURL == result.url
+                && ownedSession.activeKind == kind
+            if canReuse {
+                AppLogger.shared.log("PLAYER", "小窗→全屏无缝接管 \(kind.displayName) (零重载)")
+                if !isPlaying { playCurrent() }
+            } else {
+                AppLogger.shared.log("PLAYER", "自动选引擎 \(kind.displayName) format=\(result.format ?? "未知")")
+                let effectiveStart: Double
+                if skipMarks.introEnd > 0 && resumePosition < skipMarks.introEnd {
+                    effectiveStart = skipMarks.introEnd
+                    didSkipIntro = true
+                    showToast("已自动跳过片头")
+                } else {
+                    effectiveStart = resumePosition
                 }
+                loadCurrent(startAt: effectiveStart)
+                playCurrent()
+                scheduleFallbackWatchdog()
+                if resumePosition > 0 && !didSkipIntro {
+                    withMMAnimation(MMDesign.Motion.spring) { showResumeToast = true }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
+                        withMMAnimation(MMDesign.Motion.fade) { showResumeToast = false }
+                    }
+                }
+            }
+            loadSourceDanmakuDeferred()
+        }
+        .onChange(of: isPlaying) { playing in
+            if playing {
+                fallbackWatchdog?.cancel()
+                fallbackWatchdog = nil
+                triggerNextEpisodePreloadIfNeeded()
+            }
+        }
+        .onChange(of: errorMessage) { msg in
+            guard msg != nil, isViewVisible, !didAutoFallback,
+                  PlayerEngineSelection.isMPVAvailable else { return }
+            fallbackWatchdog?.cancel()
+            fallbackWatchdog = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 150_000_000)
+                guard !Task.isCancelled, isViewVisible, errorMessage != nil, !didAutoFallback else { return }
+                didAutoFallback = true
+                switchEngine(to: otherKind, isAutoFallback: true)
             }
         }
         .onDisappear {
+            fallbackWatchdog?.cancel()
+            fallbackWatchdog = nil
+            danmakuTask?.cancel()
+            danmakuTask = nil
             OrientationManager.restorePortrait()
             isViewVisible = false
             reportProgress()
@@ -365,10 +429,39 @@ struct PlayerView: View {
     private var otherKind: PlayerEngineKind { kind == .avPlayer ? .mpv : .avPlayer }
 
     private func loadCurrent(startAt: Double) {
+        ownedSession.activeURL = result.url
+        ownedSession.activeKind = kind
         switch kind {
-        case .avPlayer: avEngine.load(result: result, startAt: startAt)
-        case .mpv: mpvEngine.load(result: result, startAt: startAt)
+        case .avPlayer:
+            mpvEngine.pause()
+            avEngine.load(result: result, startAt: startAt)
+        case .mpv:
+            avEngine.pause()
+            mpvEngine.load(result: result, startAt: startAt)
         }
+    }
+
+    private func scheduleFallbackWatchdog() {
+        fallbackWatchdog?.cancel()
+        guard PlayerEngineSelection.isMPVAvailable, !didAutoFallback else { return }
+        let expectedURL = result.url
+        fallbackWatchdog = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 7_000_000_000)
+            guard !Task.isCancelled, isViewVisible,
+                  result.url == expectedURL,
+                  !isPlaying, !didAutoFallback else { return }
+            didAutoFallback = true
+            AppLogger.shared.log("PLAYER", "7s 首帧看门狗触发，自动切换 -> \(otherKind.displayName)")
+            switchEngine(to: otherKind, isAutoFallback: true)
+        }
+    }
+
+    private func triggerNextEpisodePreloadIfNeeded() {
+        guard !didPreloadNextForEpisode,
+              let next = nextEpisode,
+              lines.indices.contains(currentLineIndex) else { return }
+        didPreloadNextForEpisode = true
+        onPreloadNextEpisode?(lines[currentLineIndex], next)
     }
 
     private func playCurrent() {
@@ -397,17 +490,21 @@ struct PlayerView: View {
         mpvEngine.setRate(newRate)
     }
 
-    /// 手动切换引擎：保留进度与播放意图，旧引擎暂停。
-    private func switchEngine(to newKind: PlayerEngineKind) {
+    /// 切换引擎：保留进度与播放意图，旧引擎暂停。
+    private func switchEngine(to newKind: PlayerEngineKind, isAutoFallback: Bool = false) {
         guard newKind != kind else { return }
+        fallbackWatchdog?.cancel()
         let position = currentTime
-        let wasPlaying = isPlaying || errorMessage != nil
+        let wasPlaying = isPlaying || errorMessage != nil || isAutoFallback
         switch kind {
         case .avPlayer: avEngine.pause()
         case .mpv: mpvEngine.pause()
         }
         kind = newKind
-        AppLogger.shared.log("PLAYER", "手动切换引擎 -> \(newKind.displayName) at=\(Int(position))s")
+        AppLogger.shared.log("PLAYER", "\(isAutoFallback ? "自动兜底" : "手动")切换引擎 -> \(newKind.displayName) at=\(Int(position))s")
+        if isAutoFallback {
+            showToast("已自动切换至 \(newKind.displayName)")
+        }
         loadCurrent(startAt: position)
         if wasPlaying {
             playCurrent()
@@ -429,25 +526,31 @@ struct PlayerView: View {
         showToast(aspect.rawValue)
     }
 
-    /// 源自带弹幕（play 返回 danmaku 地址）：自动拉取并开启，失败静默
-    /// （服务端匹配不到返回空弹幕，不打扰播放）。
-    private func loadSourceDanmaku() {
+    /// 源自带弹幕延迟拉取 + 后台解析，避免在首帧抢带宽和主线程 CPU。
+    private func loadSourceDanmakuDeferred() {
+        danmakuTask?.cancel()
         guard let raw = result.danmakuURL, let url = URL(string: raw) else {
             danmakuItems = []
             danmakuOn = false
             return
         }
-        Task {
+        let fileName = url.lastPathComponent
+        danmakuTask = Task.detached(priority: .utility) {
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            guard !Task.isCancelled else { return }
             guard let (data, response) = try? await URLSession.shared.data(from: url),
                   (response as? HTTPURLResponse)?.statusCode == 200 else { return }
-            let items = DanmakuParser.parse(data: data, fileName: url.lastPathComponent)
-            guard result.danmakuURL == raw else { return }  // 已切集则丢弃
-            danmakuItems = items
-            danmakuOn = !items.isEmpty
-            if !items.isEmpty {
-                showToast("弹幕已加载 \(items.count) 条")
+            guard !Task.isCancelled else { return }
+            let items = DanmakuParser.parse(data: data, fileName: fileName)
+            await MainActor.run {
+                guard result.danmakuURL == raw else { return }  // 已切集则丢弃
+                danmakuItems = items
+                danmakuOn = !items.isEmpty
+                if !items.isEmpty {
+                    showToast("弹幕已加载 \(items.count) 条")
+                }
+                AppLogger.shared.log("PLAYER", "源弹幕拉取 \(items.count) 条")
             }
-            AppLogger.shared.log("PLAYER", "源弹幕拉取 \(items.count) 条")
         }
     }
 
@@ -623,6 +726,7 @@ struct PlayerView: View {
     }
 
     /// 抽屉内切换线路/剧集：经详情页回调解析直链，成功后换源续播。
+    /// 同集换线路自动保留当前进度；切新集自动应用片头跳过点，减少双倍缓冲。
     private func selectEpisode(_ line: PlayLine, _ episode: PlayEpisode) {
         guard let onResolveEpisode, resolvingEpisodeId == nil else { return }
         resolvingEpisodeId = episode.id
@@ -630,18 +734,35 @@ struct PlayerView: View {
             do {
                 let newResult = try await onResolveEpisode(line, episode)
                 reportProgress()
+                let isSameEpisode = (episode.title == currentEpisodeTitle)
+                let preservedTime = isSameEpisode ? currentTime : 0
+                let newKind = PlayerEngineSelection.preferredKind(for: newResult)
+                if newKind != kind {
+                    pauseCurrent()
+                }
                 result = newResult
                 currentLineIndex = lines.firstIndex(where: { $0.id == line.id }) ?? currentLineIndex
                 currentEpisodeTitle = episode.title
                 title = "\(mediaTitle) \(episode.title)"
-                didSkipIntro = false
-                kind = PlayerEngineSelection.preferredKind(for: newResult)
-                loadSourceDanmaku()
-                loadCurrent(startAt: 0)
+                didAutoFallback = false
+                didPreloadNextForEpisode = false
+                skipMarks = SkipMarkStore.marks(for: title)
+                let startAt: Double
+                if !isSameEpisode && skipMarks.introEnd > 0 {
+                    startAt = skipMarks.introEnd
+                    didSkipIntro = true
+                } else {
+                    startAt = preservedTime
+                    didSkipIntro = isSameEpisode && didSkipIntro
+                }
+                kind = newKind
+                loadCurrent(startAt: startAt)
                 playCurrent()
+                scheduleFallbackWatchdog()
+                loadSourceDanmakuDeferred()
                 closeEpisodes()
-                showToast("已切换到 \(episode.title)")
-                AppLogger.shared.log("PLAYER", "抽屉切换 \(line.name) \(episode.title)")
+                showToast(isSameEpisode ? "已切换线路 \(line.name)" : "已切换到 \(episode.title)")
+                AppLogger.shared.log("PLAYER", "抽屉切换 \(line.name) \(episode.title) startAt=\(Int(startAt))s")
             } catch {
                 showToast("解析失败：\(error.localizedDescription)")
             }

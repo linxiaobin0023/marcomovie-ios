@@ -317,14 +317,32 @@ struct HomeRecommendationsView: View {
             }
         }
         .task {
-            if sections.isEmpty {
-                let fetched = await RecommendationService.fetchSections()
-                if !fetched.isEmpty {
-                    sections = fetched
-                    Self.cachedSections = fetched
+            switch RecommendationService.cachedSections() {
+            case .fresh(let cached) where !cached.isEmpty:
+                sections = cached
+                Self.cachedSections = cached
+                isLoading = false
+                return
+            case .stale(let cached) where !cached.isEmpty:
+                sections = cached
+                Self.cachedSections = cached
+                isLoading = false
+                let refreshed = await RecommendationService.fetchSections(forceRefresh: true)
+                if !refreshed.isEmpty {
+                    sections = refreshed
+                    Self.cachedSections = refreshed
                 }
+                return
+            default:
+                if sections.isEmpty {
+                    let fetched = await RecommendationService.fetchSections()
+                    if !fetched.isEmpty {
+                        sections = fetched
+                        Self.cachedSections = fetched
+                    }
+                }
+                isLoading = false
             }
-            isLoading = false
         }
         .background(
             NavigationLink(
@@ -389,11 +407,11 @@ struct HomeRecommendationsView: View {
 
     private func posterRow(_ items: [RecommendationItem]) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(alignment: .top, spacing: 12) {
+            LazyHStack(alignment: .top, spacing: 12) {
                 ForEach(items) { item in
                     Button { tap(item) } label: {
                         VStack(alignment: .leading, spacing: 8) {
-                            PosterView(urlString: item.posterURL, fillFrame: true)
+                            PosterView(urlString: item.posterURL, fillFrame: true, maxPixel: 360)
                                 .frame(width: 108, height: 152)
                                 .clipShape(RoundedRectangle(cornerRadius: MMDesign.Radius.poster))
                             Text(item.title)

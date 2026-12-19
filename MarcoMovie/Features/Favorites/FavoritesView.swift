@@ -56,9 +56,10 @@ struct FavoritesView: View {
                         .listRowSeparatorTint(MMDesign.hairline)
                     }
                     .onDelete { offsets in
-                        for index in offsets {
-                            store.deleteFavorite(id: store.favorites[index].id)
+                        let ids = offsets.compactMap { idx in
+                            store.favorites.indices.contains(idx) ? store.favorites[idx].id : nil
                         }
+                        store.performBatch { ids.forEach(store.deleteFavorite) }
                     }
                 }
                 .listStyle(.plain)
@@ -87,9 +88,10 @@ struct FavoritesView: View {
                         .listRowSeparatorTint(MMDesign.hairline)
                     }
                     .onDelete { offsets in
-                        for index in offsets {
-                            store.deleteHistory(id: store.history[index].id)
+                        let ids = offsets.compactMap { idx in
+                            store.history.indices.contains(idx) ? store.history[idx].id : nil
                         }
+                        store.performBatch { ids.forEach(store.deleteHistory) }
                     }
                 }
                 .listStyle(.plain)

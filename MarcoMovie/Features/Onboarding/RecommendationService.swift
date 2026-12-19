@@ -2,7 +2,7 @@ import Foundation
 
 /// 无源首页推荐榜单：TMDB（BYOK）优先，无 Key 用豆瓣/Bangumi 公开接口兜底。
 /// 全部失败静默返回空，UI 隐藏榜单区，不打扰用户。
-struct RecommendationItem: Identifiable, Equatable {
+struct RecommendationItem: Identifiable, Equatable, Codable {
     var id: String
     var title: String
     var posterURL: String?
@@ -11,7 +11,7 @@ struct RecommendationItem: Identifiable, Equatable {
     var overview: String?
 }
 
-struct RecommendationSection: Identifiable {
+struct RecommendationSection: Identifiable, Codable {
     var id: String
     var title: String
     var items: [RecommendationItem]
@@ -19,12 +19,28 @@ struct RecommendationSection: Identifiable {
 
 enum RecommendationService {
 
-    /// 拉全部榜单分区；任一分区失败只丢该分区。
-    static func fetchSections() async -> [RecommendationSection] {
-        if TMDBService.isEnabled, let sections = await fetchTMDB(), !sections.isEmpty {
-            return sections
+    /// 同步读取 SWR 缓存（无源首页冷启动瞬间出图）。
+    static func cachedSections() -> CacheLookup<[RecommendationSection]> {
+        let key = TMDBService.isEnabled ? "tmdb_sections" : "fallback_sections"
+        return LocalCache.shared.lookup(namespace: "recommendations", key: key, as: [RecommendationSection].self)
+    }
+
+    /// 拉全部榜单分区；优先命中 SWR 缓存，任一分区失败只丢该分区。
+    static func fetchSections(forceRefresh: Bool = false) async -> [RecommendationSection] {
+        let key = TMDBService.isEnabled ? "tmdb_sections" : "fallback_sections"
+        if !forceRefresh, case .fresh(let cached) = cachedSections(), !cached.isEmpty {
+            return cached
         }
-        return await fetchFallback()
+        let fetched: [RecommendationSection]
+        if TMDBService.isEnabled, let sections = await fetchTMDB(), !sections.isEmpty {
+            fetched = sections
+        } else {
+            fetched = await fetchFallback()
+        }
+        if !fetched.isEmpty {
+            LocalCache.shared.store(fetched, namespace: "recommendations", key: key, ttl: 1800, staleTTL: 86400 * 7)
+        }
+        return fetched
     }
 
     // MARK: - TMDB

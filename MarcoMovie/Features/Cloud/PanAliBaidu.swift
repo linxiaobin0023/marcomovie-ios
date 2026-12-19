@@ -137,9 +137,16 @@ enum AliyunPan {
             secrets = try await refreshSession(secrets: secrets)
             updated = secrets
         }
-        let resp = try await CloudHTTP.request(
+        var resp = try await CloudHTTP.request(
             "\(apiBase)/v2/file/get_download_url", method: "POST", headers: headers(secrets: secrets),
             jsonBody: ["drive_id": secrets["driveId"] ?? "", "file_id": item.id])
+        if resp.status == 401 {
+            secrets = try await refreshSession(secrets: secrets)
+            updated = secrets
+            resp = try await CloudHTTP.request(
+                "\(apiBase)/v2/file/get_download_url", method: "POST", headers: headers(secrets: secrets),
+                jsonBody: ["drive_id": secrets["driveId"] ?? "", "file_id": item.id])
+        }
         guard resp.status == 200, let url = resp.json?.str("url") else {
             throw CloudError.http(resp.status, resp.json?.str("message") ?? "获取直链失败")
         }
@@ -211,8 +218,14 @@ enum BaiduPan {
         return raw.contains("BDUSS=") ? raw : "BDUSS=\(raw)"
     }
 
-    /// 从网盘首页 yunData 取 bdstoken / sign1 / sign3 / timestamp。
-    private static func yunData(cookie: String) async throws -> [String: String] {
+    /// 从网盘首页 yunData 取 bdstoken / sign1 / sign3 / timestamp（内存缓存 20 分钟，避免每次浏览/播放重复下整页 HTML）。
+    private static func yunData(cookie: String, forceRefresh: Bool = false) async throws -> [String: String] {
+        let cacheKey = cookie
+        if !forceRefresh,
+           case .fresh(let cached) = LocalCache.shared.lookup(
+               namespace: "baidu-yun", key: cacheKey, as: [String: String].self, readDisk: false) {
+            return cached
+        }
         let resp = try await CloudHTTP.request(
             "https://pan.baidu.com/disk/home",
             headers: ["Cookie": cookie, "Referer": "https://pan.baidu.com/"])
@@ -239,24 +252,33 @@ enum BaiduPan {
             if !digits.isEmpty { result["timestamp"] = String(digits) }
         }
         if result["bdstoken"] == nil { throw CloudError.notLoggedIn }
+        LocalCache.shared.store(result, namespace: "baidu-yun", key: cacheKey,
+                                ttl: 1200, staleTTL: 1200, persistToDisk: false)
         return result
     }
 
     /// parentId 为目录 path，空 = 根 "/"。
     static func browse(account: CloudAccount, parentId: String?) async throws -> [CloudItem] {
         let cookie = try cookie(account: account)
-        let yun = try await yunData(cookie: cookie)
         let dir = parentId ?? "/"
-        let url = "https://pan.baidu.com/api/list?dir=\(CloudHTTP.percentEncode(dir))"
-            + "&order=name&desc=0&showempty=0&web=1&page=1&num=1000"
-            + "&bdstoken=\(yun["bdstoken"] ?? "")&channel=chunlei&app_id=250528&clienttype=0"
-        let resp = try await CloudHTTP.request(
-            url, headers: ["Cookie": cookie, "Referer": "https://pan.baidu.com/disk/home"])
-        guard let json = resp.json else { throw CloudError.http(resp.status, "百度网盘加载失败") }
-        if json.int("errno") != 0 {
+        for attempt in 0..<2 {
+            let yun = try await yunData(cookie: cookie, forceRefresh: attempt > 0)
+            let url = "https://pan.baidu.com/api/list?dir=\(CloudHTTP.percentEncode(dir))"
+                + "&order=name&desc=0&showempty=0&web=1&page=1&num=1000"
+                + "&bdstoken=\(yun["bdstoken"] ?? "")&channel=chunlei&app_id=250528&clienttype=0"
+            let resp = try await CloudHTTP.request(
+                url, headers: ["Cookie": cookie, "Referer": "https://pan.baidu.com/disk/home"])
+            guard let json = resp.json else { throw CloudError.http(resp.status, "百度网盘加载失败") }
+            if json.int("errno") == 0 {
+                return parseList(json: json)
+            }
+            if attempt == 0 {
+                LocalCache.shared.remove(namespace: "baidu-yun", key: cookie)
+                continue
+            }
             throw CloudError.message("百度网盘加载失败（errno \(json.int("errno") ?? -1)），可能需重新登录")
         }
-        return parseList(json: json)
+        throw CloudError.message("百度网盘加载失败")
     }
 
     static func parseList(json: [String: Any]) -> [CloudItem] {
@@ -296,25 +318,36 @@ enum BaiduPan {
 
     static func playURL(account: CloudAccount, item: CloudItem) async throws -> PlayResult {
         let cookie = try cookie(account: account)
-        let yun = try await yunData(cookie: cookie)
-        guard let sign1 = yun["sign1"], let sign3 = yun["sign3"],
-              let timestamp = yun["timestamp"] else {
-            throw CloudError.message("百度签名参数缺失，请重新登录后再试")
-        }
-        let sign = downloadSign(sign1: sign1, sign3: sign3)
-        let fidlist = CloudHTTP.percentEncode("[\(item.playKey)]")
-        let url = "https://pan.baidu.com/api/download?sign=\(CloudHTTP.percentEncode(sign))"
-            + "&timestamp=\(timestamp)&fidlist=\(fidlist)&type=dlink&channel=chunlei"
-            + "&app_id=250528&clienttype=0&web=1&bdstoken=\(yun["bdstoken"] ?? "")"
-        let resp = try await CloudHTTP.request(
-            url, headers: ["Cookie": cookie, "Referer": "https://pan.baidu.com/disk/home"])
-        guard let json = resp.json, json.int("errno") == 0,
-              let dlink = json.array("dlink").first?.str("dlink") else {
+        for attempt in 0..<2 {
+            let yun = try await yunData(cookie: cookie, forceRefresh: attempt > 0)
+            guard let sign1 = yun["sign1"], let sign3 = yun["sign3"],
+                  let timestamp = yun["timestamp"] else {
+                if attempt == 0 {
+                    LocalCache.shared.remove(namespace: "baidu-yun", key: cookie)
+                    continue
+                }
+                throw CloudError.message("百度签名参数缺失，请重新登录后再试")
+            }
+            let sign = downloadSign(sign1: sign1, sign3: sign3)
+            let fidlist = CloudHTTP.percentEncode("[\(item.playKey)]")
+            let url = "https://pan.baidu.com/api/download?sign=\(CloudHTTP.percentEncode(sign))"
+                + "&timestamp=\(timestamp)&fidlist=\(fidlist)&type=dlink&channel=chunlei"
+                + "&app_id=250528&clienttype=0&web=1&bdstoken=\(yun["bdstoken"] ?? "")"
+            let resp = try await CloudHTTP.request(
+                url, headers: ["Cookie": cookie, "Referer": "https://pan.baidu.com/disk/home"])
+            if let json = resp.json, json.int("errno") == 0,
+               let dlink = json.array("dlink").first?.str("dlink") {
+                return PlayResult(url: dlink, headers: [
+                    "User-Agent": "netdisk;P2SP;3.0.0.8;netdisk;11.12.3;ANG-AN00;android-android;10.0;JSbridge4.4.0;jointBridge;1.1.0;",
+                    "Referer": "https://pan.baidu.com/",
+                ])
+            }
+            if attempt == 0 {
+                LocalCache.shared.remove(namespace: "baidu-yun", key: cookie)
+                continue
+            }
             throw CloudError.message("获取直链失败（errno \(resp.json?.int("errno") ?? -1)）")
         }
-        return PlayResult(url: dlink, headers: [
-            "User-Agent": "netdisk;P2SP;3.0.0.8;netdisk;11.12.3;ANG-AN00;android-android;10.0;JSbridge4.4.0;jointBridge;1.1.0;",
-            "Referer": "https://pan.baidu.com/",
-        ])
+        throw CloudError.message("获取直链失败")
     }
 }

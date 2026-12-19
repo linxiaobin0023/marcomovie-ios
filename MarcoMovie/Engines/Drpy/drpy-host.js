@@ -314,10 +314,20 @@
     }).filter(function (v) { return v.vod_name || v.vod_id; });
   }
 
-  // js: 自定义代码：作用域内提供 input/MY_URL/VODS/request/pdfh/pdfa/pd 等
+  // js: 自定义代码：缓存编译后的 Function，避免每次重复编译字符串
+  var ruleFnCache = {};
+  var ruleFnCacheCount = 0;
   function runRuleJS(code, scope) {
     var names = Object.keys(scope);
-    var fn = new Function(names.join(','), code + '\n;return {input: typeof input!=="undefined"?input:undefined, VODS: typeof VODS!=="undefined"?VODS:undefined, VOD: typeof VOD!=="undefined"?VOD:undefined, TABS: typeof TABS!=="undefined"?TABS:undefined, LISTS: typeof LISTS!=="undefined"?LISTS:undefined};');
+    var namesKey = names.join(',');
+    var cacheKey = namesKey + '\0' + code;
+    var fn = ruleFnCache[cacheKey];
+    if (!fn) {
+      fn = new Function(namesKey, code + '\n;return {input: typeof input!=="undefined"?input:undefined, VODS: typeof VODS!=="undefined"?VODS:undefined, VOD: typeof VOD!=="undefined"?VOD:undefined, TABS: typeof TABS!=="undefined"?TABS:undefined, LISTS: typeof LISTS!=="undefined"?LISTS:undefined};');
+      if (ruleFnCacheCount >= 64) { ruleFnCache = {}; ruleFnCacheCount = 0; }
+      ruleFnCache[cacheKey] = fn;
+      ruleFnCacheCount++;
+    }
     var values = names.map(function (n) { return scope[n]; });
     return fn.apply(null, values);
   }
@@ -389,12 +399,13 @@
       var parts = String(R.class_parse).split(';');
       var items = pdfa(html, parts[0]);
       var exclude = R.cate_exclude ? String(R.cate_exclude).split('|') : [];
+      var idRegex = parts[3] ? new RegExp(parts[3]) : null;
       items.forEach(function (itemHtml) {
         var name = parts[1] ? trim(pdfh(itemHtml, parts[1])) : '';
         var href = parts[2] ? pdfh(itemHtml, parts[2]) : '';
         var id = href;
-        if (parts[3]) {
-          var m = href.match(new RegExp(parts[3]));
+        if (idRegex) {
+          var m = href.match(idRegex);
           id = m ? (m[1] || m[0]) : href;
         }
         if (!name || exclude.indexOf(name) >= 0) return;

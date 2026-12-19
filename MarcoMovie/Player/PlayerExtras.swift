@@ -31,6 +31,8 @@ enum SkipMarkStore {
     private static let key = "mm.skipMarks.v1"
     private static let globalIntroKey = "mm.skipIntroGlobal"
     private static let globalOutroKey = "mm.skipOutroGlobal"
+    private static let lock = NSLock()
+    private static var cache: [String: SkipMarks]?
 
     static var globalIntro: Double {
         get { UserDefaults.standard.double(forKey: globalIntroKey) }
@@ -48,17 +50,32 @@ enum SkipMarkStore {
     }
 
     static func save(_ marks: SkipMarks, for title: String) {
-        var all = loadAll()
-        all[title] = marks
-        if let data = try? JSONEncoder().encode(all) {
-            UserDefaults.standard.set(data, forKey: key)
+        let snapshot: [String: SkipMarks] = lock.withLock {
+            var all = loadAllLocked()
+            all[title] = marks
+            cache = all
+            return all
+        }
+        DispatchQueue.global(qos: .utility).async {
+            if let data = try? JSONEncoder().encode(snapshot) {
+                UserDefaults.standard.set(data, forKey: key)
+            }
         }
     }
 
     private static func loadAll() -> [String: SkipMarks] {
+        lock.withLock { loadAllLocked() }
+    }
+
+    private static func loadAllLocked() -> [String: SkipMarks] {
+        if let cache { return cache }
         guard let data = UserDefaults.standard.data(forKey: key),
               let all = try? JSONDecoder().decode([String: SkipMarks].self, from: data)
-        else { return [:] }
+        else {
+            cache = [:]
+            return [:]
+        }
+        cache = all
         return all
     }
 }
@@ -83,14 +100,14 @@ struct DanmakuItem: Equatable {
 }
 
 enum DanmakuParser {
+    private static let xmlRegex = try! NSRegularExpression(pattern: #"<d p="([^"]+)">([^<]*)</d>"#)
+
     /// B 站 XML：<d p="时间,模式,字号,颜色,...">文本</d>
     static func parseXML(_ data: Data) -> [DanmakuItem] {
         guard let raw = String(data: data, encoding: .utf8) else { return [] }
         var items: [DanmakuItem] = []
-        let pattern = #"<d p="([^"]+)">([^<]*)</d>"#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
         let ns = raw as NSString
-        for match in regex.matches(in: raw, range: NSRange(location: 0, length: ns.length)) {
+        for match in xmlRegex.matches(in: raw, range: NSRange(location: 0, length: ns.length)) {
             let attrs = ns.substring(with: match.range(at: 1)).split(separator: ",")
             guard attrs.count >= 4, let time = Double(attrs[0]) else { continue }
             let mode = Int(attrs[1]) ?? 1
@@ -177,13 +194,36 @@ struct DanmakuOverlay: View {
         .allowsHitTesting(false)
     }
 
+    /// 二分定位时间窗口 [currentTime - scrollDuration, currentTime]，从 O(N) 降为 O(log N + K)。
     private var visibleItems: [(offset: Int, element: DanmakuItem)] {
-        items.enumerated().filter { entry in
-            let dt = currentTime - entry.element.time
-            return entry.element.mode == 4 || entry.element.mode == 5
-                ? dt >= 0 && dt < 4
-                : dt >= 0 && dt < scrollDuration
+        guard !items.isEmpty else { return [] }
+        let windowStart = currentTime - scrollDuration
+        // 二分找首个 time >= windowStart 的位置
+        var lo = 0
+        var hi = items.count
+        while lo < hi {
+            let mid = (lo + hi) >> 1
+            if items[mid].time < windowStart {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
         }
+        var result: [(offset: Int, element: DanmakuItem)] = []
+        result.reserveCapacity(32)
+        var i = lo
+        while i < items.count {
+            let item = items[i]
+            if item.time > currentTime { break }
+            let dt = currentTime - item.time
+            let active = (item.mode == 4 || item.mode == 5) ? (dt >= 0 && dt < 4) : (dt >= 0 && dt < scrollDuration)
+            if active {
+                result.append((i, item))
+                if result.count >= 64 { break } // 弹幕风暴上限保护，防止主线程掉帧
+            }
+            i += 1
+        }
+        return result
     }
 
     private func color(_ value: UInt32) -> Color {

@@ -1,14 +1,50 @@
 import SwiftUI
 import UIKit
 
-/// 首页数据缓存（进程级）：深/浅切换或视图重建时 @State 会重置，
-/// 若只靠 @State + 重载，源站偶发空结果/失败就会把海报清成空状态。
-/// 缓存命中直接恢复，重载失败/空结果不覆盖已有海报。
+/// 首页与分类数据二级 SWR 缓存（内存 + 磁盘快照）：
+/// 切源、切分类、冷启动 1 帧内瞬出上次内容，过期数据在后台静默刷新。
 final class HomeDataCache {
     static let shared = HomeDataCache()
+
+    struct HomeSnapshot: Codable {
+        var categories: [MediaCategory]
+        var items: [MediaItem]
+    }
+
     var sourceId: UUID?
     var categories: [MediaCategory] = []
     var items: [MediaItem] = []
+
+    func lookupHome(sourceId: UUID) -> CacheLookup<HomeSnapshot> {
+        LocalCache.shared.lookup(namespace: "home", key: sourceId.uuidString, as: HomeSnapshot.self)
+    }
+
+    func storeHome(sourceId: UUID, categories: [MediaCategory], items: [MediaItem]) {
+        self.sourceId = sourceId
+        self.categories = categories
+        self.items = items
+        LocalCache.shared.store(
+            HomeSnapshot(categories: categories, items: items),
+            namespace: "home",
+            key: sourceId.uuidString,
+            ttl: 300,
+            staleTTL: 86400 * 7
+        )
+    }
+
+    func lookupCategory(sourceId: UUID, categoryId: String) -> CacheLookup<[MediaItem]> {
+        LocalCache.shared.lookup(namespace: "category", key: "\(sourceId.uuidString)#\(categoryId)", as: [MediaItem].self)
+    }
+
+    func storeCategory(sourceId: UUID, categoryId: String, items: [MediaItem]) {
+        LocalCache.shared.store(
+            items,
+            namespace: "category",
+            key: "\(sourceId.uuidString)#\(categoryId)",
+            ttl: 180,
+            staleTTL: 86400
+        )
+    }
 }
 
 /// 首页：当前源分类横滑 + 海报网格 + 下拉刷新；无源时引导添加。
@@ -33,6 +69,7 @@ struct HomeView: View {
     @State private var isLoadingMore = false
     /// 推荐模式翻页：home 接口无分页，用首个分类续页喂「为你挑的」海报墙。
     @State private var recommendPage = 0
+    @State private var categoryTask: Task<Void, Never>? = nil
     @State private var recommendHasMore = true
     @State private var loadMoreFailed = false
 
@@ -557,7 +594,8 @@ struct HomeView: View {
                 }
                 ForEach(categories) { category in
                     chip(title: category.name, isSelected: selectedCategoryId == category.id) {
-                        Task { await loadCategory(category) }
+                        categoryTask?.cancel()
+                        categoryTask = Task { await loadCategory(category) }
                     }
                 }
             }
@@ -573,55 +611,95 @@ struct HomeView: View {
 
     private func restoreCache() {
         let cache = HomeDataCache.shared
-        guard let source = store.currentSource, cache.sourceId == source.id,
-              !cache.items.isEmpty else { return }
-        categories = cache.categories
-        homeItems = cache.items
-        if selectedCategoryId == nil { items = cache.items }
-        hasLoaded = true
+        guard let source = store.currentSource else { return }
+        if cache.sourceId == source.id, !cache.items.isEmpty {
+            categories = cache.categories
+            homeItems = cache.items
+            if selectedCategoryId == nil { items = cache.items }
+            hasLoaded = true
+            return
+        }
+        if let snap = cache.lookupHome(sourceId: source.id).value, !snap.items.isEmpty {
+            categories = snap.categories
+            homeItems = snap.items
+            if selectedCategoryId == nil { items = snap.items }
+            cache.sourceId = source.id
+            cache.categories = snap.categories
+            cache.items = snap.items
+            hasLoaded = true
+        }
     }
 
     private func reload(force: Bool = false) async {
+        categoryTask?.cancel()
         guard let source = store.currentSource else {
-            // 无源才清；有源时任何重载都不先清海报。
             categories = []
             homeItems = []
             items = []
             hasLoaded = true
             return
         }
-        // 已有该源缓存且非下拉刷新：不重载（深色切换/切 Tab 回来零闪烁）。
-        if !force, HomeDataCache.shared.sourceId == source.id,
-           !HomeDataCache.shared.items.isEmpty {
-            restoreCache()
-            return
+        // SWR 二级缓存：fresh 直接秒出零网络；stale 先秒出再静默后台刷新。
+        var hasDisplayedCache = false
+        if !force {
+            switch HomeDataCache.shared.lookupHome(sourceId: source.id) {
+            case .fresh(let snap) where !snap.items.isEmpty:
+                applyHomeResult(source: source, categories: snap.categories, items: snap.items, persist: false)
+                hasLoaded = true
+                return
+            case .stale(let snap) where !snap.items.isEmpty:
+                applyHomeResult(source: source, categories: snap.categories, items: snap.items, persist: false)
+                hasLoaded = true
+                hasDisplayedCache = true
+            default:
+                break
+            }
         }
-        isLoading = true
+        if !hasDisplayedCache { isLoading = true }
         defer { isLoading = false; hasLoaded = true }
+        let start = CFAbsoluteTimeGetCurrent()
         do {
             let engine = EngineRegistry.shared.engine(for: source)
             let result = try await engine.home(config: source)
-            // 空结果不覆盖已有海报（源站偶发空返回 != 真没内容）。
+            let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000
+            SourceHealthTracker.shared.record(sourceId: source.id, elapsedMs: elapsedMs, succeeded: !result.items.isEmpty)
+            guard store.currentSource?.id == source.id else { return }
             if result.items.isEmpty, !homeItems.isEmpty,
                HomeDataCache.shared.sourceId == source.id {
                 return
             }
-            categories = result.categories
-            homeItems = result.items
-            selectedCategoryId = nil
-            categoryPage = 1
-            categoryHasMore = false
-            recommendPage = 0
-            recommendHasMore = true
-            loadMoreFailed = false
-            items = result.items
-            HomeDataCache.shared.sourceId = source.id
-            HomeDataCache.shared.categories = result.categories
-            HomeDataCache.shared.items = result.items
-            AppLogger.shared.log("HOME", "源 \(source.name) 首页加载完成: 分类 \(result.categories.count) / 条目 \(result.items.count)")
+            applyHomeResult(source: source, categories: result.categories, items: result.items, persist: true)
+            PosterImageLoader.shared.prefetch(urls: result.items.prefix(12).map(\.posterURL))
+            AppLogger.shared.log("HOME", "源 \(source.name) 首页加载完成: 分类 \(result.categories.count) / 条目 \(result.items.count) \(Int(elapsedMs))ms")
         } catch {
+            let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000
+            SourceHealthTracker.shared.record(sourceId: source.id, elapsedMs: elapsedMs, succeeded: false)
             AppLogger.shared.log("HOME", "源 \(source.name) 首页加载失败: \(error.localizedDescription)")
-            errorMessage = error.localizedDescription
+            if !hasDisplayedCache {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func applyHomeResult(source: SourceConfig,
+                                 categories newCategories: [MediaCategory],
+                                 items newItems: [MediaItem],
+                                 persist: Bool) {
+        categories = newCategories
+        homeItems = newItems
+        selectedCategoryId = nil
+        categoryPage = 1
+        categoryHasMore = false
+        recommendPage = 0
+        recommendHasMore = true
+        loadMoreFailed = false
+        items = newItems
+        if persist {
+            HomeDataCache.shared.storeHome(sourceId: source.id, categories: newCategories, items: newItems)
+        } else {
+            HomeDataCache.shared.sourceId = source.id
+            HomeDataCache.shared.categories = newCategories
+            HomeDataCache.shared.items = newItems
         }
     }
 
@@ -630,18 +708,45 @@ struct HomeView: View {
         withMMAnimation(MMDesign.Motion.spring) { selectedCategoryId = category.id }
         categoryPage = 1
         categoryHasMore = false
-        isLoading = true
-        defer { isLoading = false }
+
+        var hasDisplayedCache = false
+        switch HomeDataCache.shared.lookupCategory(sourceId: source.id, categoryId: category.id) {
+        case .fresh(let cached) where !cached.isEmpty:
+            items = cached
+            categoryHasMore = true
+            isLoading = false
+            return
+        case .stale(let cached) where !cached.isEmpty:
+            items = cached
+            categoryHasMore = true
+            hasDisplayedCache = true
+        default:
+            break
+        }
+
+        if !hasDisplayedCache { isLoading = true }
+        defer {
+            if selectedCategoryId == category.id { isLoading = false }
+        }
+        let start = CFAbsoluteTimeGetCurrent()
         do {
             let engine = EngineRegistry.shared.engine(for: source)
             let fetched = try await engine.category(config: source, categoryId: category.id, page: 1)
-            // 切分类后旧请求晚到不覆盖新分类。
-            guard selectedCategoryId == category.id else { return }
+            let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000
+            SourceHealthTracker.shared.record(sourceId: source.id, elapsedMs: elapsedMs, succeeded: !fetched.isEmpty)
+            guard !Task.isCancelled, selectedCategoryId == category.id else { return }
+            if !fetched.isEmpty {
+                HomeDataCache.shared.storeCategory(sourceId: source.id, categoryId: category.id, items: fetched)
+                PosterImageLoader.shared.prefetch(urls: fetched.prefix(12).map(\.posterURL))
+            }
             if !fetched.isEmpty || items.isEmpty { withMMAnimation(MMDesign.Motion.spring) { items = fetched } }
             categoryHasMore = !fetched.isEmpty
         } catch {
+            guard !Task.isCancelled, selectedCategoryId == category.id else { return }
             AppLogger.shared.log("HOME", "分类 \(category.name) 加载失败: \(error.localizedDescription)")
-            errorMessage = error.localizedDescription
+            if !hasDisplayedCache {
+                errorMessage = error.localizedDescription
+            }
         }
     }
 
@@ -750,11 +855,14 @@ private struct HeroRatingBadge: View {
         }
     }
 
+    private static let remarksScoreRegex = try? NSRegularExpression(
+        pattern: #"(?:评分|score)?\s*([0-9](?:\.[0-9])?)\s*分"#,
+        options: .caseInsensitive
+    )
+
     /// 从 remarks（如「8.7分」「评分8.7」）解析评分；无评分返回 nil。
     private static func remarksScore(_ remarks: String?) -> Double? {
-        guard let remarks else { return nil }
-        let pattern = #"(?:评分|score)?\s*([0-9](?:\.[0-9])?)\s*分"#
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive),
+        guard let remarks, let regex = remarksScoreRegex,
               let match = regex.firstMatch(in: remarks, range: NSRange(remarks.startIndex..., in: remarks)),
               let range = Range(match.range(at: 1), in: remarks),
               let value = Double(remarks[range]), value > 0, value <= 10

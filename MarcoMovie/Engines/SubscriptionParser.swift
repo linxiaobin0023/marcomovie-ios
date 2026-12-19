@@ -39,7 +39,9 @@ enum SubscriptionParser {
     /// `subscriptionId` 写入每个源的 subscriptionId。
     static func parse(text: String, baseURL: URL?, subscriptionId: UUID) throws -> ParsedSubscription {
         let root = try parseJSONObject(text: text)
-        let spiderJar = resolveURL(cleanJar(stringValue(root["spider"])), base: baseURL)
+        let spiderSpec = parseJarSpec(stringValue(root["spider"]))
+        let spiderJar = resolveURL(spiderSpec.url, base: baseURL)
+        let spiderJarMD5 = spiderSpec.md5
         let livesCount = (root["lives"] as? [Any])?.count ?? 0
         let rawParses = root["parses"] as? [Any] ?? []
         let parsesCount = rawParses.count
@@ -56,6 +58,7 @@ enum SubscriptionParser {
                                        index: index,
                                        baseURL: baseURL,
                                        spiderJar: spiderJar,
+                                       spiderJarMD5: spiderJarMD5,
                                        subscriptionId: subscriptionId) else {
                 continue
             }
@@ -111,6 +114,7 @@ enum SubscriptionParser {
                                   index: Int,
                                   baseURL: URL?,
                                   spiderJar: String?,
+                                  spiderJarMD5: String?,
                                   subscriptionId: UUID) -> SourceConfig? {
         let key = stringValue(dict["key"]) ?? "site-\(index)"
         let name = stringValue(dict["name"]) ?? key
@@ -118,10 +122,12 @@ enum SubscriptionParser {
         let rawAPI = stringValue(dict["api"]) ?? ""
         let api = resolveURL(rawAPI, base: baseURL) ?? rawAPI
         let ext = extString(dict["ext"], base: baseURL)
-        let siteJar = resolveURL(cleanJar(stringValue(dict["jar"])), base: baseURL)
+        let siteJarSpec = parseJarSpec(stringValue(dict["jar"]))
+        let siteJar = resolveURL(siteJarSpec.url, base: baseURL)
 
         let kind: SourceKind
         var jar: String? = nil
+        var jarMD5: String? = nil
         var pending = false
         let apiLower = api.lowercased()
         let extLower = (ext ?? "").lowercased()
@@ -138,7 +144,13 @@ enum SubscriptionParser {
             kind = .python
         case 3:
             kind = .cspJar
-            jar = siteJar ?? spiderJar
+            if let siteJar {
+                jar = siteJar
+                jarMD5 = siteJarSpec.md5
+            } else {
+                jar = spiderJar
+                jarMD5 = spiderJarMD5
+            }
         default:
             // type 0（XML CMS）等暂未支持：保留条目并标注。
             kind = .httpCms
@@ -158,6 +170,7 @@ enum SubscriptionParser {
             api: api,
             ext: ext,
             jar: jar,
+            jarMD5: jarMD5,
             headers: headers,
             enabled: true,
             order: index,
@@ -185,8 +198,9 @@ enum SubscriptionParser {
         if candidate.hasPrefix("\u{FEFF}") {
             candidate = String(candidate.dropFirst())
         }
-        // 整体 Base64 编码的配置（TVBox 生态常见）。
-        if !candidate.hasPrefix("{") && !candidate.hasPrefix("[") {
+        // 整体 Base64 编码的配置（TVBox 生态常见）；注释或 HTML 开头直接跳过避免整文拆分。
+        if !candidate.hasPrefix("{") && !candidate.hasPrefix("[")
+            && !candidate.hasPrefix("//") && !candidate.hasPrefix("/*") && !candidate.hasPrefix("<") {
             let compact = candidate.components(separatedBy: .whitespacesAndNewlines).joined()
             if let data = Data(base64Encoded: compact),
                let decoded = String(data: data, encoding: .utf8),
@@ -391,12 +405,24 @@ enum SubscriptionParser {
         return stringValue(value)
     }
 
-    /// spider/jar 字段可能带 ";md5;<hash>" 后缀，剥掉只留 URL。
-    private static func cleanJar(_ raw: String?) -> String? {
-        guard let raw else { return nil }
-        let cleaned = raw.components(separatedBy: ";").first?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return (cleaned?.isEmpty == false) ? cleaned : nil
+    /// spider/jar 字段可能带 ";md5;<hash>" 后缀，分别拆出 URL 与合法 32 位 hex md5。
+    static func parseJarSpec(_ raw: String?) -> (url: String?, md5: String?) {
+        guard let raw else { return (nil, nil) }
+        let parts = raw.components(separatedBy: ";")
+        let cleaned = parts.first?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let url = (cleaned?.isEmpty == false) ? cleaned : nil
+        var md5: String? = nil
+        for i in 1..<parts.count {
+            if parts[i].trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "md5",
+               i + 1 < parts.count {
+                let candidate = parts[i + 1].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if candidate.count == 32, candidate.allSatisfy({ $0.isHexDigit }) {
+                    md5 = candidate
+                }
+                break
+            }
+        }
+        return (url, md5)
     }
 
     /// 相对地址按订阅 URL 解析；已是 http(s) 或非路径形态（csp_ 类名、JSON 串）原样返回。
@@ -443,20 +469,22 @@ enum SubscriptionImporter {
         return parsed
     }
 
+    private static let htmlRedirectRegexes: [NSRegularExpression] = [
+        #"(?i)<meta[^>]+http-equiv\s*=\s*["']refresh["'][^>]+content\s*=\s*["'][^"']*url\s*=\s*([^"'>]+)"#,
+        #"(?i)(?:window\.)?location(?:\.href)?\s*=\s*["']([^"']+)["']"#,
+        #"(?i)location\.replace\(\s*["']([^"']+)["']"#,
+    ].compactMap { try? NSRegularExpression(pattern: $0) }
+
     /// 从 HTML 跳转页提取目标：meta refresh、location.href/window.location 赋值。
     static func htmlRedirectTarget(in text: String, base: URL) -> URL? {
         let head = String(text.prefix(8192))
-        guard head.lowercased().contains("<html") || head.lowercased().contains("<!doctype") else {
+        let lowerHead = head.lowercased()
+        guard lowerHead.contains("<html") || lowerHead.contains("<!doctype") else {
             return nil
         }
-        let patterns = [
-            #"(?i)<meta[^>]+http-equiv\s*=\s*["']refresh["'][^>]+content\s*=\s*["'][^"']*url\s*=\s*([^"'>]+)"#,
-            #"(?i)(?:window\.)?location(?:\.href)?\s*=\s*["']([^"']+)["']"#,
-            #"(?i)location\.replace\(\s*["']([^"']+)["']"#,
-        ]
-        for pattern in patterns {
-            guard let regex = try? NSRegularExpression(pattern: pattern),
-                  let match = regex.firstMatch(in: head, range: NSRange(head.startIndex..., in: head)),
+        let rangeAll = NSRange(head.startIndex..., in: head)
+        for regex in htmlRedirectRegexes {
+            guard let match = regex.firstMatch(in: head, range: rangeAll),
                   match.numberOfRanges > 1,
                   let range = Range(match.range(at: 1), in: head) else { continue }
             let raw = head[range].trimmingCharacters(in: .whitespacesAndNewlines)

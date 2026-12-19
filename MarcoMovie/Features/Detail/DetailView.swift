@@ -31,6 +31,10 @@ struct DetailView: View {
     @State private var posterDominant: Color? = nil
     /// 主色对应的海报 URL，作动画触发值（不依赖 Color 的 Equatable）。
     @State private var posterDominantKey: String? = nil
+    /// 跨小窗与全屏共享的播放器会话（切全屏零重建、不断流）。
+    @StateObject private var playerSession = PlayerSession()
+    /// 标记正在由小窗移交至全屏（抑制小窗 onDisappear 暂停）。
+    @State private var handingOffToFullscreen = false
     /// 秒播预加载缓存：key=线路名|集 id，值带时间戳（直链可能过期，TTL 内才命中）。
     @State private var preloadedResults: [String: (result: PlayResult, at: Date)] = [:]
     /// 进行中的预解析任务（点播放时若正预解析同一集，等它完成而非重复解析）。
@@ -51,6 +55,7 @@ struct DetailView: View {
         let episodeTitle: String
         let resumePosition: Double
         let lineIndex: Int
+        let reusingLoadedPlayback: Bool
     }
 
     /// 历史记录（选集记忆/续播）。
@@ -141,7 +146,9 @@ struct DetailView: View {
                      overview: displayItem.description ?? tmdb?.overview,
                      meta: metaLine)
         }
-        .fullScreenCover(item: $presentation) { presentation in
+        .fullScreenCover(item: $presentation, onDismiss: {
+            handingOffToFullscreen = false
+        }) { presentation in
             PlayerView(
                 title: presentation.title,
                 result: presentation.result,
@@ -160,25 +167,24 @@ struct DetailView: View {
                 initialLineIndex: presentation.lineIndex,
                 initialEpisodeTitle: presentation.episodeTitle,
                 onResolveEpisode: { line, episode in
-                    let engine = EngineRegistry.shared.engine(for: source)
-                    let resolved = try await engine.play(config: source, episode: episode)
-                    store.recordHistory(item: displayItem, source: source,
-                                        episodeTitle: episode.title)
-                    AppLogger.shared.log("DETAIL", "播放器内切换 \(line.name) \(episode.title)")
-                    return resolved
+                    try await resolveEpisodeWithPreload(line: line, episode: episode)
+                },
+                session: playerSession,
+                reusingLoadedPlayback: presentation.reusingLoadedPlayback,
+                onPreloadNextEpisode: { line, episode in
+                    startPreload(episode, lineName: line.name)
                 })
         }
         .mmAnimation(MMDesign.Motion.spring, value: selectedLineIndex)
         .mmAnimation(MMDesign.Motion.spring, value: inline == nil)
         .mmAnimation(MMDesign.Motion.fade, value: isLoading)
         .task {
-            await loadDetail()
-            // 秒播预加载：详情一到就并行预解析「继续/首集」，与 TMDB 查询、
-            // 用户浏览同时进行；点播放命中缓存直达小窗，不等解析。
-            preloadContinueOrFirst()
+            // 详情加载与 TMDB 查询完全并行，互不阻塞。
             async let tmdbFetch = fetchTMDB()
-            // 视频同款：进详情自动小窗续播上次集（无历史不自动播）。
-            // play() 会等同一集的预解析完成，不重复解析。
+            await loadDetail()
+            // 秒播预加载：详情一到就并行预解析「继续/首集」，点播放命中缓存直达小窗。
+            preloadContinueOrFirst()
+            // 进详情自动小窗续播上次集（无历史不自动播）；play() 复用进行中预解析。
             if inline == nil, let record = historyRecord,
                let target = episode(matchingTitle: record.episodeTitle) {
                 await play(target.episode, lineName: target.line.name)
@@ -193,9 +199,11 @@ struct DetailView: View {
             startPreload(first, lineName: detail.lines[selectedLineIndex].name)
         }
         .onDisappear {
-            // 离开详情取消未完成的预解析，避免后台白跑引擎。
+            // 弹出全屏播放器时不要取消预加载任务或停播，仅真正离开详情页时清理。
+            guard presentation == nil && !handingOffToFullscreen else { return }
             preloadTasks.values.forEach { $0.cancel() }
             preloadTasks.removeAll()
+            playerSession.pauseAll()
         }
     }
 
@@ -240,15 +248,16 @@ struct DetailView: View {
         (posterDominant ?? .black).mmDimmed(0.45)
     }
 
-    /// 海报加载后提取主色（提取器内按 URL 缓存，降采样 24×24 开销可忽略）。
+    /// 海报加载后在后台提取主色（降采样 24×24，零主线程阻塞）。
     private func updatePosterDominant(_ image: UIImage, cacheKey: String) {
-        guard cacheKey != posterDominantKey,
-              let color = PosterColorExtractor.dominantColor(for: image,
-                                                             cacheKey: cacheKey)
-        else { return }
-        withAnimation(.easeInOut(duration: 0.6)) {
-            posterDominant = color
-            posterDominantKey = cacheKey
+        guard cacheKey != posterDominantKey else { return }
+        Task {
+            guard let color = await PosterColorExtractor.dominantColorAsync(for: image, cacheKey: cacheKey)
+            else { return }
+            withAnimation(.easeInOut(duration: 0.6)) {
+                posterDominant = color
+                posterDominantKey = cacheKey
+            }
         }
     }
 
@@ -285,20 +294,29 @@ struct DetailView: View {
                     .animation(.easeInOut(duration: 0.6), value: posterDominantKey)
                 if let inline {
                     InlineMiniPlayer(
+                        session: playerSession,
+                        avEngine: playerSession.avEngine,
+                        mpvEngine: playerSession.mpvEngine,
                         result: inline.result,
                         qualityLabel: qualityLabel(for: inline),
                         resume: inline.resume,
-                        onClose: { withMMAnimation(MMDesign.Motion.spring) { self.inline = nil } },
-                        onFullscreen: { position in
-                            // 小窗→全屏：先收小窗再呈现全屏（旋转动画接续），
-                            // 避免两层同时硬切。
+                        isHandingOff: handingOffToFullscreen,
+                        onClose: {
+                            playerSession.pauseAll()
                             withMMAnimation(MMDesign.Motion.spring) { self.inline = nil }
+                        },
+                        onFullscreen: { position in
+                            // 小窗→全屏无缝移交：保留正在播放的 playerSession 句柄，不暂停不重载，
+                            // 全屏 PlayerView 直接挂载同一引擎，零黑屏、零二次缓冲。
+                            handingOffToFullscreen = true
+                            self.inline = nil
                             presentation = PlayerPresentation(
                                 title: "\(displayItem.title) \(inline.episode.title)",
                                 result: inline.result,
                                 episodeTitle: inline.episode.title,
                                 resumePosition: position,
-                                lineIndex: detail?.lines.firstIndex(where: { $0.name == inline.lineName }) ?? selectedLineIndex)
+                                lineIndex: detail?.lines.firstIndex(where: { $0.name == inline.lineName }) ?? selectedLineIndex,
+                                reusingLoadedPlayback: true)
                         },
                         onProgress: { position, duration in
                             store.updateHistoryProgress(itemId: displayItem.id, sourceId: source.id,
@@ -764,16 +782,73 @@ struct DetailView: View {
 
     private func loadDetail() async {
         guard detail == nil else { return }
-        isLoading = true
+        let cacheKey = "\(source.id.uuidString)::\(item.id)"
+        var showedCache = false
+        switch LocalCache.shared.lookup(namespace: "detail", key: cacheKey, as: MediaDetail.self) {
+        case .fresh(let cached):
+            detail = cached
+            AppLogger.shared.log("DETAIL", "\(item.title) 命中详情缓存: 线路 \(cached.lines.count)")
+            return
+        case .stale(let cached):
+            detail = cached
+            showedCache = true
+        case .miss:
+            break
+        }
+        isLoading = !showedCache
         defer { isLoading = false }
+        let start = Date()
         do {
             let engine = EngineRegistry.shared.engine(for: source)
-            detail = try await engine.detail(config: source, itemId: item.id)
-            AppLogger.shared.log("DETAIL", "\(item.title) 详情加载完成: 线路 \(detail?.lines.count ?? 0)")
+            let fetched = try await engine.detail(config: source, itemId: item.id)
+            detail = fetched
+            LocalCache.shared.store(fetched, namespace: "detail", key: cacheKey,
+                                    ttl: 300, staleTTL: 86_400)
+            SourceHealthTracker.shared.record(
+                sourceId: source.id,
+                elapsedMs: Date().timeIntervalSince(start) * 1000,
+                succeeded: true)
+            AppLogger.shared.log("DETAIL", "\(item.title) 详情加载完成: 线路 \(fetched.lines.count)")
         } catch {
+            SourceHealthTracker.shared.record(
+                sourceId: source.id,
+                elapsedMs: Date().timeIntervalSince(start) * 1000,
+                succeeded: false)
             AppLogger.shared.log("DETAIL", "\(item.title) 详情加载失败: \(error.localizedDescription)")
-            errorMessage = error.localizedDescription
+            if !showedCache {
+                errorMessage = error.localizedDescription
+            }
         }
+    }
+
+    /// 播放器内选集/连播解析：优先命中 DetailView 的预加载缓存或等待在途预解析，
+    /// 命中后顺手预解析下一集，实现连播 0 等待。
+    private func resolveEpisodeWithPreload(line: PlayLine, episode: PlayEpisode) async throws -> PlayResult {
+        let key = preloadKey(episode, lineName: line.name)
+        var resolved: PlayResult?
+        if let cached = validPreloaded(key) {
+            AppLogger.shared.log("DETAIL", "播放器内切换命中预加载: \(line.name) \(episode.title)")
+            resolved = cached
+        } else if let task = preloadTasks[key] {
+            await task.value
+            resolved = validPreloaded(key)
+        }
+        let finalResult: PlayResult
+        if let resolved {
+            finalResult = resolved
+        } else {
+            let engine = EngineRegistry.shared.engine(for: source)
+            let fresh = try await engine.play(config: source, episode: episode)
+            preloadedResults[key] = (fresh, Date())
+            finalResult = fresh
+        }
+        store.recordHistory(item: displayItem, source: source, episodeTitle: episode.title)
+        AppLogger.shared.log("DETAIL", "播放器内切换 \(line.name) \(episode.title)")
+        if let idx = line.episodes.firstIndex(where: { $0.id == episode.id }),
+           idx + 1 < line.episodes.count {
+            startPreload(line.episodes[idx + 1], lineName: line.name)
+        }
+        return finalResult
     }
 
     private func isLastWatched(_ episode: PlayEpisode) -> Bool {
@@ -881,14 +956,11 @@ struct DetailView: View {
         }
     }
 
-    /// 后台预解析一集并缓存结果 + 预连接直链 host。失败静默（只记日志），
-    /// 用户真点播放时走正常解析并正常报错，不因预加载失败提前打扰。
+    /// 后台预解析一集并缓存结果 + 轻量预热 AVAsset（不再发阻塞 5s 的 HEAD preconnect）。
     private func startPreload(_ episode: PlayEpisode, lineName: String) {
         let key = preloadKey(episode, lineName: lineName)
         guard validPreloaded(key) == nil, preloadTasks[key] == nil else { return }
         let source = self.source
-        // DetailView 是 struct，强捕获 self 只是拷贝视图值，@State 存储共享；
-        // 离开页面时 onDisappear 取消任务，不会泄漏。
         preloadTasks[key] = Task {
             defer { self.preloadTasks[key] = nil }
             do {
@@ -897,33 +969,15 @@ struct DetailView: View {
                 guard !Task.isCancelled else { return }
                 self.preloadedResults[key] = (result, Date())
                 AppLogger.shared.log("DETAIL", "预解析完成: \(episode.title) -> \(result.url)")
-                AVPlayerEngine.prewarm(result: result)
-                await self.preconnect(result)
+                if PlayerEngineSelection.preferredKind(for: result) == .avPlayer {
+                    AVPlayerEngine.prewarm(result: result)
+                }
             } catch {
                 if !Task.isCancelled {
                     AppLogger.shared.log("DETAIL", "预解析失败(静默): \(episode.title) \(error.localizedDescription)")
                 }
             }
         }
-    }
-
-    /// 预连接直链 host：带播放请求头发 HEAD，暖 DNS/TLS/连接池，
-    /// 点播放时小窗起播少等一次建连。本地代理/磁力跳过（HEAD 可能
-    /// 触发代理侧解析或下载）；失败忽略，不影响播放。
-    private func preconnect(_ result: PlayResult) async {
-        guard let url = URL(string: result.url),
-              let scheme = url.scheme?.lowercased(),
-              scheme == "http" || scheme == "https",
-              let host = url.host?.lowercased(),
-              host != "localhost", host != "127.0.0.1", host != "::1"
-        else { return }
-        var request = URLRequest(url: url)
-        request.httpMethod = "HEAD"
-        request.timeoutInterval = 5
-        for (field, value) in result.headers {
-            request.setValue(value, forHTTPHeaderField: field)
-        }
-        _ = try? await URLSession.shared.data(for: request)
     }
 
     private func play(_ episode: PlayEpisode, lineName: String) async {
@@ -1002,35 +1056,36 @@ struct DetailView: View {
 
 // MARK: - 内嵌小窗播放器
 
-/// 详情页小窗：画质徽章、关闭、进度、暂停、全屏。mpv 专有格式
-/// AVPlayer 放不了时显示海报占位，点全屏走双引擎播放页。
+/// 详情页小窗：画质徽章、关闭、进度、暂停、全屏。
+/// 共享 `PlayerSession` 双引擎（AVPlayer + mpv 皆可小窗直播，切全屏无缝接管不重载）。
 private struct InlineMiniPlayer: View {
+    let session: PlayerSession
+    @ObservedObject var avEngine: AVPlayerEngine
+    @ObservedObject var mpvEngine: MPVPlayerEngine
     let result: PlayResult
     let qualityLabel: String
     let resume: Double
+    let isHandingOff: Bool
     let onClose: () -> Void
     let onFullscreen: (Double) -> Void
     let onProgress: (Double, Double) -> Void
 
-    @StateObject private var engine = AVPlayerEngine()
     @State private var lastReported: Double = -10
     @State private var techBadges: [String] = []
+    @State private var activeKind: PlayerEngineKind = .avPlayer
 
-    private var canInline: Bool {
-        PlayerEngineSelection.preferredKind(for: result) == .avPlayer
-    }
+    private var isPlaying: Bool { activeKind == .avPlayer ? avEngine.isPlaying : mpvEngine.isPlaying }
+    private var isBuffering: Bool { activeKind == .avPlayer ? avEngine.isBuffering : mpvEngine.isBuffering }
+    private var currentTime: Double { activeKind == .avPlayer ? avEngine.currentTime : mpvEngine.currentTime }
+    private var duration: Double { activeKind == .avPlayer ? avEngine.duration : mpvEngine.duration }
 
     var body: some View {
         ZStack {
             Color.black
-            if canInline {
-                InlinePlayerLayer(player: engine.player)
+            if activeKind == .avPlayer {
+                InlinePlayerLayer(player: avEngine.player)
             } else {
-                VStack(spacing: 8) {
-                    Image(systemName: "play.rectangle.fill")
-                        .font(.system(size: 30)).foregroundColor(.white.opacity(0.85))
-                    Text("点全屏播放").font(.system(size: 13)).foregroundColor(.white.opacity(0.7))
-                }
+                MPVRenderView(engine: mpvEngine)
             }
             VStack {
                 HStack(spacing: 8) {
@@ -1057,20 +1112,24 @@ private struct InlineMiniPlayer: View {
                     .accessibilityLabel("关闭小窗")
                 }
                 Spacer()
-                if engine.isBuffering && canInline {
+                if isBuffering {
                     ProgressView().tint(.white)
                     Spacer()
                 }
                 HStack(spacing: 12) {
                     Button {
-                        engine.isPlaying ? engine.pause() : engine.play()
+                        if activeKind == .avPlayer {
+                            avEngine.isPlaying ? avEngine.pause() : avEngine.play()
+                        } else {
+                            mpvEngine.isPlaying ? mpvEngine.pause() : mpvEngine.play()
+                        }
                     } label: {
-                        Image(systemName: engine.isPlaying ? "pause.fill" : "play.fill")
+                        Image(systemName: isPlaying ? "pause.fill" : "play.fill")
                             .font(.system(size: 15, weight: .semibold)).foregroundColor(.white)
                             .frame(width: 34, height: 34).contentShape(Circle())
                     }
-                    .accessibilityLabel(engine.isPlaying ? "暂停" : "播放")
-                    Text(PlayerView.formatTime(engine.currentTime))
+                    .accessibilityLabel(isPlaying ? "暂停" : "播放")
+                    Text(PlayerView.formatTime(currentTime))
                         .font(.system(size: 12).monospacedDigit()).foregroundColor(.white)
                     GeometryReader { geo in
                         ZStack(alignment: .leading) {
@@ -1080,9 +1139,9 @@ private struct InlineMiniPlayer: View {
                         }
                     }
                     .frame(height: 4)
-                    Text(PlayerView.formatTime(engine.duration))
+                    Text(PlayerView.formatTime(duration))
                         .font(.system(size: 12).monospacedDigit()).foregroundColor(.white.opacity(0.85))
-                    Button { onFullscreen(engine.currentTime) } label: {
+                    Button { onFullscreen(currentTime) } label: {
                         Image(systemName: "arrow.up.left.and.arrow.down.right")
                             .font(.system(size: 14, weight: .semibold)).foregroundColor(.white)
                             .frame(width: 34, height: 34).contentShape(Circle())
@@ -1099,27 +1158,41 @@ private struct InlineMiniPlayer: View {
         .overlay(RoundedRectangle(cornerRadius: 14).stroke(.white.opacity(0.18), lineWidth: 0.7))
         .shadow(color: .black.opacity(0.5), radius: 24, y: 10)
         .onAppear {
-            guard canInline else { return }
-            engine.load(result: result, startAt: resume)
-            engine.play()
-            Task { await loadTechBadges() }
+            let preferred = PlayerEngineSelection.preferredKind(for: result)
+            activeKind = preferred
+            session.activeURL = result.url
+            session.activeKind = preferred
+            if preferred == .avPlayer {
+                mpvEngine.pause()
+                avEngine.load(result: result, startAt: resume)
+                avEngine.play()
+                Task { await loadTechBadges() }
+            } else {
+                avEngine.pause()
+                mpvEngine.load(result: result, startAt: resume)
+                mpvEngine.play()
+            }
         }
-        .onDisappear { engine.pause() }
-        .onChange(of: engine.currentTime) { time in
+        .onDisappear {
+            // 移交全屏时不断流；普通收起小窗才暂停。
+            guard !isHandingOff else { return }
+            session.pauseAll()
+        }
+        .onChange(of: currentTime) { time in
             if abs(time - lastReported) >= 5 {
                 lastReported = time
-                onProgress(time, engine.duration)
+                onProgress(time, duration)
             }
         }
     }
 
     private var progress: Double {
-        engine.duration > 0 ? min(max(engine.currentTime / engine.duration, 0), 1) : 0
+        duration > 0 ? min(max(currentTime / duration, 0), 1) : 0
     }
 
     /// 小窗技术徽章：帧率 + 音频编码（AVAsset 轨道信息，取不到不显示）。
     private func loadTechBadges() async {
-        guard let asset = engine.player.currentItem?.asset else { return }
+        guard let asset = avEngine.player.currentItem?.asset else { return }
         var badges: [String] = []
         if let video = try? await asset.loadTracks(withMediaType: .video).first,
            let rate = try? await video.load(.nominalFrameRate), rate > 0 {

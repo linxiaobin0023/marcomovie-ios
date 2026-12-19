@@ -110,14 +110,16 @@ struct CloudAccount: Identifiable, Codable, Equatable {
         try c.encode(serverURL, forKey: .serverURL)
         try c.encode(username, forKey: .username)
         try c.encode(createdAt, forKey: .createdAt)
-        let json = (try? JSONEncoder().encode(secrets))
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        let json = (try? encoder.encode(secrets))
             .flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
-        try c.encode(secrets.isEmpty ? "" : SecretVault.encrypt(json), forKey: .secrets)
+        try c.encode(secrets.isEmpty ? "" : SecretVault.encryptCached(json), forKey: .secrets)
     }
 }
 
 /// 浏览条目（文件夹 / 文件 / 媒体条目统一形态）。
-struct CloudItem: Identifiable, Equatable {
+struct CloudItem: Identifiable, Equatable, Codable {
     /// 供应商内唯一 id（file_id / fs_id / fid / cid / itemId / path）。
     var id: String
     var name: String

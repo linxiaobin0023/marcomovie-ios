@@ -27,6 +27,22 @@ final class HttpCmsEngine: SourceEngine {
 
     func category(config: SourceConfig, categoryId: String, page: Int) async throws -> [MediaItem] {
         let pg = max(page, 1)
+        if SourceHealthTracker.shared.prefersCmsListAction(sourceId: config.id) {
+            let data = try await fetch(config: config, query: [("ac", "list"), ("t", categoryId), ("pg", String(pg))])
+            let items = try CmsParser.parseList(data: data)
+            if !items.isEmpty || pg > 1 {
+                AppLogger.shared.log(logTag, "category(ac=list直连) 源=\(config.name) t=\(categoryId) pg=\(pg) 条目=\(items.count)")
+                return items
+            }
+            // 若该站点恢复支持 ac=detail，回退探测一次。
+            if let detailData = try? await fetch(config: config, query: [("ac", "detail"), ("t", categoryId), ("pg", String(pg))]),
+               let detailItems = try? CmsParser.parseList(data: detailData),
+               !detailItems.isEmpty {
+                SourceHealthTracker.shared.markCmsListAction(sourceId: config.id, useList: false)
+                return detailItems
+            }
+            return items
+        }
         do {
             let data = try await fetch(config: config, query: [("ac", "detail"), ("t", categoryId), ("pg", String(pg))])
             let items = try CmsParser.parseList(data: data)
@@ -42,6 +58,9 @@ final class HttpCmsEngine: SourceEngine {
         }
         let data = try await fetch(config: config, query: [("ac", "list"), ("t", categoryId), ("pg", String(pg))])
         let items = try CmsParser.parseList(data: data)
+        if !items.isEmpty {
+            SourceHealthTracker.shared.markCmsListAction(sourceId: config.id, useList: true)
+        }
         AppLogger.shared.log(logTag, "category(ac=list) 源=\(config.name) t=\(categoryId) pg=\(pg) 条目=\(items.count)")
         return items
     }
@@ -326,22 +345,26 @@ enum CmsParser {
         return raw
     }
 
+    private static let htmlTagRegex = try! NSRegularExpression(pattern: "<[^>]+>")
+
     /// 去掉 HTML 标签与常见实体，压缩连续空白。
     private static func cleanedText(_ raw: String?) -> String? {
         guard var text = raw else { return nil }
-        if let regex = try? NSRegularExpression(pattern: "<[^>]+>") {
-            text = regex.stringByReplacingMatches(
+        if text.contains("<") {
+            text = htmlTagRegex.stringByReplacingMatches(
                 in: text,
                 range: NSRange(text.startIndex..., in: text),
                 withTemplate: " "
             )
         }
-        let entities: [(String, String)] = [
-            ("&nbsp;", " "), ("&amp;", "&"), ("&lt;", "<"),
-            ("&gt;", ">"), ("&quot;", "\""), ("&#39;", "'"),
-        ]
-        for (entity, replacement) in entities {
-            text = text.replacingOccurrences(of: entity, with: replacement)
+        if text.contains("&") {
+            let entities: [(String, String)] = [
+                ("&nbsp;", " "), ("&amp;", "&"), ("&lt;", "<"),
+                ("&gt;", ">"), ("&quot;", "\""), ("&#39;", "'"),
+            ]
+            for (entity, replacement) in entities {
+                text = text.replacingOccurrences(of: entity, with: replacement)
+            }
         }
         let collapsed = text
             .components(separatedBy: .whitespacesAndNewlines)

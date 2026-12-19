@@ -191,26 +191,37 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
 
     /// 预热 asset 缓存：详情页预解析后提前建 asset 并触发 playable 加载，
     /// 点播时复用同一 asset，省掉重定向+moov 解析等待（实测 ready 可达数秒）。
+    /// 键包含 URL + headers 摘要，防同 URL 不同 Referer/Cookie 串台；由 NSLock 保护线程安全。
     private static var assetCache: [String: AVURLAsset] = [:]
+    private static let assetCacheLock = NSLock()
+    private static func assetCacheKey(for result: PlayResult) -> String {
+        guard !result.headers.isEmpty else { return result.url }
+        let headerPart = result.headers.sorted { $0.key < $1.key }
+            .map { "\($0.key)=\($0.value)" }.joined(separator: "&")
+        return "\(result.url)||\(headerPart)"
+    }
     private static func cachedAsset(for result: PlayResult, url: URL) -> AVURLAsset {
-        if let cached = assetCache[result.url] { return cached }
-        let options: [String: Any]? = result.headers.isEmpty
-            ? nil : ["AVURLAssetHTTPHeaderFieldsKey": result.headers]
-        let asset = AVURLAsset(url: url, options: options)
-        if assetCache.count > 6 { assetCache.removeAll() }
-        assetCache[result.url] = asset
-        return asset
+        let key = assetCacheKey(for: result)
+        return assetCacheLock.withLock {
+            if let cached = assetCache[key] { return cached }
+            let options: [String: Any]? = result.headers.isEmpty
+                ? nil : ["AVURLAssetHTTPHeaderFieldsKey": result.headers]
+            let asset = AVURLAsset(url: url, options: options)
+            if assetCache.count >= 8 { assetCache.removeAll() }
+            assetCache[key] = asset
+            return asset
+        }
     }
     static func prewarm(result: PlayResult) {
         guard let url = URL(string: result.url),
-              url.scheme == "http" || url.scheme == "https" else { return }
+              ["http", "https", "file"].contains(url.scheme ?? "") else { return }
         let asset = cachedAsset(for: result, url: url)
-        Task { _ = try? await asset.load(.isPlayable, .duration) }
+        Task.detached(priority: .utility) { _ = try? await asset.load(.isPlayable, .duration) }
     }
 
     /// 加载并从续播点开始（startAt<=0 等同普通 load）。
     func load(result: PlayResult, startAt: Double) {
-        configureAudioSession()
+        PlayerAudioSession.activateIfNeeded()
         // 新 load 使旧 seek/计时回调全部失效。
         loadGeneration += 1
         let generation = loadGeneration
@@ -232,7 +243,7 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
         tracks = []
         isPlaying = false
         guard let url = URL(string: result.url),
-              url.scheme == "http" || url.scheme == "https" else {
+              ["http", "https", "file"].contains(url.scheme ?? "") else {
             let message = "播放地址不合法：\(result.url)"
             errorMessage = message
             isBuffering = false
@@ -245,28 +256,23 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
 
         let asset = Self.cachedAsset(for: result, url: url)
 
-        // 异步预加载 playable/tracks：与建 item 并行触发系统提前拉取/解析，
-        // 不阻塞起播路径；结果仅记日志（失败由 item status 统一报错）。
-        Task { [weak self] in
+        // 异步预加载 playable：与建 item 并行触发系统提前拉取/解析，不阻塞起播路径。
+        Task { @MainActor [weak self] in
             do {
                 let playable = try await asset.load(.isPlayable)
-                DispatchQueue.main.async {
-                    guard let self, self.loadGeneration == generation else { return }
-                    AppLogger.shared.log(
-                        "PLAYER",
-                        "asset 预加载完成 playable=\(playable) "
-                            + "耗时=\(self.elapsedMs(since: self.loadStartedAt))ms"
-                    )
-                }
+                guard let self, self.loadGeneration == generation else { return }
+                AppLogger.shared.log(
+                    "PLAYER",
+                    "asset 预加载完成 playable=\(playable) "
+                        + "耗时=\(self.elapsedMs(since: self.loadStartedAt))ms"
+                )
             } catch {
-                DispatchQueue.main.async {
-                    guard let self, self.loadGeneration == generation else { return }
-                    AppLogger.shared.log(
-                        "PLAYER",
-                        "asset 预加载失败：\(error.localizedDescription) "
-                            + "耗时=\(self.elapsedMs(since: self.loadStartedAt))ms"
-                    )
-                }
+                guard let self, self.loadGeneration == generation else { return }
+                AppLogger.shared.log(
+                    "PLAYER",
+                    "asset 预加载失败：\(error.localizedDescription) "
+                        + "耗时=\(self.elapsedMs(since: self.loadStartedAt))ms"
+                )
             }
         }
 
@@ -285,13 +291,14 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
         }
         observe(item: item)
         player.replaceCurrentItem(with: item)
-        if wantsToPlay {
-            // 换集/切源时不等调用方再 play()，立即以当前倍速抢首帧。
+        // 有续播点时不在 t=0 抢播（避免先拉 t=0 切片再 seek 丢弃造成双倍缓冲）；
+        // 等 readyToPlay 直接 seek 到续播点后再起播。
+        if wantsToPlay && pendingStartAt == 0 {
             player.playImmediately(atRate: rate)
         }
         AppLogger.shared.log(
             "PLAYER",
-            "load host=\(url.host ?? "-") format=\(result.format ?? "未知") "
+            "load host=\(url.host ?? "local") format=\(result.format ?? "未知") "
                 + "headers=\(result.headers.count)个 startAt=\(Int(pendingStartAt))s "
                 + "hls=\(isHLS) 首帧缓冲=\(Int(Self.initialForwardBuffer))s"
         )
@@ -301,6 +308,10 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
         wantsToPlay = true
         if !firstFrameLogged, firstPlayRequestedAt == nil {
             firstPlayRequestedAt = Date()
+        }
+        // 若仍有待执行的续播点，暂不从 t=0 起播，待 readyToPlay seek 落点后立刻开播。
+        if pendingStartAt > 0, player.currentItem?.status != .readyToPlay {
+            return
         }
         // playImmediately：不等缓冲攒够，有多少播多少（秒播/快速恢复）。
         player.playImmediately(atRate: rate)
@@ -451,29 +462,42 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
 
     func refreshTracks() {
         guard let item = player.currentItem else { tracks = []; return }
-        var result: [PlayerTrack] = []
-        for (kind, characteristic) in [(PlayerTrack.Kind.audio, AVMediaCharacteristic.audible),
-                                       (.subtitle, .legible)] {
-            guard let group = item.asset.mediaSelectionGroup(forMediaCharacteristic: characteristic)
-            else { continue }
-            let selected = item.currentMediaSelection.selectedMediaOption(in: group)
-            for (idx, option) in group.options.enumerated() {
-                result.append(PlayerTrack(id: "\(kind)-\(idx)", kind: kind,
-                                          title: option.displayName,
-                                          selected: option == selected))
+        let generation = loadGeneration
+        let asset = item.asset
+        Task.detached(priority: .utility) { [weak self] in
+            var result: [PlayerTrack] = []
+            for (kind, characteristic) in [(PlayerTrack.Kind.audio, AVMediaCharacteristic.audible),
+                                           (.subtitle, .legible)] {
+                guard let group = try? await asset.loadMediaSelectionGroup(for: characteristic)
+                else { continue }
+                let selected = await MainActor.run {
+                    item.currentMediaSelection.selectedMediaOption(in: group)
+                }
+                for (idx, option) in group.options.enumerated() {
+                    result.append(PlayerTrack(id: "\(kind)-\(idx)", kind: kind,
+                                              title: option.displayName,
+                                              selected: option == selected))
+                }
+            }
+            let snapshot = result
+            await MainActor.run { [weak self] in
+                guard let self, self.loadGeneration == generation else { return }
+                self.tracks = snapshot
             }
         }
-        tracks = result
     }
 
     func selectTrack(_ track: PlayerTrack) {
         guard let item = player.currentItem else { return }
         let characteristic: AVMediaCharacteristic = track.kind == .audio ? .audible : .legible
-        guard let group = item.asset.mediaSelectionGroup(forMediaCharacteristic: characteristic),
-              let idx = Int(track.id.split(separator: "-").last ?? ""),
-              group.options.indices.contains(idx) else { return }
-        item.select(group.options[idx], in: group)
-        refreshTracks()
+        let asset = item.asset
+        Task { @MainActor [weak self] in
+            guard let group = try? await asset.loadMediaSelectionGroup(for: characteristic),
+                  let idx = Int(track.id.split(separator: "-").last ?? ""),
+                  group.options.indices.contains(idx) else { return }
+            item.select(group.options[idx], in: group)
+            self?.refreshTracks()
+        }
     }
 
     /// 当前帧截图（AVAssetImageGenerator）。
@@ -530,9 +554,14 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
                             // 直播/未知时长不 seek；点位接近结尾也不 seek。
                             if !item.duration.seconds.isFinite || target < item.duration.seconds - 5 {
                                 self.seek(to: target)
-                            } else if self.pendingSeekTarget != nil {
-                                // 续播点被放弃：释放 seek 前的进度抑制。
-                                self.pendingSeekTarget = nil
+                            } else {
+                                if self.pendingSeekTarget != nil {
+                                    // 续播点被放弃：释放 seek 前的进度抑制。
+                                    self.pendingSeekTarget = nil
+                                }
+                                if self.wantsToPlay {
+                                    self.player.playImmediately(atRate: self.rate)
+                                }
                             }
                         } else {
                             // 无续播点（如 ready 前 seek 到 0）：释放进度抑制。

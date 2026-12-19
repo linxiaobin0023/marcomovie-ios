@@ -62,6 +62,11 @@ final class JSEngine: SourceEngine {
     private let requestHandler: JSRequestHandler
     private let callTimeout: TimeInterval
     private let localStoreDirectory: URL
+    /// 默认远程加载器与 drpy 默认加载器可按 (config.id, api, ext) 直接走热运行时快路径，
+    /// 避免每次请求重复读盘、拼接宿主、ESM 打包和算 MD5。单测注入自定义 loader 时关闭。
+    private let cacheRuntimeByConfig: Bool
+    private let maxRuntimes = 16
+    private let runtimeTTL: TimeInterval = 6 * 3600
 
     private var runtimes: [UUID: JSRuntime] = [:]
     private let lock = NSLock()
@@ -70,7 +75,9 @@ final class JSEngine: SourceEngine {
          moduleLoader: JSModuleLoader? = nil,
          requestHandler: JSRequestHandler? = nil,
          callTimeout: TimeInterval = 30,
-         localStoreDirectory: URL? = nil) {
+         localStoreDirectory: URL? = nil,
+         cacheRuntimeByConfig: Bool? = nil) {
+        self.cacheRuntimeByConfig = cacheRuntimeByConfig ?? (scriptLoader == nil)
         self.scriptLoader = scriptLoader ?? { config in
             try await JSScriptCache.shared.load(config: config)
         }
@@ -236,18 +243,36 @@ final class JSEngine: SourceEngine {
         if config.isEngineReady == false {
             throw EngineError.notImplemented(kind: config.kind, integrationPath: "该源引擎待接入")
         }
+        let ext = config.ext ?? ""
+        if cacheRuntimeByConfig, let fast = fastReuseRuntime(for: config, ext: ext) {
+            return try await fast.call(method: method, args: args, ext: ext, timeout: callTimeout)
+        }
         let source = try await scriptLoader(config)
         // ESM 预处理：递归内联相对 import 依赖（JSC 不支持 import 语法）。
         let script = try await JSModuleBundler.bundle(source: source, loader: moduleLoader)
         let runtime = runtime(for: config, script: script)
-        return try await runtime.call(method: method, args: args, ext: config.ext ?? "", timeout: callTimeout)
+        return try await runtime.call(method: method, args: args, ext: ext, timeout: callTimeout)
+    }
+
+    private func fastReuseRuntime(for config: SourceConfig, ext: String) -> JSRuntime? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let existing = runtimes[config.id],
+              existing.api == config.api,
+              existing.ext == ext,
+              Date().timeIntervalSince(existing.createdAt) < runtimeTTL else {
+            return nil
+        }
+        existing.lastUsedAt = Date()
+        return existing
     }
 
     private func runtime(for config: SourceConfig, script: String) -> JSRuntime {
         let hash = Self.md5Hex(script)
         lock.lock()
-        defer { lock.unlock() }
         if let existing = runtimes[config.id], existing.scriptHash == hash {
+            existing.lastUsedAt = Date()
+            lock.unlock()
             return existing
         }
         let runtime = JSRuntime(config: config,
@@ -255,7 +280,22 @@ final class JSEngine: SourceEngine {
                                 scriptHash: hash,
                                 requestHandler: requestHandler,
                                 localStoreDirectory: localStoreDirectory)
-        runtimes[config.id] = runtime
+        var evicted: [JSRuntime] = []
+        if let old = runtimes.updateValue(runtime, forKey: config.id) {
+            evicted.append(old)
+        }
+        while runtimes.count > maxRuntimes {
+            if let victimKey = runtimes
+                .filter({ $0.key != config.id })
+                .min(by: { $0.value.lastUsedAt < $1.value.lastUsedAt })?.key,
+               let victim = runtimes.removeValue(forKey: victimKey) {
+                evicted.append(victim)
+            } else {
+                break
+            }
+        }
+        lock.unlock()
+        for old in evicted { old.invalidate() }
         AppLogger.shared.log("JS", "创建运行时 源=\(config.name) scriptHash=\(hash.prefix(8))")
         return runtime
     }
@@ -289,6 +329,9 @@ final class JSScriptCache {
     static let shared = JSScriptCache()
     private let directory: URL
     private let ttl: TimeInterval = 6 * 3600
+    private let lock = NSLock()
+    private var memoryCache: [String: (code: String, modifiedAt: Date)] = [:]
+    private var inFlight: [String: Task<String, Error>] = [:]
 
     init(directory: URL? = nil) {
         if let directory {
@@ -334,34 +377,74 @@ final class JSScriptCache {
 
     private func download(url: URL, extraHeaders: [String: String], label: String) async throws -> String {
         let urlString = url.absoluteString
-        let cacheFile = directory.appendingPathComponent("\(JSEngine.md5Hex(urlString)).js")
-        let cached = try? String(contentsOf: cacheFile, encoding: .utf8)
-        if let cached, let attrs = try? FileManager.default.attributesOfItem(atPath: cacheFile.path),
-           let modified = attrs[.modificationDate] as? Date,
-           Date().timeIntervalSince(modified) < ttl {
-            return cached
+        enum Lookup {
+            case hit(String)
+            case task(Task<String, Error>, isOwner: Bool)
         }
-        // 脚本托管（GitLab/GitHub 等）对非浏览器 UA 易 403：浏览器 UA + 同源 Referer。
-        var headers = extraHeaders
-        if headers["User-Agent"] == nil { headers["User-Agent"] = HTTPClient.browserUserAgent }
-        if headers["Referer"] == nil, let scheme = url.scheme, let host = url.host {
-            headers["Referer"] = "\(scheme)://\(host)/"
-        }
-        do {
-            let script = try await HTTPClient.shared.getString(url: url, headers: headers)
-            guard !script.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                throw EngineError.emptyResult("JS 脚本下载为空：\(urlString)")
+        let lookup: Lookup = lock.withLock {
+            if let mem = memoryCache[urlString], Date().timeIntervalSince(mem.modifiedAt) < ttl {
+                return .hit(mem.code)
             }
-            try? script.write(to: cacheFile, atomically: true, encoding: .utf8)
-            AppLogger.shared.log("JS", "脚本已下载并缓存 \(label) \(script.count) 字符")
-            return script
-        } catch {
-            if let cached {
-                AppLogger.shared.log("JS", "脚本刷新失败，用旧缓存 \(label)：\(error.localizedDescription)")
-                return cached
+            if let existingTask = inFlight[urlString] {
+                return .task(existingTask, isOwner: false)
             }
-            throw EngineError.network("JS 脚本下载失败（\(label)）：\(error.localizedDescription)")
+            let task = Task<String, Error> { [directory, ttl] in
+                let cacheFile = directory.appendingPathComponent("\(JSEngine.md5Hex(urlString)).js")
+                let cached = try? String(contentsOf: cacheFile, encoding: .utf8)
+                if let cached, let attrs = try? FileManager.default.attributesOfItem(atPath: cacheFile.path),
+                   let modified = attrs[.modificationDate] as? Date,
+                   Date().timeIntervalSince(modified) < ttl {
+                    self.storeMemory(urlString: urlString, code: cached, modifiedAt: modified)
+                    return cached
+                }
+                // 脚本托管（GitLab/GitHub 等）对非浏览器 UA 易 403：浏览器 UA + 同源 Referer。
+                var headers = extraHeaders
+                if headers["User-Agent"] == nil { headers["User-Agent"] = HTTPClient.browserUserAgent }
+                if headers["Referer"] == nil, let scheme = url.scheme, let host = url.host {
+                    headers["Referer"] = "\(scheme)://\(host)/"
+                }
+                do {
+                    let script = try await HTTPClient.shared.getString(url: url, headers: headers)
+                    guard !script.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                        throw EngineError.emptyResult("JS 脚本下载为空：\(urlString)")
+                    }
+                    let now = Date()
+                    self.storeMemory(urlString: urlString, code: script, modifiedAt: now)
+                    try? script.write(to: cacheFile, atomically: true, encoding: .utf8)
+                    AppLogger.shared.log("JS", "脚本已下载并缓存 \(label) \(script.count) 字符")
+                    return script
+                } catch {
+                    if let cached {
+                        self.storeMemory(urlString: urlString, code: cached, modifiedAt: Date())
+                        AppLogger.shared.log("JS", "脚本刷新失败，用旧缓存 \(label)：\(error.localizedDescription)")
+                        return cached
+                    }
+                    throw EngineError.network("JS 脚本下载失败（\(label)）：\(error.localizedDescription)")
+                }
+            }
+            inFlight[urlString] = task
+            return .task(task, isOwner: true)
         }
+        switch lookup {
+        case .hit(let code):
+            return code
+        case .task(let task, let isOwner):
+            defer {
+                if isOwner {
+                    lock.withLock { _ = inFlight.removeValue(forKey: urlString) }
+                }
+            }
+            return try await task.value
+        }
+    }
+
+    private func storeMemory(urlString: String, code: String, modifiedAt: Date) {
+        lock.lock()
+        defer { lock.unlock() }
+        if memoryCache.count >= 64, let oldestKey = memoryCache.min(by: { $0.value.modifiedAt < $1.value.modifiedAt })?.key {
+            memoryCache.removeValue(forKey: oldestKey)
+        }
+        memoryCache[urlString] = (code, modifiedAt)
     }
 }
 
@@ -446,52 +529,59 @@ enum JSModuleBundler {
             guard depth <= 8 else {
                 throw EngineError.parse("JS import 嵌套过深（>8 层），疑似循环依赖")
             }
-            let rewritten = rewriteReExports(code)
+            // 快路径：非 ESM 脚本（如 drpy 规则脚本）直接跳过 9 轮全量正则扫描。
+            let hasImportKeyword = code.contains("import")
+            let hasExportKeyword = code.contains("export")
+            if !hasImportKeyword && !hasExportKeyword {
+                return isEntry ? code : (code + "\nreturn {};")
+            }
+            let rewritten = hasExportKeyword ? rewriteReExports(code) : (text: code, starVars: [])
             var text = rewritten.text
-            // 逐个处理 import；扫描跳过刚插入的依赖体（已递归处理），
-            // 避免依赖体字符串里的 import 字样被二次匹配。
-            var scanOffset = 0
-            while let match = firstMatch(JSModuleBundler.importRegex, in: text, from: scanOffset),
-                  let fullRange = Range(match.range, in: text),
-                  let pathRange = Range(match.range(at: 3), in: text) {
-                let prefix = Range(match.range(at: 1), in: text).map { String(text[$0]) } ?? ""
-                let clause = match.range(at: 2).location != NSNotFound
-                    ? Range(match.range(at: 2), in: text).map { String(text[$0]) } : nil
-                let path = String(text[pathRange])
-                let matchStart = text.distance(from: text.startIndex, to: fullRange.lowerBound)
-                guard let resolved = resolve(path: path, baseURL: baseURL) else {
-                    throw EngineError.parse("JS import 路径无法解析：\(path)（仅支持相对/绝对 URL）")
-                }
-                let replacement: String
-                if let existing = moduleVars[resolved.absoluteString] {
-                    replacement = prefix + bindings(clause: clause, moduleVar: existing)
-                } else {
-                    guard moduleVars.count < 32 else {
-                        throw EngineError.parse("JS import 模块过多（>32），疑似异常脚本")
+            // 逐个处理 import；用 UTF-16 偏移推进，消除 O(N^2) String.distance/index。
+            if text.contains("import") {
+                var scanUTF16 = 0
+                while let match = firstMatch(JSModuleBundler.importRegex, in: text, fromUTF16: scanUTF16),
+                      let fullRange = Range(match.range, in: text),
+                      let pathRange = Range(match.range(at: 3), in: text) {
+                    let prefix = Range(match.range(at: 1), in: text).map { String(text[$0]) } ?? ""
+                    let clause = match.range(at: 2).location != NSNotFound
+                        ? Range(match.range(at: 2), in: text).map { String(text[$0]) } : nil
+                    let path = String(text[pathRange])
+                    let matchUTF16Start = match.range.location
+                    guard let resolved = resolve(path: path, baseURL: baseURL) else {
+                        throw EngineError.parse("JS import 路径无法解析：\(path)（仅支持相对/绝对 URL）")
                     }
-                    counter += 1
-                    let moduleVar = "__mm_mod\(counter)"
-                    moduleVars[resolved.absoluteString] = moduleVar
-                    let depCode: String
-                    do {
-                        depCode = try await loader(resolved)
-                    } catch {
-                        throw EngineError.network("JS 依赖模块下载失败 \(resolved.absoluteString)：\(error.localizedDescription)")
+                    let replacement: String
+                    if let existing = moduleVars[resolved.absoluteString] {
+                        replacement = prefix + bindings(clause: clause, moduleVar: existing)
+                    } else {
+                        guard moduleVars.count < 32 else {
+                            throw EngineError.parse("JS import 模块过多（>32），疑似异常脚本")
+                        }
+                        counter += 1
+                        let moduleVar = "__mm_mod\(counter)"
+                        moduleVars[resolved.absoluteString] = moduleVar
+                        let depCode: String
+                        do {
+                            depCode = try await loader(resolved)
+                        } catch {
+                            throw EngineError.network("JS 依赖模块下载失败 \(resolved.absoluteString)：\(error.localizedDescription)")
+                        }
+                        let depBody = try await process(code: depCode, baseURL: resolved, isEntry: false, depth: depth + 1)
+                        let wrapped = "var \(moduleVar) = (function() {\n\(depBody)\n})();\n"
+                        replacement = prefix + wrapped + bindings(clause: clause, moduleVar: moduleVar)
                     }
-                    let depBody = try await process(code: depCode, baseURL: resolved, isEntry: false, depth: depth + 1)
-                    let wrapped = "var \(moduleVar) = (function() {\n\(depBody)\n})();\n"
-                    replacement = prefix + wrapped + bindings(clause: clause, moduleVar: moduleVar)
+                    text.replaceSubrange(fullRange, with: replacement)
+                    scanUTF16 = matchUTF16Start + replacement.utf16.count
                 }
-                text.replaceSubrange(fullRange, with: replacement)
-                scanOffset = matchStart + replacement.count
             }
             return transformExports(text, isEntry: isEntry, starVars: rewritten.starVars)
         }
 
-        private func firstMatch(_ regex: NSRegularExpression, in text: String, from offset: Int) -> NSTextCheckingResult? {
-            guard offset <= text.count else { return nil }
-            let start = text.index(text.startIndex, offsetBy: offset)
-            return regex.firstMatch(in: text, range: NSRange(start..<text.endIndex, in: text))
+        private func firstMatch(_ regex: NSRegularExpression, in text: String, fromUTF16 offset: Int) -> NSTextCheckingResult? {
+            let total = text.utf16.count
+            guard offset <= total else { return nil }
+            return regex.firstMatch(in: text, range: NSRange(location: offset, length: total - offset))
         }
 
         /// 再导出改写为 import + export 列表，复用 import 内联与导出收集；
@@ -499,16 +589,17 @@ enum JSModuleBundler {
         private mutating func rewriteReExports(_ code: String) -> (text: String, starVars: [String]) {
             var text = code
             var starVars: [String] = []
+            guard text.contains("from") else { return (text, starVars) }
 
             // export { a, b as c, default as d } from 'p'
-            var scanOffset = 0
-            while let match = firstMatch(JSModuleBundler.reexportListRegex, in: text, from: scanOffset),
+            var scanUTF16 = 0
+            while let match = firstMatch(JSModuleBundler.reexportListRegex, in: text, fromUTF16: scanUTF16),
                   let full = Range(match.range, in: text),
                   let inner = Range(match.range(at: 2), in: text),
                   let pathRange = Range(match.range(at: 3), in: text) {
-                let matchStart = text.distance(from: text.startIndex, to: full.lowerBound)
+                let matchUTF16Start = match.range.location
                 guard let items = parseNameList(String(text[inner])), !items.isEmpty else {
-                    scanOffset = matchStart + max(1, text.distance(from: full.lowerBound, to: full.upperBound))
+                    scanUTF16 = matchUTF16Start + max(1, match.range.length)
                     continue
                 }
                 let prefix = Range(match.range(at: 1), in: text).map { String(text[$0]) } ?? ""
@@ -525,16 +616,16 @@ enum JSModuleBundler {
                     + "import {\(importItems.joined(separator: ", "))} from '\(path)';"
                     + "export {\(exportItems.joined(separator: ", "))};"
                 text.replaceSubrange(full, with: replacement)
-                scanOffset = matchStart + replacement.count
+                scanUTF16 = matchUTF16Start + replacement.utf16.count
             }
 
             // export * as ns from 'p'
-            scanOffset = 0
-            while let match = firstMatch(JSModuleBundler.reexportStarAsRegex, in: text, from: scanOffset),
+            scanUTF16 = 0
+            while let match = firstMatch(JSModuleBundler.reexportStarAsRegex, in: text, fromUTF16: scanUTF16),
                   let full = Range(match.range, in: text),
                   let nameRange = Range(match.range(at: 2), in: text),
                   let pathRange = Range(match.range(at: 3), in: text) {
-                let matchStart = text.distance(from: text.startIndex, to: full.lowerBound)
+                let matchUTF16Start = match.range.location
                 let prefix = Range(match.range(at: 1), in: text).map { String(text[$0]) } ?? ""
                 reexportCounter += 1
                 let temp = "__mm_reexport\(reexportCounter)"
@@ -542,22 +633,22 @@ enum JSModuleBundler {
                     + "import * as \(temp) from '\(String(text[pathRange]))';"
                     + "export {\(temp) as \(String(text[nameRange]))};"
                 text.replaceSubrange(full, with: replacement)
-                scanOffset = matchStart + replacement.count
+                scanUTF16 = matchUTF16Start + replacement.utf16.count
             }
 
             // export * from 'p'
-            scanOffset = 0
-            while let match = firstMatch(JSModuleBundler.reexportStarRegex, in: text, from: scanOffset),
+            scanUTF16 = 0
+            while let match = firstMatch(JSModuleBundler.reexportStarRegex, in: text, fromUTF16: scanUTF16),
                   let full = Range(match.range, in: text),
                   let pathRange = Range(match.range(at: 2), in: text) {
-                let matchStart = text.distance(from: text.startIndex, to: full.lowerBound)
+                let matchUTF16Start = match.range.location
                 let prefix = Range(match.range(at: 1), in: text).map { String(text[$0]) } ?? ""
                 reexportCounter += 1
                 let temp = "__mm_star\(reexportCounter)"
                 starVars.append(temp)
                 let replacement = prefix + "import * as \(temp) from '\(String(text[pathRange]))';"
                 text.replaceSubrange(full, with: replacement)
-                scanOffset = matchStart + replacement.count
+                scanUTF16 = matchUTF16Start + replacement.utf16.count
             }
 
             return (text, starVars)
@@ -625,17 +716,20 @@ enum JSModuleBundler {
         /// export 形态转译。入口：export default / export {…} -> module.exports；
         /// 依赖模块：收集导出并在末尾 return 导出对象（export * 运行时合并）。
         private func transformExports(_ code: String, isEntry: Bool, starVars: [String]) -> String {
+            if !code.contains("export") && starVars.isEmpty {
+                return isEntry ? code : (code + "\nreturn {};")
+            }
             var text = code
             var exported: [(local: String, name: String)] = []
 
             // export { a, b as c };
-            var scanOffset = 0
-            while let match = firstMatch(JSModuleBundler.exportListRegex, in: text, from: scanOffset),
+            var scanUTF16 = 0
+            while let match = firstMatch(JSModuleBundler.exportListRegex, in: text, fromUTF16: scanUTF16),
                   let full = Range(match.range, in: text),
                   let inner = Range(match.range(at: 2), in: text) {
-                let matchStart = text.distance(from: text.startIndex, to: full.lowerBound)
+                let matchUTF16Start = match.range.location
                 guard let items = parseNameList(String(text[inner])) else {
-                    scanOffset = matchStart + max(1, text.distance(from: full.lowerBound, to: full.upperBound))
+                    scanUTF16 = matchUTF16Start + max(1, match.range.length)
                     continue
                 }
                 let prefix = Range(match.range(at: 1), in: text).map { String(text[$0]) } ?? ""
@@ -649,7 +743,7 @@ enum JSModuleBundler {
                     replacement = prefix
                 }
                 text.replaceSubrange(full, with: replacement)
-                scanOffset = matchStart + replacement.count
+                scanUTF16 = matchUTF16Start + replacement.utf16.count
             }
 
             // export default function/class NAME -> 保留声明，记默认导出名
@@ -713,18 +807,34 @@ enum JSModuleBundler {
 
 private final class JSRuntime {
     let scriptHash: String
+    let api: String
+    let ext: String
+    let createdAt = Date()
+    var lastUsedAt = Date()
     private let config: SourceConfig
     private let script: String
     private let requestHandler: JSRequestHandler
     private let localFile: URL
-    private let queue = DispatchQueue(label: "app.marcomovie.js-runtime")
+    private let queue = DispatchQueue(label: "app.marcomovie.js-runtime", qos: .userInitiated)
+    private let localSaveQueue = DispatchQueue(label: "app.marcomovie.js-local-save", qos: .utility)
+    private static let localMemLock = NSLock()
+    private static var localMemCache: [String: [String: String]] = [:]
 
     private var context: JSContext?
+    private var contextReady = false
+    private var preparing = false
+    private var readyWaiters: [(Result<Void, Error>) -> Void] = []
+    private var readyDeadlineWork: DispatchWorkItem?
     private var initialized = false
     private var localValues: [String: String] = [:]
+    private var localSaveWork: DispatchWorkItem?
     private var pending: [String: CheckedContinuation<String, Error>] = [:]
+    private var callTimeouts: [String: DispatchWorkItem] = [:]
+    private var cancelledCallIds: Set<String> = []
     private var timers: [String: DispatchWorkItem] = [:]
     private var lastException: String?
+    private let syncTaskLock = NSLock()
+    private var activeSyncTask: Task<Void, Never>?
 
     init(config: SourceConfig,
          script: String,
@@ -732,62 +842,110 @@ private final class JSRuntime {
          requestHandler: @escaping JSRequestHandler,
          localStoreDirectory: URL) {
         self.config = config
+        self.api = config.api
+        self.ext = config.ext ?? ""
         self.script = script
         self.scriptHash = scriptHash
         self.requestHandler = requestHandler
         self.localFile = localStoreDirectory.appendingPathComponent("\(config.id.uuidString).json")
-        if let data = try? Data(contentsOf: localFile),
-           let dict = try? JSONSerialization.jsonObject(with: data) as? [String: String] {
+        let cached: [String: String]? = Self.localMemLock.withLock {
+            Self.localMemCache[localFile.path]
+        }
+        if let cached {
+            localValues = cached
+        } else if let data = try? Data(contentsOf: localFile),
+                  let dict = try? JSONSerialization.jsonObject(with: data) as? [String: String] {
             localValues = dict
+            Self.localMemLock.withLock { Self.localMemCache[localFile.path] = dict }
         }
     }
 
-    /// 调用 spider 方法，返回结果 JSON 字符串。超时抛 EngineError.network（可读）。
-    func call(method: String, args: [Any], ext: String, timeout: TimeInterval) async throws -> String {
-        try await withCheckedThrowingContinuation { continuation in
-            let callId = UUID().uuidString
-            queue.async { [weak self] in
-                guard let self else {
-                    continuation.resume(throwing: EngineError.parse("JS 运行时已释放"))
-                    return
-                }
-                self.pending[callId] = continuation
-                // 超时兜底：JS 无中断 API，超时只放弃等待，底层继续跑完。
-                let timer = DispatchWorkItem { [weak self] in
-                    guard let self else { return }
-                    self.queue.async {
-                        if let pending = self.pending.removeValue(forKey: callId) {
-                            AppLogger.shared.log("JS", "调用超时 源=\(self.config.name) method=\(method) timeout=\(Int(timeout))s")
-                            pending.resume(throwing: EngineError.network("JS 源「\(self.config.name)」\(method) 调用超时（\(Int(timeout))s）"))
-                        }
-                    }
-                }
-                DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: timer)
+    func invalidate() {
+        syncTaskLock.lock()
+        activeSyncTask?.cancel()
+        activeSyncTask = nil
+        syncTaskLock.unlock()
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.readyDeadlineWork?.cancel()
+            self.readyDeadlineWork = nil
+            for (_, t) in self.timers { t.cancel() }
+            self.timers.removeAll()
+            for (_, w) in self.callTimeouts { w.cancel() }
+            self.callTimeouts.removeAll()
+        }
+    }
 
-                self.prepareContext { [weak self] prepareResult in
-                    guard let self else { return }
-                    if case .failure(let error) = prepareResult {
-                        self.finish(callId: callId, result: .failure(error))
+    /// 调用 spider 方法，返回结果 JSON 字符串。支持 Task 取消立即返回与超时兜底。
+    func call(method: String, args: [Any], ext: String, timeout: TimeInterval) async throws -> String {
+        let callId = UUID().uuidString
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                queue.async { [weak self] in
+                    guard let self else {
+                        continuation.resume(throwing: EngineError.parse("JS 运行时已释放"))
                         return
                     }
-                    if !self.initialized {
-                        self.invoke(method: "__mm_init", args: [ext], callId: callId + "-init") { [weak self] result in
-                            guard let self else { return }
-                            switch result {
-                            case .success:
-                                self.initialized = true
-                                self.invoke(method: method, args: args, callId: callId) { [weak self] result in
-                                    self?.finish(callId: callId, result: result)
-                                }
-                            case .failure(let error):
-                                self.finish(callId: callId, result: .failure(error))
+                    if self.cancelledCallIds.remove(callId) != nil || Task.isCancelled {
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
+                    self.pending[callId] = continuation
+                    // 超时兜底：JS 无中断 API，超时只放弃等待，底层继续跑完。
+                    let timer = DispatchWorkItem { [weak self] in
+                        guard let self else { return }
+                        self.queue.async {
+                            if let pending = self.pending.removeValue(forKey: callId) {
+                                self.callTimeouts.removeValue(forKey: callId)
+                                AppLogger.shared.log("JS", "调用超时 源=\(self.config.name) method=\(method) timeout=\(Int(timeout))s")
+                                pending.resume(throwing: EngineError.network("JS 源「\(self.config.name)」\(method) 调用超时（\(Int(timeout))s）"))
                             }
                         }
-                    } else {
-                        self.invoke(method: method, args: args, callId: callId) { [weak self] result in
-                            self?.finish(callId: callId, result: result)
+                    }
+                    self.callTimeouts[callId] = timer
+                    DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: timer)
+
+                    self.prepareContext { [weak self] prepareResult in
+                        guard let self else { return }
+                        guard self.pending[callId] != nil else { return }
+                        if case .failure(let error) = prepareResult {
+                            self.finish(callId: callId, result: .failure(error))
+                            return
+                        }
+                        if !self.initialized {
+                            self.invoke(method: "__mm_init", args: [ext], callId: callId + "-init") { [weak self] result in
+                                guard let self else { return }
+                                switch result {
+                                case .success:
+                                    self.initialized = true
+                                    self.invoke(method: method, args: args, callId: callId) { [weak self] result in
+                                        self?.finish(callId: callId, result: result)
+                                    }
+                                case .failure(let error):
+                                    self.finish(callId: callId, result: .failure(error))
+                                }
+                            }
+                        } else {
+                            self.invoke(method: method, args: args, callId: callId) { [weak self] result in
+                                self?.finish(callId: callId, result: result)
+                            }
                         }
                     }
+                }
+            }
+        } onCancel: { [weak self] in
+            guard let self else { return }
+            self.queue.async {
+                if let cont = self.pending.removeValue(forKey: callId) {
+                    self.callTimeouts.removeValue(forKey: callId)?.cancel()
+                    cont.resume(throwing: CancellationError())
+                    if self.pending.isEmpty {
+                        self.syncTaskLock.lock()
+                        self.activeSyncTask?.cancel()
+                        self.syncTaskLock.unlock()
+                    }
+                } else {
+                    self.cancelledCallIds.insert(callId)
                 }
             }
         }
@@ -795,6 +953,7 @@ private final class JSRuntime {
 
     private func finish(callId: String, result: Result<String, Error>) {
         // finish 始终在 queue 上调用（invoke 回调经 __mm_done 转回 queue）。
+        callTimeouts.removeValue(forKey: callId)?.cancel()
         guard let continuation = pending.removeValue(forKey: callId) else { return }
         continuation.resume(with: result)
     }
@@ -834,12 +993,16 @@ private final class JSRuntime {
     /// 承接顶层 await；spider 解析在 IIFE 内完成，__mm_ready 置位后回调。
     /// 必须在 queue 上调用；回调也在 queue 上。
     private func prepareContext(completion: @escaping (Result<Void, Error>) -> Void) {
-        if context != nil {
+        if context != nil && contextReady {
             completion(.success(()))
             return
         }
+        readyWaiters.append(completion)
+        if preparing { return }
+        preparing = true
+
         guard let ctx = JSContext() else {
-            completion(.failure(EngineError.parse("无法创建 JavaScriptCore 上下文")))
+            finishPrepare(.failure(EngineError.parse("无法创建 JavaScriptCore 上下文")))
             return
         }
         ctx.name = "MarcoMovie-\(config.name)"
@@ -855,7 +1018,7 @@ private final class JSRuntime {
         lastException = nil
         _ = ctx.evaluateScript(Self.prelude, withSourceURL: URL(string: "marcomovie://js-prelude.js"))
         if let exception = lastException {
-            completion(.failure(EngineError.parse("JS 宿主桥初始化失败：\(exception)")))
+            finishPrepare(.failure(EngineError.parse("JS 宿主桥初始化失败：\(exception)")))
             return
         }
         context = ctx
@@ -866,40 +1029,54 @@ private final class JSRuntime {
             // 同步抛出的多为 SyntaxError（打包后仍有不支持语法）。
             context = nil
             AppLogger.shared.log("JS", "脚本加载异常 源=\(config.name)：\(exception)")
-            completion(.failure(EngineError.parse(
+            finishPrepare(.failure(EngineError.parse(
                 "JS 源「\(config.name)」脚本加载失败：\(exception)；\(Self.scriptDigest(script))")))
             return
         }
-        pollReady(deadline: Date().addingTimeInterval(30), completion: completion)
+        // 大多数无顶层 await 的脚本在 evaluateScript 结束时已同步完成，直接 0ms 返回，避免 50ms 轮询。
+        if checkReadyState() { return }
+        let deadlineWork = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.queue.async {
+                guard self.preparing else { return }
+                self.context = nil
+                self.finishPrepare(.failure(EngineError.network(
+                    "JS 源「\(self.config.name)」脚本加载超时（顶层 await 未完成）；\(Self.scriptDigest(self.script))")))
+            }
+        }
+        readyDeadlineWork = deadlineWork
+        DispatchQueue.global().asyncAfter(deadline: .now() + 30, execute: deadlineWork)
     }
 
-    private func pollReady(deadline: Date, completion: @escaping (Result<Void, Error>) -> Void) {
-        guard let ctx = context else {
-            completion(.failure(EngineError.parse("JS 上下文未创建")))
-            return
-        }
+    @discardableResult
+    private func checkReadyState() -> Bool {
+        guard let ctx = context else { return false }
         if ctx.objectForKeyedSubscript("__mm_ready")?.toBool() == true {
+            contextReady = true
             AppLogger.shared.log("JS", "运行时就绪 源=\(config.name)")
-            completion(.success(()))
-            return
+            finishPrepare(.success(()))
+            return true
         }
         let loadError = ctx.objectForKeyedSubscript("__mm_loadError")
         if let loadError, !loadError.isNull, !loadError.isUndefined {
             let message = loadError.toString() ?? "未知错误"
             context = nil
             AppLogger.shared.log("JS", "脚本加载异常 源=\(config.name)：\(message)")
-            completion(.failure(EngineError.parse(
+            finishPrepare(.failure(EngineError.parse(
                 "JS 源「\(config.name)」脚本加载失败：\(message)；\(Self.scriptDigest(script))")))
-            return
+            return true
         }
-        guard Date() < deadline else {
-            context = nil
-            completion(.failure(EngineError.network(
-                "JS 源「\(config.name)」脚本加载超时（顶层 await 未完成）；\(Self.scriptDigest(script))")))
-            return
-        }
-        queue.asyncAfter(deadline: .now() + 0.05) { [weak self] in
-            self?.pollReady(deadline: deadline, completion: completion)
+        return false
+    }
+
+    private func finishPrepare(_ result: Result<Void, Error>) {
+        preparing = false
+        readyDeadlineWork?.cancel()
+        readyDeadlineWork = nil
+        let waiters = readyWaiters
+        readyWaiters.removeAll()
+        for waiter in waiters {
+            waiter(result)
         }
     }
 
@@ -934,12 +1111,23 @@ private final class JSRuntime {
           } catch (error) {
             globalThis.__mm_loadError =
               String((error && error.message || error) + '\\n' + (error && error.stack || ''));
+          } finally {
+            if (typeof __mm_notifyReady === 'function') { __mm_notifyReady(); }
           }
         })();
         """
     }
 
     private func installBridge(_ ctx: JSContext) {
+        let notifyReadyBlock: @convention(block) () -> Void = { [weak self] in
+            guard let self else { return }
+            self.queue.async { [weak self] in
+                guard let self, self.preparing else { return }
+                _ = self.checkReadyState()
+            }
+        }
+        ctx.setObject(notifyReadyBlock, forKeyedSubscript: "__mm_notifyReady" as NSString)
+
         let logBlock: @convention(block) (String, String) -> Void = { [weak self] level, message in
             AppLogger.shared.log("JS-\(self?.config.name ?? "?")", "[\(level)] \(message)")
         }
@@ -1068,8 +1256,21 @@ private final class JSRuntime {
     }
 
     private func saveLocal() {
-        if let data = try? JSONSerialization.data(withJSONObject: localValues) {
-            try? data.write(to: localFile, options: .atomic)
+        let snapshot = localValues
+        let file = localFile
+        Self.localMemLock.withLock {
+            Self.localMemCache[file.path] = snapshot
+        }
+        localSaveQueue.async { [weak self] in
+            guard let self else { return }
+            self.localSaveWork?.cancel()
+            let work = DispatchWorkItem {
+                if let data = try? JSONSerialization.data(withJSONObject: snapshot) {
+                    try? data.write(to: file, options: .atomic)
+                }
+            }
+            self.localSaveWork = work
+            self.localSaveQueue.asyncAfter(deadline: .now() + 0.25, execute: work)
         }
     }
 
@@ -1078,15 +1279,23 @@ private final class JSRuntime {
     private func performRequestSync(requestJSON: String) -> String {
         let semaphore = DispatchSemaphore(value: 0)
         var result = Self.responseJSON(status: 0, headers: [:], body: "")
-        Task.detached { [weak self] in
+        let task = Task.detached(priority: .userInitiated) { [weak self] in
             if let self {
                 result = await self.performRequest(requestJSON: requestJSON)
             }
             semaphore.signal()
         }
+        syncTaskLock.lock()
+        activeSyncTask = task
+        syncTaskLock.unlock()
         // 同步 req 阻塞 JS queue 等网络；超时由请求自身 timeout 兜底，再加 5s 宽限。
         let timeout = Self.requestTimeout(requestJSON: requestJSON) + 5
-        if semaphore.wait(timeout: .now() + timeout) == .timedOut {
+        let waitResult = semaphore.wait(timeout: .now() + timeout)
+        syncTaskLock.lock()
+        if activeSyncTask == task { activeSyncTask = nil }
+        syncTaskLock.unlock()
+        if waitResult == .timedOut {
+            task.cancel()
             AppLogger.shared.log("JS", "同步 req 等待超时 源=\(config.name)")
             return Self.responseJSON(status: 0, headers: [:], body: "")
         }
@@ -1423,7 +1632,23 @@ private final class JSRuntime {
       button: { button: 1 }
     };
 
+    var __mm_domCache = [];
+    function __mm_isWS(c) { return c === 32 || c === 9 || c === 10 || c === 13 || c === 12; }
+    function __mm_isAlpha(c) { return (c >= 65 && c <= 90) || (c >= 97 && c <= 122); }
+
     function __mm_parseHtml(html) {
+      if (html) {
+        for (var ci = 0; ci < __mm_domCache.length; ci++) {
+          if (__mm_domCache[ci].html === html) {
+            var hit = __mm_domCache[ci];
+            if (ci > 0) {
+              __mm_domCache.splice(ci, 1);
+              __mm_domCache.unshift(hit);
+            }
+            return hit.root;
+          }
+        }
+      }
       var root = { tag: '#root', attrs: {}, children: [], parent: null, _idx: 0 };
       var stack = [root];
       var seq = 1;
@@ -1470,30 +1695,38 @@ private final class JSRuntime {
           i = endE + 1;
           continue;
         }
-        if (!/[a-zA-Z]/.test(c1)) { addText('<'); i = lt + 1; continue; }
+        if (!__mm_isAlpha(html.charCodeAt(lt + 1))) { addText('<'); i = lt + 1; continue; }
         var j = lt + 1;
-        while (j < n && !/[\\s\\/>]/.test(html.charAt(j))) j++;
+        while (j < n) {
+          var cc = html.charCodeAt(j);
+          if (__mm_isWS(cc) || cc === 47 || cc === 62) break;
+          j++;
+        }
         var tag = html.slice(lt + 1, j).toLowerCase();
         var attrs = {};
         var selfClose = false;
         while (j < n) {
-          while (j < n && /\\s/.test(html.charAt(j))) j++;
+          while (j < n && __mm_isWS(html.charCodeAt(j))) j++;
           if (j >= n) break;
-          var ch = html.charAt(j);
-          if (ch === '>') { j++; break; }
-          if (ch === '/') {
-            if (html.charAt(j + 1) === '>') { selfClose = true; j += 2; break; }
+          var chCode = html.charCodeAt(j);
+          if (chCode === 62) { j++; break; }
+          if (chCode === 47) {
+            if (html.charCodeAt(j + 1) === 62) { selfClose = true; j += 2; break; }
             j++;
             continue;
           }
           var aStart = j;
-          while (j < n && !/[\\s=\\/>]/.test(html.charAt(j))) j++;
-          var aName = html.slice(aStart, j).toLowerCase();
-          while (j < n && /\\s/.test(html.charAt(j))) j++;
-          var aVal = '';
-          if (html.charAt(j) === '=') {
+          while (j < n) {
+            var ac = html.charCodeAt(j);
+            if (__mm_isWS(ac) || ac === 61 || ac === 47 || ac === 62) break;
             j++;
-            while (j < n && /\\s/.test(html.charAt(j))) j++;
+          }
+          var aName = html.slice(aStart, j).toLowerCase();
+          while (j < n && __mm_isWS(html.charCodeAt(j))) j++;
+          var aVal = '';
+          if (html.charCodeAt(j) === 61) {
+            j++;
+            while (j < n && __mm_isWS(html.charCodeAt(j))) j++;
             var q = html.charAt(j);
             if (q === '"' || q === "'") {
               var qEnd = html.indexOf(q, j + 1);
@@ -1501,7 +1734,11 @@ private final class JSRuntime {
               else { aVal = html.slice(j + 1, qEnd); j = qEnd + 1; }
             } else {
               var vStart = j;
-              while (j < n && !/[\\s>]/.test(html.charAt(j))) j++;
+              while (j < n) {
+                var vc = html.charCodeAt(j);
+                if (__mm_isWS(vc) || vc === 62) break;
+                j++;
+              }
               aVal = html.slice(vStart, j);
             }
           }
@@ -1537,6 +1774,10 @@ private final class JSRuntime {
           continue;
         }
         stack.push(el);
+      }
+      if (html && html.length >= 64) {
+        __mm_domCache.unshift({ html: html, root: root });
+        if (__mm_domCache.length > 6) __mm_domCache.pop();
       }
       return root;
     }
@@ -1601,7 +1842,10 @@ private final class JSRuntime {
       return parts;
     }
 
+    var __mm_stepsCache = {};
+    var __mm_stepsCacheCount = 0;
     function __mm_splitSelectorSteps(sel) {
+      if (__mm_stepsCache[sel]) return __mm_stepsCache[sel];
       var steps = [], buf = '', combinator = null, depthB = 0, depthP = 0, quote = '';
       function flush(nextComb) {
         var compound = buf.trim();
@@ -1619,9 +1863,9 @@ private final class JSRuntime {
         else if (ch === ')') depthP--;
         if (depthB === 0 && depthP === 0) {
           if (ch === '>' || ch === '+' || ch === '~') { flush(ch); continue; }
-          if (/\\s/.test(ch)) {
+          if (__mm_isWS(sel.charCodeAt(i))) {
             var k = i + 1;
-            while (k < sel.length && /\\s/.test(sel.charAt(k))) k++;
+            while (k < sel.length && __mm_isWS(sel.charCodeAt(k))) k++;
             var nx = sel.charAt(k);
             if (buf.trim() && nx && nx !== '>' && nx !== '+' && nx !== '~') flush(' ');
             continue;
@@ -1630,6 +1874,9 @@ private final class JSRuntime {
         buf += ch;
       }
       flush(null);
+      if (__mm_stepsCacheCount >= 256) { __mm_stepsCache = {}; __mm_stepsCacheCount = 0; }
+      __mm_stepsCache[sel] = steps;
+      __mm_stepsCacheCount++;
       return steps;
     }
 
@@ -1641,7 +1888,10 @@ private final class JSRuntime {
                ci: !!(m[6] && (m[6] === 'i' || m[6] === 'I')) };
     }
 
+    var __mm_compoundCache = {};
+    var __mm_compoundCacheCount = 0;
     function __mm_parseCompound(compound) {
+      if (__mm_compoundCache[compound]) return __mm_compoundCache[compound];
       var simples = [], i = 0, n = compound.length;
       while (i < n) {
         var ch = compound.charAt(i);
@@ -1695,6 +1945,9 @@ private final class JSRuntime {
         simples.push({ type: 'tag', value: compound.slice(i, j3).toLowerCase() });
         i = j3;
       }
+      if (__mm_compoundCacheCount >= 256) { __mm_compoundCache = {}; __mm_compoundCacheCount = 0; }
+      __mm_compoundCache[compound] = simples;
+      __mm_compoundCacheCount++;
       return simples;
     }
 
@@ -1753,7 +2006,12 @@ private final class JSRuntime {
         if (s.type === 'tag') {
           if (s.value !== '*' && el.tag !== s.value) return false;
         } else if (s.type === 'class') {
-          var cls = (el.attrs['class'] || '').split(/\\s+/);
+          var cls = el._clsList;
+          if (cls === undefined) {
+            var rawCls = el.attrs['class'];
+            cls = rawCls ? rawCls.trim().split(/\\s+/) : [];
+            el._clsList = cls;
+          }
           if (cls.indexOf(s.value) < 0) return false;
         } else if (s.type === 'id') {
           if (el.attrs.id !== s.value) return false;

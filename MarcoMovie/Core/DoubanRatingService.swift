@@ -2,65 +2,174 @@ import Foundation
 import SwiftUI
 
 /// 豆瓣评分查询：subject_suggest 按标题找条目 -> subject_abstract 取 rate。
-/// 与推荐榜单的豆瓣兜底同一公开接口面（带 Referer/UA），失败静默返回 nil，
-/// UI 无数据不显示，绝不拿别的片的分数凑数：
-/// - 标题须归一化后精确相等；
-/// - 条目带年份时，候选年份必须一致，否则视为未找到；
-/// - rate 为空（未上映/未开分）返回 nil。
-/// 正结果持久化缓存（UserDefaults），负结果仅进程内缓存，避免反复打接口。
+///
+/// 性能升级：
+/// 1. 独立低优先级 URLSession + 最大并发上限 2（不挤占海报图 6 连接池，避免触发豆瓣限流）；
+/// 2. 支持 Task 取消：卡片滚出视口立即退队或中止网络请求；
+/// 3. 后台防抖落盘到独立缓存文件（不再每命中一条就重写整份 UserDefaults）；
+/// 4. 预编译静态正则 + 同步快查接口供徽章首帧零闪烁显示。
 actor DoubanRatingService {
     static let shared = DoubanRatingService()
 
     private var cache: [String: Double] = [:]
-    private var misses: Set<String> = []
+    private var misses: [String: TimeInterval] = [:]
     private var inFlight: [String: Task<Double?, Never>] = [:]
     private var loadedPersisted = false
+    private var persistTask: Task<Void, Never>?
+
+    // 异步并发闸门（同时最多 2 个豆瓣查询在途）
+    private var activeCount = 0
+    private let maxConcurrent = 2
+    private var waiters: [(id: UUID, cont: CheckedContinuation<Bool, Never>)] = []
 
     private static let persistKey = "mm.douban.ratings.v1"
+    private static let missTTL: TimeInterval = 3600
 
-    /// 查豆瓣分（0~10）；无数据/未开分/匹配不上返回 nil。
+    private static let session: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        cfg.httpMaximumConnectionsPerHost = 2
+        cfg.timeoutIntervalForRequest = 6
+        cfg.timeoutIntervalForResource = 12
+        return URLSession(configuration: cfg)
+    }()
+
+    private static let variantRegexes: [NSRegularExpression] = {
+        [
+            #"\s*第[一二三四五六七八九十0-9]+季.*$"#,
+            #"\s*[Ss]eason\s*[0-9]+.*$"#,
+            #"\s*（[^）]*）\s*$"#,
+            #"\s*\([^)]*\)\s*$"#,
+        ].compactMap { try? NSRegularExpression(pattern: $0) }
+    }()
+
+    // 进程内同步快读表（用于徽章初始化零延迟命中，无需等 actor 调度）
+    private static let fastLock = NSLock()
+    private static var fastCache: [String: Double] = [:]
+
+    static func cachedRatingSync(title: String, year: String?) -> Double? {
+        let key = cacheKey(title: title, year: year)
+        fastLock.lock()
+        defer { fastLock.unlock() }
+        return fastCache[key]
+    }
+
     func rating(title: String, year: String?) async -> Double? {
         loadPersistedIfNeeded()
         let key = Self.cacheKey(title: title, year: year)
         if let hit = cache[key] { return hit }
-        if misses.contains(key) { return nil }
+        let now = Date().timeIntervalSince1970
+        if let missedAt = misses[key], now - missedAt < Self.missTTL { return nil }
         if let task = inFlight[key] { return await task.value }
+        if Task.isCancelled { return nil }
+
+        guard await acquireSlot() else { return nil }
+        if Task.isCancelled {
+            releaseSlot()
+            return nil
+        }
+
+        // 排队获得槽位后再复查一次缓存（可能刚被同片请求填充）
+        if let hit = cache[key] {
+            releaseSlot()
+            return hit
+        }
+
         let task = Task<Double?, Never> {
             await Self.fetch(title: title, year: year)
         }
         inFlight[key] = task
-        let result = await task.value
+
+        let result = await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
+
+        releaseSlot()
         inFlight[key] = nil
+
+        if Task.isCancelled && result == nil {
+            return nil
+        }
         if let result {
             cache[key] = result
-            persist()
+            Self.fastLock.lock()
+            Self.fastCache[key] = result
+            Self.fastLock.unlock()
+            schedulePersist()
         } else {
-            misses.insert(key)
+            misses[key] = Date().timeIntervalSince1970
         }
         return result
+    }
+
+    private func acquireSlot() async -> Bool {
+        if activeCount < maxConcurrent {
+            activeCount += 1
+            return true
+        }
+        let waiterId = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { cont in
+                waiters.append((waiterId, cont))
+            }
+        } onCancel: {
+            Task { await self.cancelWaiter(id: waiterId) }
+        }
+    }
+
+    private func cancelWaiter(id: UUID) {
+        if let idx = waiters.firstIndex(where: { $0.id == id }) {
+            let entry = waiters.remove(at: idx)
+            entry.cont.resume(returning: false)
+        }
+    }
+
+    private func releaseSlot() {
+        if !waiters.isEmpty {
+            let next = waiters.removeFirst()
+            next.cont.resume(returning: true)
+        } else {
+            activeCount = max(0, activeCount - 1)
+        }
     }
 
     private func loadPersistedIfNeeded() {
         guard !loadedPersisted else { return }
         loadedPersisted = true
-        if let stored = UserDefaults.standard.dictionary(forKey: Self.persistKey) as? [String: Double] {
+        if case .fresh(let diskMap) = LocalCache.shared.lookup(namespace: "douban", key: "ratings_v1", as: [String: Double].self) {
+            cache = diskMap
+        } else if case .stale(let diskMap) = LocalCache.shared.lookup(namespace: "douban", key: "ratings_v1", as: [String: Double].self) {
+            cache = diskMap
+        } else if let stored = UserDefaults.standard.dictionary(forKey: Self.persistKey) as? [String: Double] {
             cache = stored
+            schedulePersist()
+        }
+        Self.fastLock.lock()
+        Self.fastCache = cache
+        Self.fastLock.unlock()
+    }
+
+    private func schedulePersist() {
+        persistTask?.cancel()
+        persistTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            guard !Task.isCancelled, let self else { return }
+            await self.flushPersist()
         }
     }
 
-    private func persist() {
-        // 上限防膨胀：超 600 条只留最近写入的一半（字典无序，粗略截断即可）。
-        if cache.count > 600 {
-            cache = Dictionary(uniqueKeysWithValues: Array(cache.prefix(300)))
+    private func flushPersist() {
+        if cache.count > 800 {
+            cache = Dictionary(uniqueKeysWithValues: Array(cache.prefix(500)))
         }
-        UserDefaults.standard.set(cache, forKey: Self.persistKey)
+        LocalCache.shared.store(cache, namespace: "douban", key: "ratings_v1", ttl: 86400 * 30, staleTTL: 86400 * 90)
     }
 
     static func cacheKey(title: String, year: String?) -> String {
         "\(normalize(title))|\(yearPrefix(year) ?? "")"
     }
 
-    /// 标题归一化：去空白/标点差异、全角转半角、小写。
     static func normalize(_ title: String) -> String {
         let folded = title.applyingTransform(.fullwidthToHalfwidth, reverse: false) ?? title
         return folded.lowercased().unicodeScalars
@@ -88,12 +197,12 @@ actor DoubanRatingService {
     }
 
     private static func fetch(title: String, year: String?) async -> Double? {
-        // 先原标题，找不到再试去季数后缀（如「某某 第二季」->「某某」）。
         for query in queryVariants(title) {
+            if Task.isCancelled { return nil }
             guard let candidates = await suggest(query) else { continue }
             guard let match = pick(candidates, title: query, year: year) else { continue }
+            if Task.isCancelled { return nil }
             if let rate = await abstractRate(id: match.id) { return rate }
-            // 匹配上了但未开分：不再换变体乱找。
             return nil
         }
         return nil
@@ -102,14 +211,9 @@ actor DoubanRatingService {
     static func queryVariants(_ title: String) -> [String] {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         var variants = [trimmed]
-        let patterns = [#"\s*第[一二三四五六七八九十0-9]+季.*$"#,
-                        #"\s*[Ss]eason\s*[0-9]+.*$"#,
-                        #"\s*（[^）]*）\s*$"#,
-                        #"\s*\([^)]*\)\s*$"#]
-        for pattern in patterns {
-            if let regex = try? NSRegularExpression(pattern: pattern),
-               let match = regex.firstMatch(in: trimmed,
-                                            range: NSRange(trimmed.startIndex..., in: trimmed)),
+        let fullRange = NSRange(trimmed.startIndex..., in: trimmed)
+        for regex in variantRegexes {
+            if let match = regex.firstMatch(in: trimmed, range: fullRange),
                match.range.location > 0,
                let range = Range(match.range, in: trimmed) {
                 let stripped = String(trimmed[..<range.lowerBound])
@@ -122,7 +226,6 @@ actor DoubanRatingService {
         return variants
     }
 
-    /// 候选挑选：标题精确相等；带年份时年份必须一致。
     static func pick(_ candidates: [SuggestItem], title: String, year: String?) -> SuggestItem? {
         let wanted = normalize(title)
         let exact = candidates.filter { normalize($0.title) == wanted }
@@ -135,7 +238,7 @@ actor DoubanRatingService {
 
     private static func request(_ url: URL) -> URLRequest {
         var request = URLRequest(url: url)
-        request.timeoutInterval = 8
+        request.timeoutInterval = 6
         request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
                          + "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
                          forHTTPHeaderField: "User-Agent")
@@ -147,7 +250,7 @@ actor DoubanRatingService {
         var components = URLComponents(string: "https://movie.douban.com/j/subject_suggest")!
         components.queryItems = [URLQueryItem(name: "q", value: query)]
         guard let url = components.url,
-              let (data, response) = try? await URLSession.shared.data(for: request(url)),
+              let (data, response) = try? await session.data(for: request(url)),
               (response as? HTTPURLResponse)?.statusCode == 200,
               let decoded = try? JSONDecoder().decode([SuggestItem].self, from: data)
         else { return nil }
@@ -158,7 +261,7 @@ actor DoubanRatingService {
         var components = URLComponents(string: "https://movie.douban.com/j/subject_abstract")!
         components.queryItems = [URLQueryItem(name: "subject_id", value: id)]
         guard let url = components.url,
-              let (data, response) = try? await URLSession.shared.data(for: request(url)),
+              let (data, response) = try? await session.data(for: request(url)),
               (response as? HTTPURLResponse)?.statusCode == 200,
               let decoded = try? JSONDecoder().decode(Abstract.self, from: data),
               let rate = Double(decoded.subject?.rate ?? ""), rate > 0, rate <= 10
@@ -167,8 +270,7 @@ actor DoubanRatingService {
     }
 }
 
-/// 豆瓣分徽章：异步查分，有分才显示（无数据不占位、不闪烁布局）。
-/// compact=true 用于海报卡角标；false 用于详情/Hero 大徽章。
+/// 豆瓣分徽章：同步查内存零延迟 + 未命中时停稳 160ms 再发起限流请求（快速滑动零无效请求）。
 struct DoubanRatingBadge: View {
     let title: String
     var year: String? = nil
@@ -176,15 +278,17 @@ struct DoubanRatingBadge: View {
 
     @State private var rating: Double? = nil
 
+    private var displayedRating: Double? {
+        rating ?? DoubanRatingService.cachedRatingSync(title: title, year: year)
+    }
+
     var body: some View {
-        // ZStack 恒在层级中（空 Group 的 .task 不触发，查分永远不启动）；
-        // 无分时高度 0 不占位，有分淡入。
         ZStack(alignment: .leading) {
-            if let rating {
+            if let value = displayedRating {
                 HStack(spacing: compact ? 3 : 5) {
                     Text("豆瓣")
                         .font(.system(size: compact ? 10 : 12, weight: .bold))
-                    Text(String(format: "%.1f", rating))
+                    Text(String(format: "%.1f", value))
                         .font(.system(size: compact ? 11.5 : 14, weight: .heavy))
                         .monospacedDigit()
                 }
@@ -196,11 +300,22 @@ struct DoubanRatingBadge: View {
                 .transition(.opacity)
             }
         }
-        .frame(height: rating == nil ? 0 : (compact ? 20 : 26))
-        .animation(MMDesign.Motion.fade, value: rating)
+        .frame(height: displayedRating == nil ? 0 : (compact ? 20 : 26))
+        .animation(MMDesign.Motion.fade, value: displayedRating)
         .task(id: "\(title)|\(year ?? "")") {
-            rating = await DoubanRatingService.shared.rating(title: title, year: year)
+            if let syncHit = DoubanRatingService.cachedRatingSync(title: title, year: year) {
+                rating = syncHit
+                return
+            }
+            // 快速滑动防抖：仅当卡片停留在可视区 160ms 后才发低优先级查询。
+            if compact {
+                try? await Task.sleep(nanoseconds: 160_000_000)
+                guard !Task.isCancelled else { return }
+            }
+            let fetched = await DoubanRatingService.shared.rating(title: title, year: year)
+            guard !Task.isCancelled else { return }
+            rating = fetched
         }
-        .accessibilityLabel(rating.map { "豆瓣评分 \(String(format: "%.1f", $0))" } ?? "")
+        .accessibilityLabel(displayedRating.map { "豆瓣评分 \(String(format: "%.1f", $0))" } ?? "")
     }
 }

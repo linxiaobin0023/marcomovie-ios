@@ -52,20 +52,22 @@ enum BackupManager {
     @MainActor
     static func restore(_ payload: BackupPayload, into store: AppStore) -> String {
         var addedSources = 0
-        for source in payload.sources where store.source(byId: source.id) == nil {
-            store.addSource(source); addedSources += 1
-        }
         var addedFavorites = 0
-        let existingFavIds = Set(store.favorites.map(\.id))
-        for favorite in payload.favorites where !existingFavIds.contains(favorite.id) {
-            store.importFavorite(favorite); addedFavorites += 1
-        }
         var addedHistory = 0
-        let existingHistoryIds = Set(store.history.map(\.id))
-        for record in payload.history where !existingHistoryIds.contains(record.id) {
-            store.importHistory(record); addedHistory += 1
+        store.performBatch {
+            for source in payload.sources where store.source(byId: source.id) == nil {
+                store.addSource(source); addedSources += 1
+            }
+            let existingFavIds = Set(store.favorites.map(\.id))
+            for favorite in payload.favorites where !existingFavIds.contains(favorite.id) {
+                store.importFavorite(favorite); addedFavorites += 1
+            }
+            let existingHistoryIds = Set(store.history.map(\.id))
+            for record in payload.history where !existingHistoryIds.contains(record.id) {
+                store.importHistory(record); addedHistory += 1
+            }
+            store.saveSettings(payload.settings)
         }
-        store.saveSettings(payload.settings)
         AppLogger.shared.log("BACKUP", "恢复完成 sources=+\(addedSources) favorites=+\(addedFavorites) history=+\(addedHistory)")
         return "恢复完成：新增源 \(addedSources) 个、收藏 \(addedFavorites) 条、历史 \(addedHistory) 条，设置已应用。"
     }

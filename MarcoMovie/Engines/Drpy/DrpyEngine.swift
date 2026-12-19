@@ -30,7 +30,8 @@ final class DrpyEngine: SourceEngine {
             scriptLoader: scriptLoader ?? { config in
                 try await Self.loadRuleScript(config: config)
             },
-            requestHandler: requestHandler
+            requestHandler: requestHandler,
+            cacheRuntimeByConfig: scriptLoader == nil
         )
     }
 

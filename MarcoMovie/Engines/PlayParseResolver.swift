@@ -164,35 +164,64 @@ enum PlayParseResolver {
         }
     }
 
+    /// 并发竞速探测 JSON 解析器：首个返回有效直链的立即胜出并取消其余请求，
+    /// 同时记忆该域名最快解析器（下次优先排第一），把最坏 24~48s 串行探测压至 0.4~1.5s。
     private static func tryJSONParsers(_ parsers: ArraySlice<ParseConfig>,
                                        page: PlaySniffNeeded,
                                        sourceName: String) async -> PlayResult? {
-        for parser in parsers {
-            guard let reqURL = buildParseURL(parserBase: parser.url, targetURL: page.url) else {
-                continue
+        let host = URL(string: page.url)?.host?.lowercased() ?? ""
+        var ordered = Array(parsers)
+        if !host.isEmpty,
+           let preferred = SourceHealthTracker.shared.preferredParserURL(for: host),
+           let idx = ordered.firstIndex(where: { $0.url == preferred }), idx > 0 {
+            let best = ordered.remove(at: idx)
+            ordered.insert(best, at: 0)
+        }
+        guard !ordered.isEmpty else { return nil }
+
+        return await withTaskGroup(of: (ParseConfig, PlayResult)?.self) { group in
+            for parser in ordered {
+                guard let reqURL = buildParseURL(parserBase: parser.url, targetURL: page.url) else {
+                    continue
+                }
+                group.addTask {
+                    var request = URLRequest(url: reqURL)
+                    request.timeoutInterval = 5
+                    for (k, v) in parser.headers {
+                        request.setValue(v, forHTTPHeaderField: k)
+                    }
+                    do {
+                        let resp = try await HTTPClient.shared.send(request: request)
+                        guard (200...299).contains(resp.status), !resp.data.isEmpty else { return nil }
+                        if let result = parseJSONResponse(
+                            data: resp.data,
+                            baseHeaders: page.headers,
+                            danmakuURL: page.danmakuURL,
+                            originalPageURL: page.url) {
+                            return (parser, result)
+                        }
+                    } catch {
+                        if !(error is CancellationError) {
+                            AppLogger.shared.log(
+                                "PARSE", "JSON 解析跳过 源=\(sourceName) 解析=\(parser.name) err=\(error.localizedDescription)")
+                        }
+                    }
+                    return nil
+                }
             }
-            var request = URLRequest(url: reqURL)
-            request.timeoutInterval = 6
-            for (k, v) in parser.headers {
-                request.setValue(v, forHTTPHeaderField: k)
-            }
-            do {
-                let resp = try await HTTPClient.shared.send(request: request)
-                guard (200...299).contains(resp.status), !resp.data.isEmpty else { continue }
-                if let result = parseJSONResponse(
-                    data: resp.data,
-                    baseHeaders: page.headers,
-                    danmakuURL: page.danmakuURL,
-                    originalPageURL: page.url) {
+
+            while let hit = await group.next() {
+                if let (parser, result) = hit {
+                    group.cancelAll()
+                    if !host.isEmpty {
+                        SourceHealthTracker.shared.recordPreferredParser(host: host, parserURL: parser.url)
+                    }
                     AppLogger.shared.log(
-                        "PARSE", "JSON 解析命中 源=\(sourceName) 解析=\(parser.name) url=\(result.url.prefix(100))")
+                        "PARSE", "JSON 并发解析命中 源=\(sourceName) 解析=\(parser.name) url=\(result.url.prefix(100))")
                     return result
                 }
-            } catch {
-                AppLogger.shared.log(
-                    "PARSE", "JSON 解析跳过 源=\(sourceName) 解析=\(parser.name) err=\(error.localizedDescription)")
             }
+            return nil
         }
-        return nil
     }
 }

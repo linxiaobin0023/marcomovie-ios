@@ -51,7 +51,6 @@ struct RootView: View {
             }
         }
         .background(MMDesign.bgCanvas.ignoresSafeArea())
-        .onAppear { MMDesign.configureNavigationBar() }
         .fullScreenCover(isPresented: Binding(
             get: { showOnboarding },
             set: { if !$0 { onboardingDismissed = true } })) {
