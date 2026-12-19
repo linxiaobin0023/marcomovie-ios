@@ -42,6 +42,10 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
     private var fileLoaded = false
     private var pendingStartAt: Double = 0
     private var lastPublishedTime: Double = -1
+    /// seek 目标保持：seek 后 time-pos 仍会先报旧位置，直接发布会让
+    /// 进度条回退；保持目标显示，直到实际位置进入目标 ±1s（或超时）。
+    private var seekHoldTarget: Double?
+    private var seekHoldDeadline: Date?
 
     deinit {
         // deinit 可能不在主线程；同步排空 mpvQueue 后销毁，
@@ -69,6 +73,8 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
         duration = 0
         lastPublishedTime = -1
         fileLoaded = false
+        seekHoldTarget = nil
+        seekHoldDeadline = nil
         pendingStartAt = max(startAt, 0)
         guard let url = URL(string: result.url),
               ["http", "https", "file"].contains(url.scheme ?? "") else {
@@ -106,7 +112,12 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
 
     func seek(to seconds: Double) {
         let target = max(seconds, 0)
+        // 乐观置位 + 保持目标：抑制 time-pos 旧值覆盖（进度回退根源）。
+        // 连续 seek 只保留最新目标，mpv 队列里后发的 seek 自然覆盖先发的。
         currentTime = target
+        lastPublishedTime = target
+        seekHoldTarget = target
+        seekHoldDeadline = Date().addingTimeInterval(3)
         mpvQueue.async { [weak self] in
             _ = self?.command(["seek", String(target), "absolute+exact"])
         }
@@ -309,6 +320,21 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
                 let time = value.assumingMemoryBound(to: Double.self).pointee
                 DispatchQueue.main.async { [weak self] in
                     guard let self, time.isFinite else { return }
+                    if let hold = self.seekHoldTarget {
+                        let landed = abs(time - hold) <= 1.0
+                        let expired = self.wantsToPlay
+                            && (self.seekHoldDeadline.map { Date() >= $0 } ?? true)
+                        if landed || expired {
+                            self.seekHoldTarget = nil
+                            self.seekHoldDeadline = nil
+                        } else {
+                            if !self.wantsToPlay {
+                                // 暂停中不计时，恢复播放后再给落点窗口。
+                                self.seekHoldDeadline = Date().addingTimeInterval(3)
+                            }
+                            return
+                        }
+                    }
                     if abs(time - self.lastPublishedTime) >= 0.25 {
                         self.lastPublishedTime = time
                         self.currentTime = max(time, 0)

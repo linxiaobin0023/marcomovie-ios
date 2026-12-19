@@ -301,8 +301,8 @@ struct KeepAliveView: View {
     }
 
     var body: some View {
-        Form {
-            Section(header: Text("静音音频保活测试")) {
+        MMFormPage {
+            MMInfoSection(title: "静音音频保活测试") {
                 Toggle("保活开关", isOn: Binding(
                     get: { keepAlive.keepAliveOn },
                     set: { keepAlive.setKeepAlive($0) }
@@ -313,7 +313,7 @@ struct KeepAliveView: View {
                 HStack { Text("音频中断次数"); Spacer(); Text("\(keepAlive.interruptionCount)") }
                 HStack { Text("电量"); Spacer(); Text(keepAlive.batteryText()) }
             }
-            Section(header: Text("下载测试（URL 可改）")) {
+            MMInfoSection(title: "下载测试（URL 可改）") {
                 TextField("大文件 URL", text: $urlText)
                     .autocapitalization(.none)
                     .disableAutocorrection(true)
@@ -347,20 +347,21 @@ struct KeepAliveView: View {
                         .font(.caption)
                 }
             }
-            Section(header: Text("ATS 明文 HTTP 测试")) {
+            MMInfoSection(title: "ATS 明文 HTTP 测试") {
                 TextField("http URL", text: $httpURLText)
                     .autocapitalization(.none)
                     .disableAutocorrection(true)
                     .font(.system(.caption, design: .monospaced))
                 Button("请求该 http 地址") { testHTTP() }
             }
-            Section(header: Text("使用说明")) {
+            MMInfoSection(title: "使用说明") {
                 Text("开保活 → 开始前台下载 → 切到后台/锁屏，等待 10 分钟以上再回来，看心跳日志是否连续、下载字节是否增长。后台会话下载单独测一轮：开始后切后台，回来查完成回调日志。")
                     .font(.caption)
-                    .foregroundColor(.secondary)
+                    .foregroundColor(MMDesign.textSecondary)
             }
         }
         .navigationTitle("后台保活测试")
+        .mmNavigationBar()
     }
 
     private func testHTTP() {

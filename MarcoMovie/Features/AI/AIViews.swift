@@ -91,7 +91,7 @@ struct AIRecommendView: View {
                         VStack(spacing: 12) {
                             ForEach(recommendations) { rec in
                                 NavigationLink {
-                                    SearchView(initialKeyword: rec.title)
+                                    SearchView(initialKeyword: rec.title, embedded: true)
                                 } label: {
                                     HStack(alignment: .center, spacing: 14) {
                                         VStack(alignment: .leading, spacing: 4) {
@@ -132,8 +132,8 @@ struct AIRecommendView: View {
                 .padding(.bottom, 40)
             }
             .mmPageBackground()
-            .navigationTitle("AI 挑片")
-            .navigationBarTitleDisplayMode(.inline)
+            .navigationTitle("")
+            .mmNavigationBar()
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button("完成") { dismiss() }
@@ -221,7 +221,7 @@ struct AIQAView: View {
             }
             .mmPageBackground()
             .navigationTitle("问 AI")
-            .navigationBarTitleDisplayMode(.inline)
+            .mmNavigationBar()
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button("完成") { dismiss() }

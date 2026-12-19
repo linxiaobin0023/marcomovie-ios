@@ -8,32 +8,31 @@ struct FavoritesView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                Picker("类型", selection: $segment) {
-                    Text("收藏").tag(0)
-                    Text("历史").tag(1)
-                }
-                .pickerStyle(.segmented)
-                .padding(.horizontal, Theme.spacingL)
-                .padding(.vertical, Theme.spacingM)
-
-                if segment == 0 {
-                    favoritesList
-                } else {
-                    historyList
-                }
-            }
-            .navigationTitle("收藏")
-            .mmNavigationBar()
-            .mmPageBackground()
-            .toolbar {
-                if segment == 1 && !store.history.isEmpty {
-                    ToolbarItem(placement: .navigationBarTrailing) {
-                        Button("清空历史", role: .destructive) {
-                            store.clearHistory()
-                        }
+                MMRootHeader(title: "收藏") {
+                    if segment == 1 && !store.history.isEmpty {
+                        Button("清空") { store.clearHistory() }
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundColor(MMDesign.danger)
                     }
                 }
+                MMSegmented(options: [(0, "收藏"), (1, "历史")], selection: $segment)
+                    .padding(.horizontal, MMDesign.Space.page)
+                    .padding(.top, 8)
+                    .padding(.bottom, 12)
+
+                Group {
+                    if segment == 0 {
+                        favoritesList.transition(.mmStateSwap)
+                    } else {
+                        historyList.transition(.mmStateSwap)
+                    }
+                }
+                .mmAnimation(MMDesign.Motion.spring, value: segment)
+                .mmAnimation(MMDesign.Motion.spring, value: store.favorites.isEmpty)
+                .mmAnimation(MMDesign.Motion.spring, value: store.history.isEmpty)
             }
+            .navigationBarHidden(true)
+            .mmPageBackground()
         }
     }
 
@@ -43,8 +42,8 @@ struct FavoritesView: View {
         Group {
             if store.favorites.isEmpty {
                 EmptyStateView(title: "还没有收藏",
-                               message: "在详情页点星标即可收藏。",
-                               systemImage: "star")
+                               message: "在详情页点心形即可收藏。",
+                               systemImage: "heart")
             } else {
                 List {
                     ForEach(store.favorites) { record in
@@ -52,6 +51,9 @@ struct FavoritesView: View {
                             sourceId: record.sourceId,
                             sourceName: record.sourceName,
                             subtitle: nil)
+                        .listRowBackground(Color.clear)
+                        .listRowInsets(EdgeInsets(top: 4, leading: 20, bottom: 4, trailing: 20))
+                        .listRowSeparatorTint(MMDesign.hairline)
                     }
                     .onDelete { offsets in
                         for index in offsets {
@@ -60,6 +62,7 @@ struct FavoritesView: View {
                     }
                 }
                 .listStyle(.plain)
+                .scrollContentBackground(.hidden)
             }
         }
     }
@@ -79,6 +82,9 @@ struct FavoritesView: View {
                             sourceId: record.sourceId,
                             sourceName: record.sourceName,
                             subtitle: historySubtitle(record))
+                        .listRowBackground(Color.clear)
+                        .listRowInsets(EdgeInsets(top: 4, leading: 20, bottom: 4, trailing: 20))
+                        .listRowSeparatorTint(MMDesign.hairline)
                     }
                     .onDelete { offsets in
                         for index in offsets {
@@ -87,6 +93,7 @@ struct FavoritesView: View {
                     }
                 }
                 .listStyle(.plain)
+                .scrollContentBackground(.hidden)
             }
         }
     }
@@ -137,6 +144,6 @@ struct FavoritesView: View {
             }
             Spacer()
         }
-        .padding(.vertical, Theme.spacingXS)
+        .padding(.vertical, 6)
     }
 }

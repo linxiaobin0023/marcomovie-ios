@@ -22,46 +22,36 @@ struct RootView: View {
     private var showOnboarding: Bool {
         // 截图验证直达 Tab 时不弹引导。
         if ProcessInfo.processInfo.arguments.contains("-MMTab") { return false }
-        return !onboardingDismissed && !store.settings.hasCompletedOnboarding && store.sources.isEmpty
+        return ScreenshotMode.requested == nil && !onboardingDismissed && !store.settings.hasCompletedOnboarding && store.sources.isEmpty
     }
 
-    private struct Tab {
+    private struct TabSpec {
         let title: String
         let icon: String
         let selectedIcon: String
     }
 
-    private let tabs: [Tab] = [
-        Tab(title: "首页", icon: "house", selectedIcon: "house.fill"),
-        Tab(title: "搜索", icon: "magnifyingglass", selectedIcon: "magnifyingglass"),
-        Tab(title: "收藏", icon: "heart", selectedIcon: "heart.fill"),
-        Tab(title: "下载", icon: "arrow.down", selectedIcon: "arrow.down"),
-        Tab(title: "我的", icon: "person", selectedIcon: "person.fill"),
+    private let tabs: [TabSpec] = [
+        TabSpec(title: "首页", icon: "house", selectedIcon: "house.fill"),
+        TabSpec(title: "搜索", icon: "magnifyingglass", selectedIcon: "magnifyingglass"),
+        TabSpec(title: "收藏", icon: "heart", selectedIcon: "heart.fill"),
+        TabSpec(title: "下载", icon: "arrow.down", selectedIcon: "arrow.down"),
+        TabSpec(title: "我的", icon: "person", selectedIcon: "person.fill"),
     ]
 
     var body: some View {
-        // 系统 TabView 管理五 Tab 导航栏（ZStack 叠 5 个 NavigationStack
-        // 会让导航栏/状态栏互相覆盖）；内容淡入位移由 tabPage 修饰，
-        // 底栏玻璃块滑动与内容过渡同步 spring。
-        TabView(selection: $selection) {
-            tabPage(0) { HomeView() }
-            tabPage(1) { SearchView() }
-            tabPage(2) { FavoritesView() }
-            tabPage(3) { DownloadsView() }
-            tabPage(4) { ProfileView() }
-        }
-        .animation(reduceMotion ? MMDesign.Motion.fade : MMDesign.Motion.spring,
-                   value: selection)
-        .background(MMDesign.bgCanvas.ignoresSafeArea())
-        .onAppear { MMDesign.configureNavigationBar() }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            dock
-        }
-        .fullScreenCover(isPresented: .constant(ScreenshotMode.requested != nil)) {
+        Group {
             if let mode = ScreenshotMode.requested {
+                // 截图验证直达根视图（cover 呈现会下沉/与引导 cover 竞争）。
                 ScreenshotModeView(mode: mode).environmentObject(store)
+            } else if #available(iOS 26.0, *) {
+                officialTabView
+            } else {
+                legacyTabView
             }
         }
+        .background(MMDesign.bgCanvas.ignoresSafeArea())
+        .onAppear { MMDesign.configureNavigationBar() }
         .fullScreenCover(isPresented: Binding(
             get: { showOnboarding },
             set: { if !$0 { onboardingDismissed = true } })) {
@@ -70,77 +60,154 @@ struct RootView: View {
         }
     }
 
+    /// iOS 26+ 官方 Liquid Glass TabBar：系统悬浮玻璃胶囊、选中透镜
+    /// 折射、手指滑动时胶囊放大扭曲（色散）均为系统渲染，自绘无法
+    /// 复刻。只需标准 TabView + Tab API（iOS 18+），用 Xcode 26+ SDK
+    /// 编译即自动采用新设计；tabBarMinimizeBehavior(.never) 保持
+    /// Muse 式常驻不收缩。图标-only 标签对齐 Muse。
+    @available(iOS 26.0, *)
+    private var officialTabView: some View {
+        TabView(selection: $selection) {
+            Tab(value: 0) { HomeView() } label: {
+                Image(systemName: "house.fill").accessibilityLabel("首页")
+            }
+            Tab(value: 1) { SearchView() } label: {
+                Image(systemName: "magnifyingglass").accessibilityLabel("搜索")
+            }
+            Tab(value: 2) { FavoritesView() } label: {
+                Image(systemName: "heart.fill").accessibilityLabel("收藏")
+            }
+            Tab(value: 3) { DownloadsView() } label: {
+                Image(systemName: "arrow.down").accessibilityLabel("下载")
+            }
+            Tab(value: 4) { ProfileView() } label: {
+                Image(systemName: "person.fill").accessibilityLabel("我的")
+            }
+        }
+        .tint(MMDesign.textPrimary)
+        .tabBarMinimizeBehavior(.never)
+    }
+
+    /// iOS 16–25 回退：系统 TabView 隐藏 TabBar + 自绘玻璃 dock。
+    private var legacyTabView: some View {
+        TabView(selection: $selection) {
+            tabPage(0) { HomeView() }
+            tabPage(1) { SearchView() }
+            tabPage(2) { FavoritesView() }
+            tabPage(3) { DownloadsView() }
+            tabPage(4) { ProfileView() }
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            dock
+        }
+    }
+
     @ViewBuilder
     private func tabPage<Content: View>(_ index: Int,
                                         @ViewBuilder content: () -> Content) -> some View {
+        // 不做整页位移/缩放：那会连导航栏一起动，切换时肉眼抖动。
+        // TabView 自身切换 + 底栏玻璃块滑动即是全部过渡。
         content()
-            .opacity(selection == index ? 1 : 0)
-            .offset(x: reduceMotion || selection == index ? 0 : CGFloat(index - selection) * 28)
-            .scaleEffect(reduceMotion || selection == index ? 1 : 0.985)
             .tag(index)
             .toolbar(.hidden, for: .tabBar)
     }
 
-    /// D4 悬浮胶囊底栏：Liquid Glass 指示块可拖动滑动（跟随手指、
-    /// 松手弹性吸附最近 Tab），点击切换同样滑动过渡。左右边距 20。
+    /// Muse 形态底栏：选中态是大玻璃胶囊，高度超过底栏本身、
+    /// 上下溢出，全圆角+折射边缘高光，图标在胶囊内放大；
+    /// 拖动时整块胶囊（含图标）跟随手指，松手弹性吸附。
+    /// 未选中图标普通大小、无文字（对齐 Muse）。
     private var dock: some View {
         GeometryReader { geo in
             let itemWidth = geo.size.width / CGFloat(tabs.count)
-            // 拖动中指示块跟随手指（钳制在栏内），平时停在选中项。
-            let indicatorX = min(max(CGFloat(selection) * itemWidth + dockDragOffset, 0),
-                                 geo.size.width - itemWidth)
-            // 拖动中高亮离指示块最近的 Tab。
+            let barHeight: CGFloat = 58
+            let capsuleHeight: CGFloat = 82
+            let capsuleWidth = min(itemWidth * 1.42, 106)
+            // 胶囊中心：平时停在选中项中心，拖动跟随手指（钳制首尾中心，
+            // 两端允许胶囊溢出底栏左右边缘，与 Muse 一致）。
+            let centerX = min(max((CGFloat(selection) + 0.5) * itemWidth + dockDragOffset,
+                                  itemWidth / 2),
+                              geo.size.width - itemWidth / 2)
+            // 拖动中高亮离胶囊中心最近的 Tab。
             let highlighted = dockDragging
-                ? min(max(Int((indicatorX / itemWidth).rounded()), 0), tabs.count - 1)
+                ? min(max(Int((centerX / itemWidth).rounded(.down)), 0), tabs.count - 1)
                 : selection
-            ZStack(alignment: .leading) {
-                // 玻璃指示块：内嵌实层 + 高光描边，位置由 indicatorX 驱动。
-                RoundedRectangle(cornerRadius: 27)
-                    .fill(LinearGradient(
-                        colors: [MMDesign.bgCard.opacity(0.95), MMDesign.bgCard.opacity(0.65)],
-                        startPoint: .top, endPoint: .bottom))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 27)
-                            .stroke(MMDesign.hairline, lineWidth: 0.5)
-                    )
-                    .shadow(color: .black.opacity(0.10), radius: 8, x: 0, y: 3)
-                    .frame(width: itemWidth, height: 52)
-                    .offset(x: indicatorX)
-                    .scaleEffect(dockDragging ? 1.04 : 1.0)
+            ZStack {
+                // 底栏本体
+                Capsule()
+                    .fill(Color.clear)
+                    .frame(height: barHeight)
+                    .mmGlass(radius: barHeight / 2)
+                // 未选中图标（普通大小）；高亮项隐藏，由胶囊内大图标替代。
                 HStack(spacing: 0) {
                     ForEach(Array(tabs.enumerated()), id: \.offset) { index, tab in
                         Button {
-                            withAnimation(reduceMotion ? MMDesign.Motion.fade : MMDesign.Motion.spring) {
+                            withAnimation(reduceMotion ? MMDesign.Motion.fade
+                                          : .spring(response: 0.45, dampingFraction: 0.74)) {
                                 selection = index
                             }
                         } label: {
-                            VStack(spacing: 3) {
-                                Image(systemName: highlighted == index ? tab.selectedIcon : tab.icon)
-                                    .font(.system(size: 20, weight: highlighted == index ? .semibold : .regular))
-                                Text(tab.title)
-                                    .font(.system(size: 10, weight: .semibold))
-                            }
-                            .foregroundColor(highlighted == index ? MMDesign.textPrimary : MMDesign.textTertiary)
-                            .frame(width: itemWidth, height: 52)
-                            .contentShape(Rectangle())
+                            Image(systemName: tab.icon)
+                                .font(.system(size: 22, weight: .regular))
+                                .foregroundColor(MMDesign.textPrimary)
+                                .opacity(highlighted == index ? 0 : 1)
+                                .frame(width: itemWidth, height: barHeight)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(MMPressStyle(scale: 0.94))
                         .accessibilityLabel(tab.title)
                     }
                 }
+                // 大玻璃胶囊：高过底栏、上下溢出，整块跟随 centerX。
+                ZStack {
+                    Capsule()
+                        .fill(Color.clear)
+                        .frame(width: capsuleWidth, height: capsuleHeight)
+                        .mmGlass(radius: capsuleHeight / 2)
+                        .overlay(
+                            // 折射边缘高光：左上强光、右下弱光的渐变描边。
+                            Capsule()
+                                .stroke(LinearGradient(
+                                    colors: [.white.opacity(0.95), .white.opacity(0.25),
+                                             .black.opacity(0.10), .white.opacity(0.55)],
+                                    startPoint: .topLeading, endPoint: .bottomTrailing),
+                                        lineWidth: 1)
+                                .frame(width: capsuleWidth, height: capsuleHeight)
+                        )
+                        .overlay(
+                            Capsule()
+                                .stroke(.white.opacity(0.35), lineWidth: 2)
+                                .blur(radius: 2)
+                                .frame(width: capsuleWidth - 3, height: capsuleHeight - 3)
+                        )
+                        .shadow(color: .black.opacity(0.18), radius: 14, x: 0, y: 6)
+                    Image(systemName: tabs[highlighted].selectedIcon)
+                        .font(.system(size: 31, weight: .semibold))
+                        .foregroundColor(MMDesign.textPrimary)
+                }
+                .scaleEffect(dockDragging ? 1.04 : 1.0)
+                .position(x: centerX, y: barHeight / 2)
+                .allowsHitTesting(false)
             }
-            .gesture(
-                DragGesture(minimumDistance: 6)
+            .frame(height: barHeight)
+            // simultaneousGesture：普通 gesture 会被内部 Button 抢走，
+            // 手指按在图标上滑动时胶囊不动。
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 2)
                     .onChanged { value in
-                        dockDragging = true
-                        dockDragOffset = value.translation.width
+                        var t = Transaction()
+                        t.disablesAnimations = true
+                        withTransaction(t) {
+                            dockDragging = true
+                            dockDragOffset = value.translation.width
+                        }
                     }
                     .onEnded { value in
                         // 按位移吸附到最近 Tab（带速度预测，轻甩也能跨格）。
                         let predicted = value.predictedEndTranslation.width
                         let delta = Int((predicted / itemWidth).rounded())
                         let target = min(max(selection + delta, 0), tabs.count - 1)
-                        withAnimation(reduceMotion ? MMDesign.Motion.fade : .spring(response: 0.42, dampingFraction: 0.72)) {
+                        withAnimation(reduceMotion ? MMDesign.Motion.fade
+                                      : .spring(response: 0.45, dampingFraction: 0.72)) {
                             selection = target
                             dockDragOffset = 0
                             dockDragging = false
@@ -148,10 +215,8 @@ struct RootView: View {
                     }
             )
         }
-        .padding(5)
-        .frame(height: 62)
-        .mmGlass(radius: MMDesign.Radius.dock)
+        .frame(height: 58)
         .padding(.horizontal, MMDesign.Space.page)
-        .padding(.bottom, 8)
+        .padding(.bottom, 16)
     }
 }

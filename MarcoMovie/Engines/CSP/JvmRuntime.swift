@@ -20,8 +20,8 @@ protocol JvmRuntime: AnyObject {
 
     /// dex→class 转换：读 jar 内全部 dex，dex2jar 转 class 后过 ASM
     /// COMPUTE_FRAMES 修复（invokedynamic 缺 stackmap，预验证已确认必需），
-    /// 写出 convertedJar 并返回包含 classCount 的统计 JSON。必须后台调用。
-    func convertDex(jarFile: URL, dexEntries: [String], outputJar: URL) throws -> String
+    /// 写出 convertedJar。耗时量级十几秒到一分钟（Zero 解释），必须后台调用。
+    func convertDex(jarFile: URL, dexEntries: [String], outputJar: URL) throws
 
     /// 加载（或复用）某 jar 的 classloader 并为源建 Spider 实例。
     /// className 为完整类名（com.github.catvod.spider.XPath），ext 为源扩展参数。
@@ -34,11 +34,22 @@ protocol JvmRuntime: AnyObject {
     /// 由 host 侧按签名解包（避免 JNI 侧逐类型编组）。
     func invokeSpider(handle: String, method: String, argsJSON: String) throws -> String
 
-    /// 销毁 Spider 实例，最后一个句柄释放时关闭该 jar 的 classloader。
+    /// 销毁 Spider 实例（调 destroy() 并注销句柄）；jar 的 classloader 保留复用。
     func destroySpider(handle: String)
 
     /// 缺失类/方法统计（shim 补齐优先级依据），host 侧累计后回读。
     func missingClassReport() -> [String]
+
+    /// 本地 CSP HTTP 代理监听端口（127.0.0.1:<port>/proxy）；未启动时返回 nil。
+    func proxyPort() -> Int?
+
+    /// 将宿主网盘凭据 JSON 同步到 JVM 沙盒文件与 SharedPreferences。
+    func syncCloudCookies(_ payloadJSON: String)
+}
+
+extension JvmRuntime {
+    func proxyPort() -> Int? { nil }
+    func syncCloudCookies(_ payloadJSON: String) {}
 }
 
 /// JVM 未接入时的占位实现：所有能力明确抛 notImplemented 并带阶段信息，
@@ -54,7 +65,7 @@ final class UnavailableJvmRuntime: JvmRuntime {
     }
 
     func start(javaHome: URL, hostJar: URL, workDir: URL) throws { try fail("JVM 点火") }
-    func convertDex(jarFile: URL, dexEntries: [String], outputJar: URL) throws -> String { try fail("dex 转换") }
+    func convertDex(jarFile: URL, dexEntries: [String], outputJar: URL) throws { try fail("dex 转换") }
     func createSpider(convertedJar: URL, className: String, ext: String?) throws -> String { try fail("Spider 实例化") }
     func invokeSpider(handle: String, method: String, argsJSON: String) throws -> String { try fail("Spider 调用") }
     func destroySpider(handle: String) {}

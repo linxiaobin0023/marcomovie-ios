@@ -133,6 +133,10 @@ class _BaseSpider:
     def action(self, action, value): return ""
     def destroy(self): pass
     # 宿主工具（drpy-node base/spider.py 常见面）
+    _cache = {}
+    def getCache(self, key): return self._cache.get(key)
+    def setCache(self, key, value): self._cache[key] = value
+    def delCache(self, key): self._cache.pop(key, None)
     def log(self, msg): print("[pyspider]", msg, flush=True)
     def getProxyUrl(self): return ""
     def fetch(self, url, params=None, headers=None, timeout=15, **kw):
@@ -149,6 +153,202 @@ if "base.spider" not in sys.modules:
     _sp = types.ModuleType("base.spider"); _sp.Spider = _BaseSpider
     _base.spider = _sp
     sys.modules["base"] = _base; sys.modules["base.spider"] = _sp
+
+
+# ---- pyquery 垫片（原生 lxml 不可用，bs4 实现常用面）----
+try:
+    import pyquery  # noqa
+except Exception:
+    class _PyQuery:
+        def __init__(self, html=None, _els=None):
+            from bs4 import BeautifulSoup
+            if _els is not None:
+                self._els = list(_els)
+            elif html is None:
+                self._els = []
+            elif hasattr(html, "select"):
+                self._els = [html]
+            else:
+                soup = BeautifulSoup(str(html), "html.parser")
+                self._els = [soup]
+        def __call__(self, selector):
+            out = []
+            for el in self._els:
+                try: out.extend(el.select(selector))
+                except Exception: pass
+            return _PyQuery(_els=out)
+        def find(self, selector): return self(selector)
+        def items(self):
+            return [_PyQuery(_els=[e]) for e in self._els]
+        def __iter__(self): return iter(self.items())
+        def __len__(self): return len(self._els)
+        def eq(self, i):
+            return _PyQuery(_els=[self._els[i]]) if -len(self._els) <= i < len(self._els) else _PyQuery(_els=[])
+        def text(self):
+            return " ".join(e.get_text(" ", strip=True) for e in self._els if hasattr(e, "get_text")).strip()
+        def html(self):
+            if not self._els: return ""
+            e = self._els[0]
+            return e.decode_contents() if hasattr(e, "decode_contents") else str(e)
+        def attr(self, name=None):
+            if not self._els: return None
+            e = self._els[0]
+            if name is None: return getattr(e, "attrs", {})
+            v = e.get(name) if hasattr(e, "get") else None
+            return " ".join(v) if isinstance(v, list) else v
+        def remove(self):
+            for e in self._els:
+                try: e.decompose()
+                except Exception: pass
+            return self
+    _pq = types.ModuleType("pyquery"); _pq.PyQuery = _PyQuery; _pq.pq = _PyQuery
+    sys.modules["pyquery"] = _pq
+
+# ---- Crypto 垫片（pycryptodome 原生不可用，pyaes 纯 Python 实现 AES）----
+try:
+    import Crypto  # noqa
+except Exception:
+    import hashlib as _hl
+    _crypto = types.ModuleType("Crypto"); _crypto.__path__ = []
+    _cipher = types.ModuleType("Crypto.Cipher")
+    class _AES:
+        MODE_ECB = 1; MODE_CBC = 2; MODE_CFB = 3; MODE_OFB = 5; MODE_CTR = 6
+        block_size = 16
+        @staticmethod
+        def new(key, mode=1, iv=None, **kw):
+            import pyaes
+            if mode == _AES.MODE_CBC:
+                return pyaes.AESModeOfOperationCBC(key, iv=iv or bytes(16))
+            if mode == _AES.MODE_CTR:
+                counter = kw.get("counter")
+                return pyaes.AESModeOfOperationCTR(key, counter=counter)
+            return pyaes.AESModeOfOperationECB(key)
+    _cipher.AES = _AES
+    class _ARC4:
+        def __init__(self, key, drop=0):
+            if isinstance(key, str): key = key.encode("utf-8")
+            S = list(range(256))
+            j = 0
+            klen = len(key)
+            for i in range(256):
+                j = (j + S[i] + key[i % klen]) & 255
+                S[i], S[j] = S[j], S[i]
+            self._S = S; self._i = 0; self._j = 0
+            if drop and drop > 0:
+                self.encrypt(bytes(drop))
+        def encrypt(self, data):
+            if isinstance(data, str): data = data.encode("utf-8")
+            S = self._S; i = self._i; j = self._j
+            out = bytearray(len(data))
+            for idx, b in enumerate(data):
+                i = (i + 1) & 255
+                j = (j + S[i]) & 255
+                S[i], S[j] = S[j], S[i]
+                out[idx] = b ^ S[(S[i] + S[j]) & 255]
+            self._i = i; self._j = j
+            return bytes(out)
+        decrypt = encrypt
+    _arc4_mod = types.ModuleType("Crypto.Cipher.ARC4")
+    _arc4_mod.new = lambda key, drop=0: _ARC4(key, drop=drop)
+    _arc4_mod.key_size = range(1, 257)
+    _cipher.ARC4 = _arc4_mod
+    sys.modules["Crypto.Cipher.ARC4"] = _arc4_mod
+    _util = types.ModuleType("Crypto.Util"); _util.__path__ = []
+    _padding = types.ModuleType("Crypto.Util.Padding")
+    def _pad(data, bs):
+        n = bs - len(data) % bs
+        return data + bytes([n]) * n
+    def _unpad(data, bs):
+        return data[:-data[-1]] if data else data
+    _padding.pad = _pad; _padding.unpad = _unpad
+    _hash = types.ModuleType("Crypto.Hash")
+    for _n, _f in [("MD5", _hl.md5), ("SHA1", _hl.sha1), ("SHA256", _hl.sha256)]:
+        _m = types.ModuleType("Crypto.Hash." + _n); _m.new = (lambda f: lambda data=b"": f(data))(_f)
+        setattr(_hash, _n, _m); sys.modules["Crypto.Hash." + _n] = _m
+    _crypto.Cipher = _cipher; _crypto.Util = _util; _crypto.Hash = _hash
+    _util.Padding = _padding
+    sys.modules["Crypto"] = _crypto; sys.modules["Crypto.Cipher"] = _cipher
+    sys.modules["Crypto.Util"] = _util; sys.modules["Crypto.Util.Padding"] = _padding
+    sys.modules["Crypto.Hash"] = _hash
+    # Crypto.PublicKey.RSA + PKCS1_v1_5 纯 Python 最小实现（pow 模幂）
+    _pk = types.ModuleType("Crypto.PublicKey"); _pk.__path__ = []
+    def _der_ints(data):
+        # 极简 ASN.1 TLV 遍历: 收集 INTEGER, 递归 SEQUENCE/OCTET STRING(PKCS8 内层)
+        out = []
+        def read_len(d, i):
+            ln = d[i]; i += 1
+            if ln & 0x80:
+                n = ln & 0x7f
+                ln = int.from_bytes(d[i:i+n], "big"); i += n
+            return ln, i
+        def walk(d):
+            i = 0
+            while i < len(d) - 1:
+                tag = d[i]; i += 1
+                try: ln, j = read_len(d, i)
+                except Exception: return
+                if j + ln > len(d): return
+                body = d[j:j+ln]
+                if tag == 0x02:
+                    out.append(int.from_bytes(body, "big"))
+                elif tag in (0x30, 0x04):
+                    walk(body)
+                elif tag == 0x03 and body[:1] == b"\\x00":
+                    walk(body[1:])
+                i = j + ln
+        walk(data)
+        return out
+    class _RSAKey:
+        def __init__(self, n, e, d=None):
+            self.n = n; self.e = e; self.d = d
+        def size_in_bytes(self): return (self.n.bit_length() + 7) // 8
+        def has_private(self): return self.d is not None
+        def publickey(self): return _RSAKey(self.n, self.e)
+    class _RSA:
+        @staticmethod
+        def import_key(key, passphrase=None):
+            if isinstance(key, str): key = key.encode()
+            if b"BEGIN" in key:
+                import base64 as _b64, re as _re
+                body = _re.sub(rb"-----[^-]+-----", b"", key)
+                der = _b64.b64decode(body)
+            else:
+                der = key
+            ints = _der_ints(der)
+            while ints and ints[0] == 0:
+                ints = ints[1:]
+            # PKCS1 私钥: [n, e, d, ...]; 公钥: [n, e] 或 SPKI 内嵌 [n, e]
+            if len(ints) >= 3 and ints[1] < 2**33:
+                return _RSAKey(ints[0], ints[1], ints[2])
+            if len(ints) >= 2:
+                return _RSAKey(max(ints), 65537 if 65537 in ints else ints[-1])
+            raise ValueError("RSA key parse failed")
+        importKey = import_key
+    _pk.RSA = _RSA
+    _pkcs = types.ModuleType("Crypto.Cipher.PKCS1_v1_5")
+    class _PKCS1:
+        def __init__(self, key): self.key = key
+        def encrypt(self, msg):
+            import os as _os
+            k = self.key.size_in_bytes()
+            ps_len = k - len(msg) - 3
+            ps = bytes(b if b != 0 else 1 for b in _os.urandom(ps_len))
+            em = b"\\x00\\x02" + ps + b"\\x00" + msg
+            return pow(int.from_bytes(em, "big"), self.key.e, self.key.n).to_bytes(k, "big")
+        def decrypt(self, ct, sentinel=None):
+            k = self.key.size_in_bytes()
+            if self.key.d is None: raise ValueError("private key required")
+            em = pow(int.from_bytes(ct, "big"), self.key.d, self.key.n).to_bytes(k, "big")
+            if em[:2] != b"\\x00\\x02":
+                return sentinel
+            idx = em.find(b"\\x00", 2)
+            return em[idx+1:] if idx >= 0 else sentinel
+    _pkcs.new = lambda key: _PKCS1(key)
+    _cipher.PKCS1_v1_5 = _pkcs
+    _crypto.PublicKey = _pk
+    sys.modules["Crypto.PublicKey"] = _pk
+    sys.modules["Crypto.Cipher.PKCS1_v1_5"] = _pkcs
+
 
 _mm_registry = {}
 

@@ -12,6 +12,7 @@ struct DanmakuSearchView: View {
     @State private var isSearching = false
     @State private var loadingId: Int?
     @State private var errorText: String?
+    @Environment(\.dismiss) private var dismiss
 
     init(keyword: String, episodeTitle: String,
          onLoaded: @escaping ([DanmakuItem], DanmakuSearchHit) -> Void,
@@ -24,70 +25,87 @@ struct DanmakuSearchView: View {
 
     var body: some View {
         NavigationStack {
-            List {
-                Section {
-                    HStack {
+            MMFormPage(bottomInset: 32) {
+                MMFormSection(footer: footerText) {
+                    HStack(spacing: 12) {
                         TextField("片名", text: $keyword)
                             .autocorrectionDisabled()
                             .onSubmit { search() }
                         Button("搜索") { search() }
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundColor(MMDesign.textPrimary)
                             .disabled(isSearching || keyword.isEmpty)
+                            .opacity(isSearching || keyword.isEmpty ? 0.4 : 1)
                     }
-                    Button {
-                        autoLoad()
-                    } label: {
-                        Label("自动匹配本集弹幕", systemImage: "wand.and.stars")
-                    }
-                    .disabled(isSearching || loadingId != nil)
-                    Button {
+                    .mmFormRow()
+                    MMFormDivider(inset: 56)
+                    MMActionRow(title: "自动匹配本集弹幕", systemImage: "wand.and.stars",
+                                disabled: isSearching || loadingId != nil) { autoLoad() }
+                    MMFormDivider(inset: 56)
+                    MMActionRow(title: "导入弹幕文件（XML/JSON）", systemImage: "doc.badge.plus") {
                         onImportFile()
-                    } label: {
-                        Label("导入弹幕文件（XML/JSON）", systemImage: "doc.badge.plus")
-                    }
-                } footer: {
-                    if !DanDanPlayService.isConfigured {
-                        Text("尚未配置弹弹Play AppId/AppSecret，请到「设置 → 弹幕与字幕」填写（doc.dandanplay.com 申请）。")
-                    } else if let errorText {
-                        Text(errorText)
                     }
                 }
                 if isSearching {
-                    HStack { ProgressView(); Text("搜索中…") }
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text("搜索中…").foregroundColor(MMDesign.textSecondary)
+                    }
+                    .font(.system(size: 15))
+                    .padding(.leading, 4)
                 }
                 if !hits.isEmpty {
-                    Section("匹配结果（点选加载）") {
-                        ForEach(hits) { hit in
-                            Button {
-                                load(hit)
-                            } label: {
-                                HStack {
+                    MMFormSection(title: "匹配结果（点选加载）") {
+                        ForEach(Array(hits.enumerated()), id: \.element.id) { index, hit in
+                            if index > 0 { MMFormDivider() }
+                            Button { load(hit) } label: {
+                                HStack(spacing: 12) {
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(hit.animeTitle)
+                                            .font(.system(size: 15))
                                             .foregroundColor(MMDesign.textPrimary)
+                                            .multilineTextAlignment(.leading)
                                         Text(hit.episodeTitle)
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
+                                            .font(.system(size: 12.5))
+                                            .foregroundColor(MMDesign.textSecondary)
+                                            .multilineTextAlignment(.leading)
                                     }
-                                    Spacer()
+                                    Spacer(minLength: 12)
                                     if loadingId == hit.id {
                                         ProgressView().scaleEffect(0.8)
                                     } else if hit.episodeNumber == DanDanPlayService.episodeNumber(from: episodeTitle) {
                                         Text("本集")
-                                            .font(.caption.weight(.semibold))
+                                            .font(.system(size: 12, weight: .semibold))
                                             .foregroundColor(MMDesign.onInk)
                                             .padding(.horizontal, 8).padding(.vertical, 3)
                                             .background(MMDesign.ink, in: Capsule())
                                     }
                                 }
+                                .mmFormRow()
+                                .padding(.vertical, 6)
                             }
+                            .buttonStyle(MMPressStyle(scale: 0.99))
                             .disabled(loadingId != nil)
                         }
                     }
                 }
             }
             .navigationTitle("在线弹幕")
-            .navigationBarTitleDisplayMode(.inline)
+            .mmNavigationBar()
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("完成") { dismiss() }
+                }
+            }
         }
+    }
+
+    private var footerText: String? {
+        if let errorText { return errorText }
+        if !DanDanPlayService.isConfigured {
+            return "尚未配置弹弹Play AppId/AppSecret，请到「设置 → 弹幕与字幕」填写（doc.dandanplay.com 申请）。"
+        }
+        return nil
     }
 
     private func search() {
@@ -144,6 +162,7 @@ struct SubtitleSearchView: View {
     @State private var isSearching = false
     @State private var downloadingId: String?
     @State private var errorText: String?
+    @Environment(\.dismiss) private var dismiss
 
     init(keyword: String,
          onLoaded: @escaping ([SubtitleCue]) -> Void,
@@ -155,60 +174,79 @@ struct SubtitleSearchView: View {
 
     var body: some View {
         NavigationStack {
-            List {
-                Section {
-                    HStack {
+            MMFormPage(bottomInset: 32) {
+                MMFormSection(footer: footerText) {
+                    HStack(spacing: 12) {
                         TextField("片名", text: $keyword)
                             .autocorrectionDisabled()
                             .onSubmit { search() }
                         Button("搜索") { search() }
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundColor(MMDesign.textPrimary)
                             .disabled(isSearching || keyword.isEmpty)
+                            .opacity(isSearching || keyword.isEmpty ? 0.4 : 1)
                     }
-                    Button {
+                    .mmFormRow()
+                    MMFormDivider(inset: 56)
+                    MMActionRow(title: "导入字幕文件（SRT/ASS/VTT）", systemImage: "doc.badge.plus") {
                         onImportFile()
-                    } label: {
-                        Label("导入字幕文件（SRT/ASS/VTT）", systemImage: "doc.badge.plus")
-                    }
-                } footer: {
-                    if !OnlineSubtitleService.assrtConfigured
-                        && !OnlineSubtitleService.openSubtitlesConfigured {
-                        Text("尚未配置字幕源，请到「设置 → 弹幕与字幕」填写 assrt Token 或 OpenSubtitles API Key。")
-                    } else if let errorText {
-                        Text(errorText)
                     }
                 }
                 if isSearching {
-                    HStack { ProgressView(); Text("搜索中…") }
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text("搜索中…").foregroundColor(MMDesign.textSecondary)
+                    }
+                    .font(.system(size: 15))
+                    .padding(.leading, 4)
                 }
                 if !hits.isEmpty {
-                    Section("搜索结果（点选下载）") {
-                        ForEach(hits) { hit in
-                            Button {
-                                download(hit)
-                            } label: {
-                                HStack {
+                    MMFormSection(title: "搜索结果（点选下载）") {
+                        ForEach(Array(hits.enumerated()), id: \.element.id) { index, hit in
+                            if index > 0 { MMFormDivider() }
+                            Button { download(hit) } label: {
+                                HStack(spacing: 12) {
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(hit.title)
+                                            .font(.system(size: 15))
                                             .foregroundColor(MMDesign.textPrimary)
                                             .lineLimit(2)
+                                            .multilineTextAlignment(.leading)
                                         Text("\(hit.provider.rawValue)\(hit.language.isEmpty ? "" : " · \(hit.language)")")
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
+                                            .font(.system(size: 12.5))
+                                            .foregroundColor(MMDesign.textSecondary)
                                     }
-                                    Spacer()
+                                    Spacer(minLength: 12)
                                     if downloadingId == hit.id {
                                         ProgressView().scaleEffect(0.8)
                                     }
                                 }
+                                .mmFormRow()
+                                .padding(.vertical, 6)
                             }
+                            .buttonStyle(MMPressStyle(scale: 0.99))
                             .disabled(downloadingId != nil)
                         }
                     }
                 }
             }
             .navigationTitle("在线字幕")
-            .navigationBarTitleDisplayMode(.inline)
+            .mmNavigationBar()
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("完成") { dismiss() }
+                }
+            }
         }
+    }
+
+    private var footerText: String? {
+        if let errorText { return errorText }
+        if !OnlineSubtitleService.assrtConfigured
+            && !OnlineSubtitleService.openSubtitlesConfigured {
+            return "尚未配置字幕源，请到「设置 → 弹幕与字幕」填写 assrt Token 或 OpenSubtitles API Key。"
+        }
+        return nil
     }
 
     private func search() {

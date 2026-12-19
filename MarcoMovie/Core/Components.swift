@@ -8,6 +8,9 @@ import UIKit
 struct PosterView: View {
     let urlString: String?
     var fillFrame: Bool = false
+    var cornerRadius: CGFloat = MMDesign.Radius.poster
+    /// 海报图加载完成回调（缓存命中也回调），详情页据此提取主色做背景融合。
+    var onImageLoaded: ((UIImage) -> Void)? = nil
 
     private var url: URL? {
         guard let urlString = urlString, !urlString.isEmpty else { return nil }
@@ -20,9 +23,12 @@ struct PosterView: View {
     var body: some View {
         Group {
             if let loadedImage {
-                Image(uiImage: loadedImage)
-                    .resizable()
-                    .scaledToFill()
+                Color.clear
+                    .overlay {
+                        Image(uiImage: loadedImage)
+                            .resizable()
+                            .scaledToFill()
+                    }
             } else if loadFailed || url == nil {
                 placeholder
             } else {
@@ -37,9 +43,9 @@ struct PosterView: View {
         .aspectRatio(fillFrame ? nil : Theme.posterAspectRatio, contentMode: .fit)
         .frame(maxWidth: fillFrame ? .infinity : nil, maxHeight: fillFrame ? .infinity : nil)
         .clipped()
-        .clipShape(RoundedRectangle(cornerRadius: MMDesign.Radius.poster))
+        .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
         .overlay(
-            RoundedRectangle(cornerRadius: MMDesign.Radius.poster)
+            RoundedRectangle(cornerRadius: cornerRadius)
                 .stroke(MMDesign.hairline, lineWidth: 0.5)
         )
     }
@@ -49,6 +55,7 @@ struct PosterView: View {
         guard let url else { return }
         if let cached = PosterImageCache.shared.image(for: url) {
             loadedImage = cached
+            onImageLoaded?(cached)
             return
         }
         var request = URLRequest(url: url)
@@ -67,6 +74,7 @@ struct PosterView: View {
             }
             PosterImageCache.shared.store(image, for: url)
             loadedImage = image
+            onImageLoaded?(image)
         } catch {
             if !Task.isCancelled { loadFailed = true }
         }
@@ -95,6 +103,11 @@ struct MediaCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
             PosterView(urlString: item.posterURL)
+                .overlay(alignment: .topLeading) {
+                    // 豆瓣分角标：查到才显示，无数据不占位。
+                    DoubanRatingBadge(title: item.title, year: item.year, compact: true)
+                        .padding(6)
+                }
                 .overlay(alignment: .bottom) {
                     if let remarks = item.remarks, !remarks.isEmpty {
                         HStack {
@@ -171,6 +184,67 @@ struct MediaGrid<Destination: View>: View {
     }
 }
 
+// MARK: - 上拉加载哨兵
+
+/// 上拉加载更多页脚：以「进入屏幕附近」为触发条件，而非 onAppear。
+/// 旧实现把 onAppear 挂在非懒加载 VStack 的页脚上：分类还在加载时页脚就已
+/// appear，触发被 isLoading 守卫吞掉，之后滚动到真正底部也不会再触发，
+/// 表现为上拉永远没数据。这里用全局坐标实时判断可见性，加载结束时若页脚
+/// 仍在屏幕内（内容太短）会自动续触发下一页，直到填满或到底。
+struct MMLoadMoreFooter: View {
+    let isLoadingMore: Bool
+    let hasMore: Bool
+    var loadFailed: Bool = false
+    var endText: String = "已经到底了"
+    let action: () -> Void
+
+    @State private var isNearViewport = false
+
+    var body: some View {
+        HStack(spacing: 8) {
+            if isLoadingMore {
+                ProgressView().scaleEffect(0.85)
+                Text("加载中…")
+            } else if loadFailed {
+                Image(systemName: "arrow.clockwise")
+                Text("加载失败，点按重试")
+            } else if hasMore {
+                Text("上拉加载更多")
+            } else {
+                Text(endText)
+            }
+        }
+        .font(.system(size: 13, weight: .medium))
+        .foregroundColor(MMDesign.textTertiary)
+        .frame(maxWidth: .infinity)
+        .frame(height: 52)
+        .contentShape(Rectangle())
+        .onTapGesture { if hasMore && !isLoadingMore { action() } }
+        .background(
+            GeometryReader { geo in
+                Color.clear
+                    .onAppear { updateVisibility(minY: geo.frame(in: .global).minY) }
+                    .onChange(of: Int(geo.frame(in: .global).minY / 40)) { _ in
+                        updateVisibility(minY: geo.frame(in: .global).minY)
+                    }
+            }
+        )
+        .onChange(of: isLoadingMore) { loading in
+            // 一页加载完页脚仍在屏幕内：继续下一页（短列表自动填满）。
+            if !loading && isNearViewport && hasMore { action() }
+        }
+        .onChange(of: hasMore) { more in
+            if more && isNearViewport && !isLoadingMore { action() }
+        }
+    }
+
+    private func updateVisibility(minY: CGFloat) {
+        let near = minY < UIScreen.main.bounds.height + 240
+        isNearViewport = near
+        if near && hasMore && !isLoadingMore { action() }
+    }
+}
+
 // MARK: - 空状态 / 加载 / 分区标题
 
 struct EmptyStateView: View {
@@ -185,9 +259,9 @@ struct EmptyStateView: View {
             ZStack {
                 Circle()
                     .fill(MMDesign.bgSubtle)
-                    .frame(width: 84, height: 84)
+                    .frame(width: 72, height: 72)
                 Image(systemName: systemImage)
-                    .font(.system(size: 34, weight: .light))
+                    .font(.system(size: 30, weight: .light))
                     .foregroundColor(MMDesign.textTertiary)
             }
             Text(title)
@@ -261,4 +335,105 @@ final class PosterImageCache {
     private let cache = NSCache<NSURL, UIImage>()
     func image(for url: URL) -> UIImage? { cache.object(forKey: url as NSURL) }
     func store(_ image: UIImage, for url: URL) { cache.setObject(image, forKey: url as NSURL) }
+}
+
+// MARK: - 海报主色提取（详情背景取色融合）
+
+/// 从海报图提取主导色：降采样到 24×24 后按 RGB 量化分桶，
+/// 像素权重随饱和度提升（彩色像素比黑白灰更能代表海报气质），
+/// 近黑/近白像素不进桶（只进全图平均兜底）；胜出桶取桶内平均色，
+/// 再把明度压到适合做深色背景的区间。结果按 cacheKey（海报 URL）缓存，
+/// 同一张海报只算一次。
+enum PosterColorExtractor {
+    private static let cache = NSCache<NSString, UIColor>()
+
+    static func dominantColor(for image: UIImage, cacheKey: String) -> Color? {
+        if let cached = cache.object(forKey: cacheKey as NSString) {
+            return Color(cached)
+        }
+        guard let color = extract(image) else { return nil }
+        cache.setObject(color, forKey: cacheKey as NSString)
+        return Color(color)
+    }
+
+    private struct Bucket {
+        var count = 0
+        var r = 0.0, g = 0.0, b = 0.0
+        var score = 0.0
+    }
+
+    private static func extract(_ image: UIImage) -> UIColor? {
+        let side = 24
+        let size = CGSize(width: side, height: side)
+        let thumb = UIGraphicsImageRenderer(size: size).image { _ in
+            image.draw(in: CGRect(origin: .zero, size: size))
+        }
+        guard let cgImage = thumb.cgImage else { return nil }
+        let width = cgImage.width, height = cgImage.height
+        guard width > 0, height > 0 else { return nil }
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        guard let context = CGContext(
+            data: &pixels, width: width, height: height,
+            bitsPerComponent: 8, bytesPerRow: width * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { return nil }
+        context.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+
+        var buckets: [Int: Bucket] = [:]
+        var fallback = Bucket()
+        for offset in stride(from: 0, to: pixels.count, by: 4) {
+            let alpha = Double(pixels[offset + 3]) / 255
+            guard alpha > 0.5 else { continue }
+            // 预乘 alpha 还原。
+            let r = min(1, Double(pixels[offset]) / 255 / alpha)
+            let g = min(1, Double(pixels[offset + 1]) / 255 / alpha)
+            let b = min(1, Double(pixels[offset + 2]) / 255 / alpha)
+            fallback.count += 1
+            fallback.r += r; fallback.g += g; fallback.b += b
+
+            let luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b
+            guard luminance > 0.03, luminance < 0.97 else { continue }
+            let maxC = max(r, g, b), minC = min(r, g, b)
+            let saturation = maxC == 0 ? 0 : (maxC - minC) / maxC
+            let key = (Int(r * 15) << 8) | (Int(g * 15) << 4) | Int(b * 15)
+            var bucket = buckets[key] ?? Bucket()
+            bucket.count += 1
+            bucket.r += r; bucket.g += g; bucket.b += b
+            bucket.score += 0.35 + saturation
+            buckets[key] = bucket
+        }
+
+        let chosen: Bucket
+        if let best = buckets.values.max(by: { $0.score < $1.score }), best.count > 0 {
+            chosen = best
+        } else if fallback.count > 0 {
+            chosen = fallback
+        } else {
+            return nil
+        }
+        let n = Double(chosen.count)
+        let base = UIColor(red: chosen.r / n, green: chosen.g / n,
+                           blue: chosen.b / n, alpha: 1)
+        // 归一化：饱和度略提（灰海报保持灰，不硬染），明度压进深色背景区间。
+        var hue: CGFloat = 0, sat: CGFloat = 0, bri: CGFloat = 0, alp: CGFloat = 0
+        guard base.getHue(&hue, saturation: &sat, brightness: &bri, alpha: &alp) else {
+            return base
+        }
+        let normalizedSat = sat < 0.08 ? sat : min(sat * 1.15, 0.85)
+        let normalizedBri = min(max(bri, 0.22), 0.52)
+        return UIColor(hue: hue, saturation: normalizedSat,
+                       brightness: normalizedBri, alpha: 1)
+    }
+}
+
+extension Color {
+    /// 按系数压暗（RGB 等比缩放），详情背景渐变各档色由此派生。
+    func mmDimmed(_ factor: Double) -> Color {
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        guard UIColor(self).getRed(&r, green: &g, blue: &b, alpha: &a) else { return self }
+        let f = CGFloat(min(max(factor, 0), 1))
+        return Color(red: Double(r * f), green: Double(g * f),
+                     blue: Double(b * f), opacity: Double(a))
+    }
 }

@@ -21,12 +21,7 @@ struct DownloadsView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                // 自绘大标题：List/ScrollView 页系统大标题在 iOS 27 不渲染，统一 D4 页眉。
-                HStack {
-                    Text("下载")
-                        .font(MMDesign.Typography.largeTitle)
-                        .foregroundColor(MMDesign.textPrimary)
-                    Spacer()
+                MMRootHeader(title: "下载") {
                     Button { showAddSheet = true } label: {
                         Image(systemName: "plus")
                             .font(.system(size: 17, weight: .medium))
@@ -37,9 +32,6 @@ struct DownloadsView: View {
                     .buttonStyle(MMPressStyle(scale: 0.92))
                     .accessibilityLabel("添加下载")
                 }
-                .padding(.horizontal, MMDesign.Space.page)
-                .padding(.top, 8)
-                .padding(.bottom, 4)
             Group {
                 if store.downloads.isEmpty {
                     ScrollView {
@@ -49,33 +41,37 @@ struct DownloadsView: View {
                                            systemImage: "arrow.down.circle")
                                 .frame(minHeight: 260)
                             phaseNotes
+                                .padding(.horizontal, MMDesign.Space.page)
                         }
                         .padding(.vertical, Theme.spacingL)
                     }
                 } else {
-                    List {
-                        Section {
-                            ForEach(store.downloads) { record in
-                                downloadRow(record)
+                    ScrollView {
+                        VStack(spacing: 16) {
+                            VStack(spacing: 0) {
+                                ForEach(Array(store.downloads.enumerated()), id: \.element.id) { index, record in
+                                    if index > 0 { MMFormDivider() }
+                                    downloadRow(record)
+                                }
                             }
-                        }
-                        Section("说明") {
+                            .background(MMDesign.bgCard)
+                            .clipShape(RoundedRectangle(cornerRadius: MMDesign.Radius.card))
                             phaseNotes
-                                .listRowInsets(EdgeInsets())
-                                .listRowBackground(Color.clear)
                         }
+                        .padding(.horizontal, MMDesign.Space.page)
+                        .padding(.top, 12)
+                        .padding(.bottom, 120)
                     }
                 }
             }
             }
-            .navigationTitle("")
-            .navigationBarTitleDisplayMode(.inline)
-            .mmNavigationBar()
+            .mmAnimation(MMDesign.Motion.spring, value: store.downloads.isEmpty)
+            .navigationBarHidden(true)
             .mmPageBackground()
             .sheet(isPresented: $showAddSheet) {
                 addSheet
             }
-            .sheet(item: $presentation) { presentation in
+            .fullScreenCover(item: $presentation) { presentation in
                 PlayerView(title: presentation.title, result: presentation.result)
             }
         }
@@ -83,26 +79,22 @@ struct DownloadsView: View {
 
     private var addSheet: some View {
         NavigationStack {
-            Form {
-                Picker("类型", selection: $addKind) {
-                    Text("直链").tag(0)
-                    Text("磁力").tag(1)
+            MMFormPage(bottomInset: 32) {
+                MMSegmented(options: [(0, "直链"), (1, "磁力")], selection: $addKind)
+                MMFormSection {
+                    MMTextFieldRow(placeholder: "标题（可空）", text: $newTitle)
+                    MMFormDivider()
+                    MMTextFieldRow(placeholder: addKind == 1 ? "magnet:?xt=urn:btih:…" : "直链 URL（mp4/mkv 等）",
+                                   text: $newURL, keyboard: .URL)
                 }
-                .pickerStyle(.segmented)
-                TextField("标题（可空）", text: $newTitle)
-                TextField(addKind == 1 ? "magnet:?xt=urn:btih:…" : "直链 URL（mp4/mkv 等）",
-                          text: $newURL)
-                    .textInputAutocapitalization(.never)
-                    .disableAutocorrection(true)
-                    .keyboardType(.URL)
                 if addKind == 1, !TorrentManager.isEngineAvailable {
                     Text("BT 引擎未编入此构建，磁力下载不可用。")
-                        .font(Theme.captionFont)
-                        .foregroundColor(.red)
+                        .font(.system(size: 13))
+                        .foregroundColor(MMDesign.danger)
                 }
             }
             .navigationTitle("添加下载")
-            .navigationBarTitleDisplayMode(.inline)
+            .mmNavigationBar()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { showAddSheet = false }
@@ -140,6 +132,18 @@ struct DownloadsView: View {
                     .lineLimit(1)
                 Spacer()
                 actionButtons(record)
+                Menu {
+                    Button(role: .destructive) { manager.delete(record) } label: {
+                        Label("删除", systemImage: "trash")
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundColor(MMDesign.textSecondary)
+                        .frame(width: 36, height: 36)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("更多操作")
             }
             if record.state == "downloading" || record.state == "paused" || record.state == "pending" {
                 ProgressView(value: min(max(record.progress, 0), 1))
@@ -169,15 +173,14 @@ struct DownloadsView: View {
             if record.state == "failed", let message = record.errorMessage {
                 Text(message)
                     .font(Theme.captionFont)
-                    .foregroundColor(.red)
+                    .foregroundColor(MMDesign.danger)
                     .lineLimit(2)
             }
         }
-        .padding(.vertical, Theme.spacingXS)
-        .swipeActions(edge: .trailing) {
-            Button(role: .destructive) {
-                manager.delete(record)
-            } label: {
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .contextMenu {
+            Button(role: .destructive) { manager.delete(record) } label: {
                 Label("删除", systemImage: "trash")
             }
         }
@@ -255,7 +258,7 @@ struct DownloadsView: View {
     private var phaseNotes: some View {
         VStack(alignment: .leading, spacing: Theme.spacingS) {
             Text("下载说明")
-                .font(Theme.headlineFont)
+                .font(.system(size: 15, weight: .semibold))
                 .foregroundColor(Theme.primaryText)
             Text("• HTTP 直链后台下载，支持暂停/断点续传；开启设置里的后台保活后，下载中自动静音保活。")
             Text("• 完成文件保存在 Documents/Downloads，可在本页直接播放。")
@@ -265,9 +268,8 @@ struct DownloadsView: View {
         .font(Theme.captionFont)
         .foregroundColor(Theme.secondaryText)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(Theme.spacingL)
-        .background(Theme.secondaryBackground)
-        .cornerRadius(Theme.cornerRadius)
-        .padding(.horizontal, Theme.spacingL)
+        .padding(16)
+        .background(MMDesign.bgCard)
+        .clipShape(RoundedRectangle(cornerRadius: MMDesign.Radius.card))
     }
 }

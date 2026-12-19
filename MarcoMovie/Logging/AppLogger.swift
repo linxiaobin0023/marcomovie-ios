@@ -92,12 +92,13 @@ struct LogView: View {
                     LazyVStack(alignment: .leading, spacing: 2) {
                         ForEach(Array(logger.lines.enumerated()), id: \.offset) { pair in
                             Text(pair.element)
-                                .font(.system(.caption2, design: .monospaced))
+                                .font(.system(size: 12, design: .monospaced))
+                                .foregroundColor(MMDesign.textSecondary)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .id(pair.offset)
                         }
                     }
-                    .padding(.horizontal, 8)
+                    .padding(.horizontal, MMDesign.Space.page)
                 }
                 .onChange(of: logger.lines.count) { _ in
                     if let last = logger.lines.indices.last {
@@ -105,21 +106,23 @@ struct LogView: View {
                     }
                 }
             }
-            HStack {
+            HStack(spacing: 12) {
                 Button("复制全部") {
                     UIPasteboard.general.string = logger.allText()
                     logger.log("LOG", "日志已复制到剪贴板（\(logger.allText().count) 字符）")
                 }
-                Spacer()
                 Button("分享导出") { showShare = true }
                 Spacer()
                 Button("清空", role: .destructive) { logger.clear() }
             }
-            .padding(.horizontal)
-            .padding(.bottom, 8)
+            .font(.system(size: 15, weight: .medium))
+            .frame(minHeight: 44)
+            .padding(.horizontal, MMDesign.Space.page)
+            .padding(.bottom, 12)
         }
         .navigationTitle("日志")
-        .navigationBarTitleDisplayMode(.inline)
+        .mmNavigationBar()
+        .mmPageBackground()
         .sheet(isPresented: $showShare) {
             ShareSheet(items: [logger.fileURL])
         }

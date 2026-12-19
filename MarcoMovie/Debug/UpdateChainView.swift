@@ -15,8 +15,8 @@ struct UpdateChainView: View {
     private let schemes = ["livecontainer", "livecontainer2", "livecontainer3"]
 
     var body: some View {
-        Form {
-            Section(header: Text("livecontainer://install 更新链测试")) {
+        MMFormPage {
+            MMInfoSection(title: "livecontainer://install 更新链测试") {
                 TextField("测试 IPA 直链 URL（https://…/app.ipa）", text: $ipaURLText)
                     .autocapitalization(.none)
                     .disableAutocorrection(true)
@@ -29,19 +29,20 @@ struct UpdateChainView: View {
                 Button("打开安装链接") { openInstallLink() }
                 Text("预期：跳到 LiveContainer 并开始下载安装该 IPA。注意本 App 正在 LiveContainer 里运行，打开自身 host 的 scheme 可能被拦截。若被拦，备选是分享文件导入（下一节）或用第二个 LiveContainer 实例。")
                     .font(.caption)
-                    .foregroundColor(.secondary)
+                    .foregroundColor(MMDesign.textSecondary)
             }
-            Section(header: Text("备选 · 分享文件导入")) {
+            MMInfoSection(title: "备选 · 分享文件导入") {
                 Button("分享一个测试文件（测试分享路径）") { shareTestFile() }
                 Button("打开 LiveContainer 主界面") { openHostUI() }
             }
-            Section(header: Text("使用要点")) {
+            MMInfoSection(title: "使用要点") {
                 Text("1. 安装链接能否从 guest 内打开；2. 安装覆盖后本 App 数据（日志文件）是否保留；3. 全程步数与安卓系统安装确认是否等价。结果可在「日志」页查看。")
                     .font(.caption)
-                    .foregroundColor(.secondary)
+                    .foregroundColor(MMDesign.textSecondary)
             }
         }
         .navigationTitle("更新链测试")
+        .mmNavigationBar()
         .sheet(isPresented: $showShare) {
             ShareSheet(items: shareItems)
         }

@@ -23,55 +23,53 @@ struct SourceListView: View {
                             isImporting = true
                         } label: {
                             Text("导入订阅")
-                                .font(.headline)
+                                .font(.system(size: 15, weight: .semibold))
                                 .foregroundColor(MMDesign.onInk)
-                                .padding(.horizontal, 24)
-                                .padding(.vertical, 10)
-                                .background(Theme.accent)
-                                .cornerRadius(10)
+                                .frame(height: 46)
+                                .padding(.horizontal, 28)
+                                .background(MMDesign.ink)
+                                .clipShape(Capsule())
                         }
                         .padding(.bottom, 48)
                     }
             } else {
-                List {
+                MMFormPage {
                     if cspConversion.isConverting {
-                        Section {
+                        MMFormSection {
                             HStack(spacing: 12) {
                                 ProgressView()
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text("CSP 引擎准备中…")
-                                        .font(.subheadline.weight(.medium))
+                                        .font(.system(size: 15, weight: .medium))
                                     Text("首次导入需转换插件（约 1–3 分钟），后台进行，不影响其他源使用。")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
+                                        .font(.system(size: 12.5))
+                                        .foregroundColor(MMDesign.textSecondary)
                                 }
+                                Spacer(minLength: 0)
                             }
-                            .padding(.vertical, 4)
+                            .mmFormRow()
+                            .padding(.vertical, 6)
                         }
                     }
                     if !store.subscriptions.isEmpty {
-                        Section("订阅") {
-                            ForEach(store.subscriptions) { subscription in
+                        MMFormSection(title: "订阅") {
+                            ForEach(Array(store.subscriptions.enumerated()), id: \.element.id) { index, subscription in
+                                if index > 0 { MMFormDivider() }
                                 subscriptionRow(subscription)
                             }
                         }
                     }
-                    Section("内容源（\(store.sources.count)）") {
-                        ForEach(store.sources) { source in
+                    MMFormSection(title: "内容源（\(store.sources.count)）") {
+                        ForEach(Array(store.sources.enumerated()), id: \.element.id) { index, source in
+                            if index > 0 { MMFormDivider() }
                             sourceRow(source)
-                        }
-                        .onDelete { offsets in
-                            for index in offsets {
-                                store.deleteSource(id: store.sources[index].id)
-                            }
                         }
                     }
                 }
             }
         }
         .navigationTitle("源管理")
-        .mmPageBackground()
-        .navigationBarTitleDisplayMode(.inline)
+        .mmNavigationBar()
         .toolbar {
             ToolbarItem(placement: .navigationBarTrailing) {
                 Menu {
@@ -129,12 +127,14 @@ struct SourceListView: View {
     private func subscriptionRow(_ subscription: SubscriptionRecord) -> some View {
         let count = store.sources(ofSubscription: subscription.id).count
         let isRefreshing = refreshingIds.contains(subscription.id)
-        return HStack(spacing: Theme.spacingM) {
+        return HStack(spacing: 12) {
             Image(systemName: "antenna.radiowaves.left.and.right")
-                .foregroundColor(Theme.accent)
+                .font(.system(size: 19))
+                .frame(width: 28)
+                .foregroundColor(MMDesign.textPrimary)
             VStack(alignment: .leading, spacing: Theme.spacingXS) {
                 Text(subscription.name)
-                    .font(Theme.cardTitleFont)
+                    .font(.system(size: 15, weight: .semibold))
                     .foregroundColor(Theme.primaryText)
                     .lineLimit(1)
                 Text("\(count) 个源 · 更新于 \(Self.dateText(subscription.updatedAt))")
@@ -147,16 +147,33 @@ struct SourceListView: View {
             }
             Spacer()
             if isRefreshing {
-                ProgressView()
+                ProgressView().frame(width: 44, height: 44)
             } else {
                 Button {
                     Task { await refresh(subscription) }
                 } label: {
                     Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 16, weight: .medium))
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.borderless)
+                .buttonStyle(MMPressStyle(scale: 0.92))
+                .accessibilityLabel("刷新订阅")
             }
+            Menu {
+                Button(role: .destructive) {
+                    store.deleteSubscription(id: subscription.id)
+                } label: { Label("删除订阅", systemImage: "trash") }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 16, weight: .semibold))
+                    .frame(width: 36, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("更多操作")
         }
+        .mmFormRow()
+        .padding(.vertical, 8)
         .contextMenu {
             Button {
                 Task { await refresh(subscription) }
@@ -168,19 +185,6 @@ struct SourceListView: View {
             } label: {
                 Label("删除订阅", systemImage: "trash")
             }
-        }
-        .swipeActions(edge: .trailing) {
-            Button(role: .destructive) {
-                store.deleteSubscription(id: subscription.id)
-            } label: {
-                Label("删除", systemImage: "trash")
-            }
-            Button {
-                Task { await refresh(subscription) }
-            } label: {
-                Label("刷新", systemImage: "arrow.clockwise")
-            }
-            .tint(Theme.primaryText)
         }
     }
 
@@ -214,13 +218,15 @@ struct SourceListView: View {
 
     private func sourceRow(_ source: SourceConfig) -> some View {
         let isCurrent = store.currentSource?.id == source.id
-        return HStack(spacing: Theme.spacingM) {
+        return HStack(spacing: 12) {
             Image(systemName: isCurrent ? "checkmark.circle.fill" : "circle")
+                .font(.system(size: 20))
+                .frame(width: 28)
                 .foregroundColor(isCurrent ? Theme.accent : Theme.secondaryText)
             VStack(alignment: .leading, spacing: Theme.spacingXS) {
                 HStack(spacing: Theme.spacingS) {
                     Text(source.name)
-                        .font(Theme.cardTitleFont)
+                        .font(.system(size: 15, weight: .semibold))
                         .foregroundColor(Theme.primaryText)
                         .lineLimit(1)
                     badge(source.kind.displayName)
@@ -237,16 +243,29 @@ struct SourceListView: View {
                     .lineLimit(1)
             }
             Spacer()
-            if !isCurrent {
-                Button("设为当前") {
-                    store.setCurrentSource(id: source.id)
+            Menu {
+                if !isCurrent {
+                    Button { store.setCurrentSource(id: source.id) } label: {
+                        Label("设为当前", systemImage: "checkmark.circle")
+                    }
                 }
-                .font(.caption)
-                .buttonStyle(.bordered)
-                .tint(Theme.accent)
+                Button { editingSource = source } label: {
+                    Label("编辑", systemImage: "pencil")
+                }
+                Button(role: .destructive) {
+                    store.deleteSource(id: source.id)
+                } label: { Label("删除", systemImage: "trash") }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundColor(MMDesign.textSecondary)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
             }
+            .accessibilityLabel("更多操作")
         }
-        .contentShape(Rectangle())
+        .mmFormRow()
+        .padding(.vertical, 8)
         .onTapGesture {
             store.setCurrentSource(id: source.id)
         }
@@ -267,19 +286,6 @@ struct SourceListView: View {
                 Label("删除", systemImage: "trash")
             }
         }
-        .swipeActions(edge: .trailing) {
-            Button(role: .destructive) {
-                store.deleteSource(id: source.id)
-            } label: {
-                Label("删除", systemImage: "trash")
-            }
-            Button {
-                editingSource = source
-            } label: {
-                Label("编辑", systemImage: "pencil")
-            }
-            .tint(MMDesign.warning)
-        }
     }
 
     private func badge(_ text: String, accent: Bool = false) -> some View {
@@ -288,8 +294,8 @@ struct SourceListView: View {
             .foregroundColor(accent ? Theme.accent : Theme.secondaryText)
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
-            .background(Theme.secondaryBackground)
-            .cornerRadius(4)
+            .background(MMDesign.bgSubtle)
+            .clipShape(Capsule())
     }
 }
 
@@ -310,49 +316,56 @@ struct SubscriptionImportView: View {
 
     var body: some View {
         NavigationStack {
-            Form {
-                Section("订阅地址") {
+            MMFormPage(bottomInset: 32) {
+                MMFormSection(title: "订阅地址",
+                              footer: "支持 TVBox / CatVod 风格 JSON 配置。CSP 源首次导入会在后台转换插件（约 1–3 分钟），其余源可直接使用。") {
                     TextField("https://…/config.json", text: $urlText, axis: .vertical)
                         .textInputAutocapitalization(.never)
                         .disableAutocorrection(true)
                         .keyboardType(.URL)
                         .lineLimit(1...3)
-                    Button {
+                        .mmFormRow()
+                        .padding(.vertical, 6)
+                    MMFormDivider()
+                    MMActionRow(title: "从剪贴板粘贴", systemImage: "doc.on.clipboard") {
                         if let pasted = UIPasteboard.general.string {
                             urlText = pasted.trimmingCharacters(in: .whitespacesAndNewlines)
                         }
-                    } label: {
-                        Label("从剪贴板粘贴", systemImage: "doc.on.clipboard")
                     }
-                    Button { isScanning = true } label: {
-                        Label("扫码导入", systemImage: "qrcode.viewfinder")
+                    MMFormDivider()
+                    MMActionRow(title: "扫码导入", systemImage: "qrcode.viewfinder") {
+                        isScanning = true
                     }
                 }
-                Section {
-                    Button {
-                        Task { await importSubscription() }
-                    } label: {
-                        HStack {
-                            if isWorking {
-                                ProgressView()
-                            }
-                            Text(isWorking ? "导入中…" : "导入")
-                        }
+                Button {
+                    Task { await importSubscription() }
+                } label: {
+                    HStack(spacing: 8) {
+                        if isWorking { ProgressView().tint(MMDesign.onInk) }
+                        Text(isWorking ? "导入中…" : "导入")
+                            .font(.system(size: 16, weight: .semibold))
                     }
-                    .disabled(isWorking || urlText.trimmingCharacters(in: .whitespaces).isEmpty)
-                } footer: {
-                    Text("支持 TVBox / CatVod 风格 JSON 配置。CSP 源首次导入会在后台转换插件（约 1–3 分钟），其余源可直接使用。")
+                    .foregroundColor(MMDesign.onInk)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 52)
+                    .background(MMDesign.ink)
+                    .clipShape(Capsule())
+                    .opacity(isWorking || urlText.trimmingCharacters(in: .whitespaces).isEmpty ? 0.4 : 1)
                 }
+                .buttonStyle(MMPressStyle())
+                .disabled(isWorking || urlText.trimmingCharacters(in: .whitespaces).isEmpty)
                 if let resultMessage {
-                    Section("结果") {
+                    MMFormSection(title: "结果") {
                         Text(resultMessage)
-                            .font(Theme.bodyFont)
+                            .font(.system(size: 15))
+                            .mmFormRow()
+                            .padding(.vertical, 6)
                     }
                 }
             }
             .onAppear { if urlText.isEmpty { urlText = initialURL } }
             .navigationTitle("导入订阅")
-            .navigationBarTitleDisplayMode(.inline)
+            .mmNavigationBar()
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
                     Button("关闭") { dismiss() }
@@ -432,34 +445,40 @@ private struct SourceEditView: View {
 
     var body: some View {
         NavigationStack {
-            Form {
-                Section("基本") {
-                    TextField("名称", text: $name)
-                    Picker("类型", selection: $kind) {
-                        ForEach(SourceKind.allCases, id: \.self) { kind in
-                            Text(kind.displayName).tag(kind)
+            MMFormPage(bottomInset: 32) {
+                MMFormSection(title: "基本") {
+                    MMTextFieldRow(placeholder: "名称", text: $name)
+                    MMFormDivider()
+                    Menu {
+                        ForEach(SourceKind.allCases, id: \.self) { option in
+                            Button(option.displayName) { kind = option }
                         }
+                    } label: {
+                        HStack(spacing: 12) {
+                            Text("类型")
+                            Spacer()
+                            Text(kind.displayName)
+                                .foregroundColor(MMDesign.textSecondary)
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(MMDesign.textTertiary)
+                        }
+                        .mmFormRow()
                     }
                 }
-                Section("接口") {
-                    TextField("API 地址", text: $api)
-                        .textInputAutocapitalization(.never)
-                        .disableAutocorrection(true)
-                        .keyboardType(.URL)
-                    TextField("ext（扩展参数，可空）", text: $ext)
-                        .textInputAutocapitalization(.never)
-                        .disableAutocorrection(true)
-                    TextField("jar 地址（CSP 源，可空）", text: $jar)
-                        .textInputAutocapitalization(.never)
-                        .disableAutocorrection(true)
-                        .keyboardType(.URL)
+                MMFormSection(title: "接口") {
+                    MMTextFieldRow(placeholder: "API 地址", text: $api, keyboard: .URL)
+                    MMFormDivider()
+                    MMTextFieldRow(placeholder: "ext（扩展参数，可空）", text: $ext)
+                    MMFormDivider()
+                    MMTextFieldRow(placeholder: "jar 地址（CSP 源，可空）", text: $jar, keyboard: .URL)
                 }
-                Section {
-                    Toggle("启用", isOn: $enabled)
+                MMFormSection {
+                    MMToggleRow(title: "启用", isOn: $enabled)
                 }
             }
             .navigationTitle(source == nil ? "添加源" : "编辑源")
-            .navigationBarTitleDisplayMode(.inline)
+            .mmNavigationBar()
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
                     Button("取消") { dismiss() }

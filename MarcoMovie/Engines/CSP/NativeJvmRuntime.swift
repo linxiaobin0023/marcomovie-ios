@@ -26,6 +26,7 @@ final class NativeJvmRuntime: JvmRuntime {
     // 即使未来增加运行时包装实例也不能重复 JNI_CreateJavaVM/configure。
     private static let startLock = NSLock()
     private static var configured = false
+    private static var cachedProxyPort: Int?
     private var workDir: URL?
 
     var isStarted: Bool {
@@ -62,8 +63,18 @@ final class NativeJvmRuntime: JvmRuntime {
         self.workDir = workDir
         if !Self.configured {
             // configure 必须在点火后、任何 Spider 调用前执行一次：
-            // 设置沙盒 workDir（Prefers/Path/Environment 落盘根）与 androidId 指纹。
+            // 设置沙盒 workDir（Prefers/Path/Environment 落盘根）、androidId 指纹并启动本地代理。
             _ = try rawCallHost("configure", workDir.path, Self.androidId())
+            if let portText = try? rawCallHost("proxyPort", "", ""),
+               let port = Int(portText.trimmingCharacters(in: .whitespacesAndNewlines)),
+               (1...65535).contains(port) {
+                Self.cachedProxyPort = port
+                AppLogger.shared.log("CSP", "本地代理就绪 127.0.0.1:\(port)")
+            }
+            if let cookieJSON = CspCloudCookieBridge.initialPayloadJSON(
+                accounts: AppStore.shared.cloudAccounts) {
+                _ = try? rawCallHost("syncCloudCookies", cookieJSON, "")
+            }
             Self.configured = true
         }
         #else
@@ -162,6 +173,22 @@ final class NativeJvmRuntime: JvmRuntime {
     func missingClassReport() -> [String] {
         guard let text = try? callHost("missingClassReport", "", "") else { return [] }
         return Self.parseMissingClassReport(text)
+    }
+
+    func proxyPort() -> Int? {
+        if let port = Self.cachedProxyPort { return port }
+        guard isStarted, let text = try? rawCallHost("proxyPort", "", ""),
+              let port = Int(text.trimmingCharacters(in: .whitespacesAndNewlines)),
+              (1...65535).contains(port) else {
+            return nil
+        }
+        Self.cachedProxyPort = port
+        return port
+    }
+
+    func syncCloudCookies(_ payloadJSON: String) {
+        guard isStarted, !payloadJSON.isEmpty else { return }
+        _ = try? rawCallHost("syncCloudCookies", payloadJSON, "")
     }
 
     // MARK: - payload 构造（纯函数，单测覆盖契约形状）

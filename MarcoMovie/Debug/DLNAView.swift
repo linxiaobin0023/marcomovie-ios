@@ -314,8 +314,8 @@ struct DLNAView: View {
     @State private var manualIP = ""
 
     var body: some View {
-        Form {
-            Section(header: Text("DLNA 单播发现测试")) {
+        MMFormPage {
+            MMInfoSection(title: "DLNA 单播发现测试") {
                 HStack { Text("本机 IP"); Spacer(); Text(manager.localIP) }
                 Button(manager.scanning ? "扫描中…" : "开始扫描（组播尝试 + /24 单播 + Bonjour）") {
                     manager.scan()
@@ -323,9 +323,9 @@ struct DLNAView: View {
                 .disabled(manager.scanning)
                 Text("首次扫描会弹本地网络权限，必须允许。组播发送失败是预期结果，看单播能否发现设备。")
                     .font(.caption)
-                    .foregroundColor(.secondary)
+                    .foregroundColor(MMDesign.textSecondary)
             }
-            Section(header: Text("手动 IP 查询")) {
+            MMInfoSection(title: "手动 IP 查询") {
                 HStack {
                     TextField("如 192.168.1.50", text: $manualIP)
                         .autocapitalization(.none)
@@ -334,21 +334,22 @@ struct DLNAView: View {
                     Button("查询") { manager.querySingleIP(manualIP) }
                 }
             }
-            Section(header: Text("发现的设备（\(manager.devices.count)）")) {
+            MMInfoSection(title: "发现的设备（\(manager.devices.count)）") {
                 if manager.devices.isEmpty {
-                    Text("暂无").foregroundColor(.secondary)
+                    Text("暂无").foregroundColor(MMDesign.textSecondary)
                 }
                 ForEach(manager.devices) { device in
                     VStack(alignment: .leading, spacing: 2) {
                         Text(device.friendlyName.isEmpty ? device.location : device.friendlyName)
                             .font(.headline)
                         Text(device.deviceType).font(.caption)
-                        Text(device.location).font(.caption2).foregroundColor(.secondary)
+                        Text(device.location).font(.caption2).foregroundColor(MMDesign.textSecondary)
                     }
                 }
             }
         }
         .navigationTitle("DLNA 发现测试")
+        .mmNavigationBar()
         .onAppear { manager.refreshLocalIP() }
     }
 }

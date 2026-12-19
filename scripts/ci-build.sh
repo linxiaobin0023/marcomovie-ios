@@ -323,12 +323,15 @@ if [ -n "$SIM_UDID" ] && [ "$SIM_BUILD" -eq 0 ]; then
       fi
       rm -f "$container/Documents/config-test.json"
       xcrun simctl terminate "$udid" app.marcomovie.ios 2>/dev/null
+      local launch_out="" launch_rc=0 app_pid=""
       if [ -n "${MM_CONFIG_SITE:-}" ]; then
-        xcrun simctl launch "$udid" app.marcomovie.ios -MMConfigTest "$url" -MMConfigTestSite "$MM_CONFIG_SITE"
+        launch_out=$(xcrun simctl launch "$udid" app.marcomovie.ios -MMConfigTest "$url" -MMAllowHighRiskCsp -MMConfigTestSite "$MM_CONFIG_SITE" 2>&1) || launch_rc=$?
       else
-        xcrun simctl launch "$udid" app.marcomovie.ios -MMConfigTest "$url"
+        launch_out=$(xcrun simctl launch "$udid" app.marcomovie.ios -MMConfigTest "$url" -MMAllowHighRiskCsp 2>&1) || launch_rc=$?
       fi
-      echo "CONFIGTEST launch exit: $?"
+      echo "$launch_out"
+      app_pid=$(printf '%s\n' "$launch_out" | awk -F': ' '/app\.marcomovie\.ios:/{print $2}' | tr -dc '0-9' | head -n 1)
+      echo "CONFIGTEST launch exit: $launch_rc pid=${app_pid:-unknown}"
       local waited=0
       local relaunches=0
       while [ "$waited" -lt 1500 ]; do
@@ -336,10 +339,18 @@ if [ -n "$SIM_UDID" ] && [ "$SIM_BUILD" -eq 0 ]; then
            grep -q '"done":true' "$container/Documents/config-test.json"; then
           break
         fi
-        # 进程存活检查：App 崩溃（如 JVM SIGABRT）时报告永远等不到
-        # done，旧逻辑悬等满 1500s。启动 15s 后进程不在即判崩溃退出。
-        if [ "$waited" -ge 15 ] && \
-           ! xcrun simctl spawn "$udid" launchctl list 2>/dev/null | grep -qi marcomovie; then
+        # 进程存活检查：优先直接 kill -0 检查 simctl launch 返回的宿主 PID，
+        # 规避 iOS 18+ 模拟器 `simctl spawn launchctl list` 偶发漏报导致的误杀重启；
+        # 仅当 PID 未解析到时才回退 launchctl list。
+        local alive=1
+        if [ "$waited" -ge 15 ]; then
+          if [ -n "$app_pid" ]; then
+            kill -0 "$app_pid" 2>/dev/null || alive=0
+          else
+            xcrun simctl spawn "$udid" launchctl list 2>/dev/null | grep -qi marcomovie || alive=0
+          fi
+        fi
+        if [ "$alive" -eq 0 ]; then
           echo "CONFIGTEST APP CRASHED after ${waited}s (process gone, report not done)"
           grep -o '"currentSite":"[^"]*"' "$container/Documents/config-test.json" 2>/dev/null || true
           tail -n 20 "$container/Documents/marcomovie.log" 2>/dev/null || true
@@ -349,11 +360,14 @@ if [ -n "$SIM_UDID" ] && [ "$SIM_BUILD" -eq 0 ]; then
           if [ "$relaunches" -lt 30 ]; then
             relaunches=$((relaunches + 1))
             echo "CONFIGTEST relaunch #$relaunches for resume"
+            launch_out=""
             if [ -n "${MM_CONFIG_SITE:-}" ]; then
-              xcrun simctl launch "$udid" app.marcomovie.ios -MMConfigTest "$url" -MMConfigTestSite "$MM_CONFIG_SITE"
+              launch_out=$(xcrun simctl launch "$udid" app.marcomovie.ios -MMConfigTest "$url" -MMAllowHighRiskCsp -MMConfigTestSite "$MM_CONFIG_SITE" 2>&1) || true
             else
-              xcrun simctl launch "$udid" app.marcomovie.ios -MMConfigTest "$url"
+              launch_out=$(xcrun simctl launch "$udid" app.marcomovie.ios -MMConfigTest "$url" -MMAllowHighRiskCsp 2>&1) || true
             fi
+            echo "$launch_out"
+            app_pid=$(printf '%s\n' "$launch_out" | awk -F': ' '/app\.marcomovie\.ios:/{print $2}' | tr -dc '0-9' | head -n 1)
             waited=0
             continue
           fi

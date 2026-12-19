@@ -14,8 +14,10 @@
 #         硬链接供 java.home=<App 根> 的 Java 侧路径使用。
 #   <App>.app/host.jar
 #       ← build/host.jar（scripts/build-host-jar.sh 产物，ci-build 先行构建）
-#   <App>.app/lib/csp-modules/（java.logging 与 jdk.unsupported 的 bootstrap 类目录）
-#       使用展开目录，避免 ios-tools 的 bootstrap ZIP 加载崩溃。
+#   （java.util.logging shim 在 host.jar 内，JvmBridge 点火后以
+#     JNI DefineClass(NULL) 定义到 bootstrap；禁止
+#     -Xbootclasspath/a:logging.jar，HotSpot 打开 bootstrap
+#     zip 崩溃，2026-12-19 模拟器实测）
 #   <App>.app/lib/tzdb.dat + lib/security/cacerts
 #       ← build/tzdb.dat + build/cacerts（build-host-jar.sh 从构建
 #         JDK staging；java_bundle 无，缺 tzdb 时 java.time 初始化
@@ -46,7 +48,7 @@ if [ ! -f "$SRC_BUNDLE/lib/modules" ]; then
   exit 1
 fi
 if [ ! -s "$HOST_JAR" ]; then
-  echo "error: 缺 ${HOST_JAR}，先跑 scripts/build-host-jar.sh（需 JDK 17）" >&2
+  echo "error: 缺 $HOST_JAR，先跑 scripts/build-host-jar.sh（需 JDK 17）" >&2
   exit 1
 fi
 
@@ -57,32 +59,20 @@ cp -al "$DEST/lib/lib/modules" "$DEST/lib/modules" 2>/dev/null \
   || cp "$SRC_BUNDLE/lib/modules" "$DEST/lib/modules"
 [ -f "$SRC_BUNDLE/release" ] && cp "$SRC_BUNDLE/release" "$DEST/release"
 cp "$HOST_JAR" "$DEST/host.jar"
-for f in tzdb.dat cacerts blocked.certs public_suffix_list.dat default_local.policy default_US_export.policy; do
+for f in tzdb.dat cacerts; do
   if [ ! -s "$PROJECT_DIR/build/$f" ]; then
-    echo "error: 缺 build/${f}，先跑 scripts/build-host-jar.sh" >&2
+    echo "error: 缺 build/$f，先跑 scripts/build-host-jar.sh" >&2
     exit 1
   fi
 done
 cp "$PROJECT_DIR/build/tzdb.dat" "$DEST/lib/tzdb.dat"
-rm -f "$DEST/logging.jar"
-python3 - "$PROJECT_DIR/Vendor/OpenJDK" "$DEST/lib/csp-modules" <<'PYEOF'
-import sys, zipfile
-from pathlib import Path
-for name in ('java.logging', 'jdk.unsupported'):
-    with zipfile.ZipFile(Path(sys.argv[1]) / (name + '.jmod')) as module:
-        for entry in module.namelist():
-            if not entry.startswith(('classes/java/', 'classes/sun/')) or entry.endswith('/'):
-                continue
-            target = Path(sys.argv[2]) / entry[len('classes/'):]
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(module.read(entry))
-PYEOF
-test -s "$DEST/lib/csp-modules/java/util/logging/Logger.class"
-test -s "$DEST/lib/csp-modules/sun/misc/Unsafe.class"
 mkdir -p "$DEST/lib/security"
-cp "$PROJECT_DIR/build/"{cacerts,public_suffix_list.dat,blocked.certs} "$DEST/lib/security/"
+cp "$PROJECT_DIR/build/cacerts" "$DEST/lib/security/cacerts"
 mkdir -p "$DEST/conf/security/policy/unlimited"
-cp "$PROJECT_DIR/build/"{default_US_export,default_local}.policy "$DEST/conf/security/policy/unlimited/"
 cp "$PROJECT_DIR/scripts/csp-java.security" "$DEST/conf/security/java.security"
+# crypto.policy=unlimited 的策略文件（缺失时 JCE 初始化抛
+# SecurityException: Can't read cryptographic policy directory）
+cp "$PROJECT_DIR/scripts/csp-crypto-policy/unlimited/"*.policy \
+  "$DEST/conf/security/policy/unlimited/"
 
-echo "CSP JVM 资源已装入 ${DEST}（java_bundle-$BUNDLE_KIND + host.jar $(du -h "$HOST_JAR" | cut -f1)）"
+echo "CSP JVM 资源已装入 ${DEST}（java_bundle-${BUNDLE_KIND} + host.jar $(du -h "$HOST_JAR" | cut -f1)）"

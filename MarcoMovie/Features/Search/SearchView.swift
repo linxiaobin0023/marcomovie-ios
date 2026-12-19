@@ -3,6 +3,8 @@ import SwiftUI
 /// 搜索页：当前源搜索（可翻页）/ 全部源聚合搜索（并发、渐进出结果、按源分组）。
 struct SearchView: View {
     var initialKeyword: String = ""
+    /// 推入版（首页/AI/榜单跳入）：不自带 NavigationStack，显示系统返回。
+    var embedded: Bool = false
     @EnvironmentObject private var store: AppStore
 
     @State private var keyword = ""
@@ -16,10 +18,15 @@ struct SearchView: View {
     @State private var errorMessage: String? = nil
     @State private var aiKeywords: [String] = []
     @State private var aiLoading = false
+    @State private var hasMore = false
+    @State private var isLoadingMore = false
+    @State private var loadMoreFailed = false
+    @State private var aggregatePage = 1
+    @State private var aggregateHasMore = false
 
     private struct SearchGroup: Identifiable {
         let source: SourceConfig
-        let items: [MediaItem]
+        var items: [MediaItem]
         var id: UUID { source.id }
     }
 
@@ -29,25 +36,40 @@ struct SearchView: View {
     }
 
     var body: some View {
-        NavigationStack {
+        Group {
+            if embedded {
+                contentView
+            } else {
+                NavigationStack { contentView }
+            }
+        }
+    }
+
+    private var contentView: some View {
             VStack(spacing: 0) {
-                Picker("范围", selection: $scope) {
-                    Text("当前源").tag(0)
-                    Text("全部源（\(searchableSources.count)）").tag(1)
-                }
-                .pickerStyle(.segmented)
-                .padding(.horizontal, Theme.spacingL)
-                .padding(.vertical, Theme.spacingM)
+                if !embedded { MMRootHeader(title: "搜索") }
+                searchField
+                    .padding(.top, embedded ? 12 : 0)
+                MMSegmented(options: [(0, "当前源"), (1, "全部源（\(searchableSources.count)）")],
+                            selection: $scope)
+                    .padding(.horizontal, MMDesign.Space.page)
+                    .padding(.top, 12)
+                    .padding(.bottom, 4)
 
                 if AIService.isEnabled {
                     aiBar
                 }
                 content
             }
-            .navigationTitle("搜索")
-            .mmNavigationBar()
+            .navigationBarHidden(!embedded)
+            .navigationTitle(embedded ? "搜索" : "")
+            .toolbarBackground(embedded ? .visible : .hidden, for: .navigationBar)
             .mmPageBackground()
-            .searchable(text: $keyword, placement: .navigationBarDrawer(displayMode: .always), prompt: "输入关键词")
+            .mmAnimation(MMDesign.Motion.spring, value: scope)
+            .mmAnimation(MMDesign.Motion.fade, value: isLoading)
+            .mmAnimation(MMDesign.Motion.spring, value: hasSearched)
+            .mmAnimation(MMDesign.Motion.spring, value: results.isEmpty)
+            .mmAnimation(MMDesign.Motion.spring, value: groups.count)
             .task {
                 if keyword.isEmpty, !initialKeyword.isEmpty {
                     keyword = initialKeyword
@@ -62,7 +84,32 @@ struct SearchView: View {
             } message: {
                 Text(errorMessage ?? "")
             }
+    }
+
+    /// 玻璃搜索框（自绘，替代 searchable 导航抽屉，避免导航高度变化抖动）。
+    private var searchField: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 15, weight: .medium))
+                .foregroundColor(MMDesign.textTertiary)
+            TextField("输入关键词", text: $keyword)
+                .font(.system(size: 15))
+                .foregroundColor(MMDesign.textPrimary)
+                .submitLabel(.search)
+                .onSubmit { Task { await search() } }
+            if !keyword.isEmpty {
+                Button { keyword = "" } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundColor(MMDesign.textTertiary)
+                }
+                .accessibilityLabel("清空")
+            }
         }
+        .padding(.horizontal, 18)
+        .frame(height: 50)
+        .mmGlass(radius: 25)
+        .padding(.horizontal, MMDesign.Space.page)
+        .padding(.bottom, 4)
     }
 
     /// AI 搜索理解：自然语言描述 → 关键词 chips，点一个直接搜。
@@ -153,6 +200,7 @@ struct SearchView: View {
     private var singleContent: some View {
         if isLoading && results.isEmpty {
             LoadingView(message: "搜索中…")
+                .transition(.mmStateSwap)
         } else if results.isEmpty {
             EmptyStateView(title: "没有找到结果",
                            message: "换个关键词，或切到全部源试试。",
@@ -163,21 +211,14 @@ struct SearchView: View {
                     MediaGrid(items: results) { item in
                         DetailView(item: item, source: source)
                     }
-                    Button {
+                    MMLoadMoreFooter(isLoadingMore: isLoadingMore,
+                                     hasMore: hasMore,
+                                     loadFailed: loadMoreFailed) {
                         Task { await loadMore() }
-                    } label: {
-                        if isLoading {
-                            ProgressView()
-                        } else {
-                            Text("加载更多")
-                        }
                     }
-                    .buttonStyle(.bordered)
-                    .tint(Theme.accent)
-                    .disabled(isLoading)
-                    .padding(.bottom, Theme.spacingL)
                 }
             }
+            .refreshable { await search() }
         }
     }
 
@@ -215,9 +256,17 @@ struct SearchView: View {
                             }
                         }
                     }
+                    if !isLoading {
+                        MMLoadMoreFooter(isLoadingMore: isLoadingMore,
+                                         hasMore: aggregateHasMore,
+                                         loadFailed: loadMoreFailed) {
+                            Task { await loadMoreAggregate() }
+                        }
+                    }
                 }
                 .padding(.vertical, Theme.spacingM)
             }
+            .refreshable { await search() }
         }
     }
 
@@ -244,6 +293,7 @@ struct SearchView: View {
             let engine = EngineRegistry.shared.engine(for: source)
             results = try await engine.search(config: source, keyword: trimmed, page: 1)
             page = 1
+            hasMore = !results.isEmpty
             hasSearched = true
             AppLogger.shared.log("SEARCH", "源 \(source.name) 搜索「\(trimmed)」: \(results.count) 条")
         } catch {
@@ -264,6 +314,9 @@ struct SearchView: View {
         hasSearched = true
         groups = []
         failedSourceCount = 0
+        aggregatePage = 1
+        aggregateHasMore = false
+        loadMoreFailed = false
         defer { isLoading = false }
 
         await withTaskGroup(of: (Int, SearchGroup?, Bool).self) { group in
@@ -290,6 +343,7 @@ struct SearchView: View {
                 }
             }
         }
+        aggregateHasMore = !groups.isEmpty
         let total = groups.reduce(0) { $0 + $1.items.count }
         AppLogger.shared.log("SEARCH", "聚合搜索「\(trimmed)」: \(sources.count) 源, 命中 \(groups.count) 源共 \(total) 条, 失败/无结果 \(failedSourceCount)")
     }
@@ -320,21 +374,82 @@ struct SearchView: View {
 
     private func loadMore() async {
         let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let source = store.currentSource else { return }
-        isLoading = true
-        defer { isLoading = false }
-        do {
-            let engine = EngineRegistry.shared.engine(for: source)
-            let more = try await engine.search(config: source, keyword: trimmed, page: page + 1)
-            if more.isEmpty {
-                AppLogger.shared.log("SEARCH", "搜索「\(trimmed)」已无更多结果")
-            } else {
-                results.append(contentsOf: more)
+        guard !trimmed.isEmpty, let source = store.currentSource,
+              hasMore, !isLoading, !isLoadingMore else { return }
+        isLoadingMore = true
+        loadMoreFailed = false
+        defer { isLoadingMore = false }
+        let engine = EngineRegistry.shared.engine(for: source)
+        // 整页重复不误判到底：推进页码连试最多 3 页，源站真空页才到底。
+        for _ in 0..<3 {
+            do {
+                let more = try await engine.search(config: source, keyword: trimmed, page: page + 1)
+                if more.isEmpty {
+                    hasMore = false
+                    AppLogger.shared.log("SEARCH", "搜索「\(trimmed)」第 \(page + 1) 页为空，已无更多")
+                    return
+                }
                 page += 1
+                let existing = Set(results.map { $0.id })
+                let fresh = more.filter { !existing.contains($0.id) }
+                AppLogger.shared.log("SEARCH", "搜索「\(trimmed)」第 \(page) 页: 返回 \(more.count) 条, 新增 \(fresh.count) 条")
+                if !fresh.isEmpty {
+                    results.append(contentsOf: fresh)
+                    return
+                }
+            } catch {
+                loadMoreFailed = true
+                AppLogger.shared.log("SEARCH", "搜索加载更多失败: \(error.localizedDescription)")
+                return
             }
-        } catch {
-            AppLogger.shared.log("SEARCH", "搜索加载更多失败: \(error.localizedDescription)")
-            errorMessage = error.localizedDescription
+        }
+    }
+
+    /// 聚合搜索上拉：各命中源并发翻下一页，去重追加到各自分组；
+    /// 任一源有新增则还有下一页，全部空/重复才到底。
+    private func loadMoreAggregate() async {
+        let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, aggregateHasMore, !isLoading, !isLoadingMore else { return }
+        isLoadingMore = true
+        loadMoreFailed = false
+        defer { isLoadingMore = false }
+        let nextPage = aggregatePage + 1
+        let current = groups
+        var anyFresh = false
+        var anyError = false
+        await withTaskGroup(of: (UUID, [MediaItem], Bool).self) { group in
+            for g in current {
+                group.addTask {
+                    do {
+                        let items = try await EngineRegistry.shared.engine(for: g.source)
+                            .search(config: g.source, keyword: trimmed, page: nextPage)
+                        return (g.source.id, items, false)
+                    } catch {
+                        return (g.source.id, [], true)
+                    }
+                }
+            }
+            for await (sourceId, fetched, failed) in group {
+                if failed { anyError = true; continue }
+                guard let idx = groups.firstIndex(where: { $0.source.id == sourceId }) else { continue }
+                let existing = Set(groups[idx].items.map { $0.id })
+                let fresh = Self.dedupe(fetched).filter { !existing.contains($0.id) }
+                if !fresh.isEmpty {
+                    groups[idx].items.append(contentsOf: fresh)
+                    anyFresh = true
+                }
+            }
+        }
+        aggregatePage = nextPage
+        if anyFresh {
+            AppLogger.shared.log("SEARCH", "聚合搜索第 \(nextPage) 页有新增")
+        } else if anyError {
+            loadMoreFailed = true
+            aggregatePage = nextPage - 1
+            AppLogger.shared.log("SEARCH", "聚合搜索翻页失败，可重试")
+        } else {
+            aggregateHasMore = false
+            AppLogger.shared.log("SEARCH", "聚合搜索已无更多结果")
         }
     }
 }

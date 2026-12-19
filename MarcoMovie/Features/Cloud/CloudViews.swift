@@ -49,6 +49,7 @@ struct CloudHomeView: View {
             .padding(.vertical, 20)
         }
         .navigationTitle("网盘与媒体库")
+        .mmNavigationBar()
         .mmPageBackground()
         .sheet(isPresented: $showAdd) {
             CloudAddAccountView()
@@ -136,7 +137,7 @@ struct CloudAddAccountView: View {
                 .padding(.vertical, 20)
             }
             .navigationTitle("添加账号")
-            .navigationBarTitleDisplayMode(.inline)
+            .mmNavigationBar()
             .mmPageBackground()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -348,7 +349,7 @@ struct CloudQRLoginView: View {
             }
             .padding(.horizontal, MMDesign.Space.page)
             .navigationTitle("\(kind.displayName)扫码登录")
-            .navigationBarTitleDisplayMode(.inline)
+            .mmNavigationBar()
             .mmPageBackground()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -501,7 +502,7 @@ struct CloudBrowseView: View {
             .padding(.vertical, 16)
         }
         .navigationTitle(title)
-        .navigationBarTitleDisplayMode(.inline)
+        .mmNavigationBar()
         .mmPageBackground()
         .task { await load() }
         .refreshable { await load() }

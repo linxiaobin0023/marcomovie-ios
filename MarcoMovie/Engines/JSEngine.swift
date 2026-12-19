@@ -96,7 +96,17 @@ final class JSEngine: SourceEngine {
 
     func home(config: SourceConfig) async throws -> (categories: [MediaCategory], items: [MediaItem]) {
         let json = try await call(config: config, method: "home", args: [true])
-        let result = try CmsParser.parseHome(data: Data(json.utf8))
+        var result = try CmsParser.parseHome(data: Data(json.utf8))
+        if result.items.isEmpty {
+            // drpy2 / CatVodOpen 语义：home() 仅返回分类与筛选器，首页推荐条目在 homeVod()；
+            // 未实现 homeVod 时静默返回空串，不刷异常日志。
+            if let vodJSON = try? await call(config: config, method: "__mm_homeVod_opt", args: []),
+               !vodJSON.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               let vodItems = try? CmsParser.parseList(data: Data(vodJSON.utf8)),
+               !vodItems.isEmpty {
+                result = (result.categories, vodItems)
+            }
+        }
         AppLogger.shared.log("JS", "home 源=\(config.name) 分类=\(result.categories.count) 条目=\(result.items.count)")
         if result.categories.isEmpty && result.items.isEmpty {
             throw EngineError.emptyResult("JS 源「\(config.name)」首页没有返回分类和条目")
@@ -140,9 +150,9 @@ final class JSEngine: SourceEngine {
         do {
             return try Self.parsePlayResult(json: json, config: config, episode: episode)
         } catch let sniff as PlaySniffNeeded {
-            // parse=1：url 是待嗅探页面，改走 WebView 嗅探（drpy 复用本引擎，同样受益）。
-            AppLogger.shared.log("JS", "play parse=1 改走 WebView 嗅探 源=\(config.name) page=\(sniff.url.prefix(120))")
-            return try await WebViewEngine.sniff(url: sniff.url, headers: sniff.headers)
+            // parse=1 / jx=1：优先走订阅 parses 解析，再回落 WebView 嗅探（drpy 复用本引擎，同样受益）。
+            AppLogger.shared.log("JS", "play parse/jx=1 转解析嗅探 源=\(config.name) jx=\(sniff.jx) page=\(sniff.url.prefix(120))")
+            return try await PlayParseResolver.resolve(page: sniff, config: config)
         }
     }
 
@@ -184,18 +194,23 @@ final class JSEngine: SourceEngine {
                 if let value = SubscriptionParser.stringValue(v) { headers[k] = value }
             }
         }
+        let danmaku = SubscriptionParser.stringValue(dict["danmaku"])
+        let danmakuURL = (danmaku?.hasPrefix("http://") == true || danmaku?.hasPrefix("https://") == true) ? danmaku : nil
         let needsParse = (dict["parse"] as? NSNumber)?.intValue == 1
             || SubscriptionParser.stringValue(dict["parse"]) == "1"
-        if needsParse, !WebViewSniffLogic.isDirectMediaURL(urlString) {
-            throw PlaySniffNeeded(url: urlString, headers: headers)
+        let needsJx = (dict["jx"] as? NSNumber)?.intValue == 1
+            || SubscriptionParser.stringValue(dict["jx"]) == "1"
+        if (needsParse || needsJx), !WebViewSniffLogic.isDirectMediaURL(urlString) {
+            let flag = SubscriptionParser.stringValue(dict["flag"]) ?? episode.flag
+            throw PlaySniffNeeded(url: urlString, headers: headers,
+                                  danmakuURL: danmakuURL, jx: needsJx, flag: flag)
         }
         let format = SubscriptionParser.stringValue(dict["format"])
         var result = try makePlayResult(url: urlString, headers: headers, config: config, episode: episode)
         if let format { result.format = format }
         // 弹幕版 JS 源（danmaku.mjs）在 play 返回里带 danmaku 地址，透传播放器。
-        if let danmaku = SubscriptionParser.stringValue(dict["danmaku"]),
-           danmaku.hasPrefix("http://") || danmaku.hasPrefix("https://") {
-            result.danmakuURL = danmaku
+        if let danmakuURL {
+            result.danmakuURL = danmakuURL
         }
         return result
     }
@@ -1249,6 +1264,28 @@ private final class JSRuntime {
     function btoa(text) { return __mm_b64encode(String(text)); }
     function atob(text) { return __mm_b64decode(String(text)); }
     function sleep(ms) { __mm_sleep(Number(ms) || 0); }
+    function joinUrl(base, url) {
+      url = String(url == null ? '' : url).trim();
+      base = String(base == null ? '' : base).trim();
+      if (!url) return base;
+      if (/^https?:\\/\\//i.test(url)) return url;
+      if (url.indexOf('//') === 0) {
+        var sm = base.match(/^https?:/i);
+        return (sm ? sm[0] : 'https:') + url;
+      }
+      var m = base.match(/^(https?:\\/\\/[^\\/]+)(\\/[^?#]*)?/i);
+      if (!m) return url;
+      if (url.charAt(0) === '/') return m[1] + url;
+      var path = m[2] || '/';
+      var dir = path.slice(0, path.lastIndexOf('/') + 1);
+      var parts = (dir + url).split('/');
+      var out = [];
+      for (var i = 0; i < parts.length; i++) {
+        if (parts[i] === '..') { if (out.length > 1) out.pop(); }
+        else if (parts[i] !== '.') out.push(parts[i]);
+      }
+      return m[1] + out.join('/');
+    }
 
     function setTimeout(fn, ms) {
       var id = 't' + (++__mm_timerSeq);
@@ -2011,10 +2048,12 @@ private final class JSRuntime {
       var aliases = { home: 'homeContent', category: 'categoryContent',
                       search: 'searchContent', detail: 'detailContent',
                       play: 'playerContent' };
+      var detailFromContent = false;
       Object.keys(aliases).forEach(function(name) {
         if (typeof spider[name] !== 'function'
             && typeof spider[aliases[name]] === 'function') {
           spider[name] = spider[aliases[name]];
+          if (name === 'detail') detailFromContent = true;
         }
       });
       if (typeof spider.home !== 'function'
@@ -2022,6 +2061,15 @@ private final class JSRuntime {
         spider.home = spider.homeVideoContent;
       }
       __mm_spider = spider;
+      globalThis.__mm_detailPrefersString = !detailFromContent
+        && (typeof spider.DRPY === 'function'
+            || typeof spider.getRule === 'function'
+            || typeof spider.homeVod === 'function');
+    }
+
+    function __mm_isArgShapeError(error) {
+      var msg = String(error && error.message || error || '');
+      return /is not a function|split|startsWith|replace|substring|slice|trim|match|Cannot read/i.test(msg);
     }
 
     function __mm_call(method, argsJSON, callId) {
@@ -2031,6 +2079,9 @@ private final class JSRuntime {
         if (method === '__mm_init') {
           fn = __mm_spider.init;
           if (typeof fn !== 'function') { __mm_done(callId, 'null'); return; }
+        } else if (method === '__mm_homeVod_opt') {
+          fn = __mm_spider.homeVod;
+          if (typeof fn !== 'function') { __mm_done(callId, ''); return; }
         } else {
           fn = __mm_spider[method];
           if (typeof fn !== 'function') {
@@ -2038,12 +2089,42 @@ private final class JSRuntime {
             return;
           }
         }
-        var result = fn.apply(__mm_spider, args);
-        Promise.resolve(result).then(function(value) {
-          __mm_done(callId, typeof value === 'string' ? value : JSON.stringify(value === undefined ? null : value));
-        }, function(error) {
-          __mm_fail(callId, String((error && error.message || error) + '\\n' + (error && error.stack || '')));
-        });
+        // detail 入参形态兼容：drpy2 / CatVodOpen（含 DRPY/getRule/homeVod）期望 String vod_url，
+        // Java 风格 detailContent / 传统 CatVod JS 期望 [id] 数组；首形态抛入参 TypeError 时自动切另一形态重试。
+        var primaryArgs = args;
+        var fallbackArgs = null;
+        if (method === 'detail' && args.length === 1
+            && Array.isArray(args[0]) && args[0].length > 0 && typeof args[0][0] === 'string') {
+          if (globalThis.__mm_detailPrefersString) {
+            primaryArgs = [args[0][0]];
+            fallbackArgs = args;
+          } else {
+            fallbackArgs = [args[0][0]];
+          }
+        }
+        function invokeWith(callArgs, allowFallback) {
+          var result;
+          try {
+            result = fn.apply(__mm_spider, callArgs);
+          } catch (syncErr) {
+            if (allowFallback && fallbackArgs && __mm_isArgShapeError(syncErr)) {
+              invokeWith(fallbackArgs, false);
+              return;
+            }
+            __mm_fail(callId, String((syncErr && syncErr.message || syncErr) + '\\n' + (syncErr && syncErr.stack || '')));
+            return;
+          }
+          Promise.resolve(result).then(function(value) {
+            __mm_done(callId, typeof value === 'string' ? value : JSON.stringify(value === undefined ? null : value));
+          }, function(error) {
+            if (allowFallback && fallbackArgs && __mm_isArgShapeError(error)) {
+              invokeWith(fallbackArgs, false);
+              return;
+            }
+            __mm_fail(callId, String((error && error.message || error) + '\\n' + (error && error.stack || '')));
+          });
+        }
+        invokeWith(primaryArgs, true);
       } catch (error) {
         __mm_fail(callId, String((error && error.message || error) + '\\n' + (error && error.stack || '')));
       }

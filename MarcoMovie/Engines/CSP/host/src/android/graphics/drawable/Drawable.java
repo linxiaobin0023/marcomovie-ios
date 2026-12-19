@@ -3,6 +3,10 @@ import android.graphics.Canvas;
 import android.graphics.Rect;
 /** android shim 桩：Drawable 占位（Init/EasyTip 类加载依赖）。 */
 public class Drawable {
+    public abstract static class ConstantState {
+        public abstract Drawable newDrawable();
+        public int getChangingConfigurations() { return 0; }
+    }
     private Rect bounds = new Rect();
     public void draw(Canvas canvas) { }
     public void setBounds(int l, int t, int r, int b) { bounds.set(l, t, r, b); }

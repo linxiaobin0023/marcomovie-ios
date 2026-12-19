@@ -1057,6 +1057,11 @@ jdk.quic.tls.keyLimits=AES/GCM/NoPadding 2^23, \
 # Note: This property is currently used by the JDK Reference implementation.
 # It is not guaranteed to be examined and used by other implementations.
 #
+# MarcoMovie: 模板占位符 crypto.policydir-tbd 未替换时 JCE 初始化
+# 抛 SecurityException: Can not initialize cryptographic mechanism
+# （2026-12-19 模拟器 homeContent 实测，logging 修复后暴露）。
+# unlimited 策略文件随包分发：scripts/csp-crypto-policy/unlimited/
+# -> <App>.app/conf/security/policy/unlimited/（postbuild 装入）。
 crypto.policy=unlimited
 
 #

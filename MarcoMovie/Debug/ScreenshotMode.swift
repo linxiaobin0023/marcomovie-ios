@@ -21,16 +21,61 @@ struct ScreenshotModeView: View {
 
     var body: some View {
         Group {
-            if mode.hasPrefix("player-ui") {
+            if mode == "settings" {
+                NavigationStack { SettingsView() }
+            } else if mode == "profile" {
+                ProfileView()
+            } else if mode == "source" {
+                NavigationStack { SourceListView() }
+            } else if mode == "cloud" {
+                NavigationStack { CloudHomeView() }
+            } else if mode == "cloud-add" {
+                CloudAddAccountView()
+            } else if mode == "ai" {
+                AIRecommendView()
+            } else if mode == "downloads" {
+                DownloadsView()
+            } else if mode == "favorites" {
+                FavoritesView()
+            } else if mode == "search" {
+                SearchView()
+            } else if mode == "home" {
+                HomeView()
+            } else if mode == "onboarding" {
+                OnboardingView {}
+            } else if mode == "debug" {
+                NavigationStack { DebugHomeView() }
+            } else if mode == "import" {
+                SubscriptionImportView()
+            } else if mode == "source-switcher" {
+                SourceSwitcherSheet()
+            } else if mode == "douban" {
+                // 豆瓣徽章验真：已知高分片 + 未开分片（后者应不显示徽章）。
+                VStack(alignment: .leading, spacing: 20) {
+                    DoubanRatingBadge(title: "肖申克的救赎", year: "1994")
+                    MediaCard(item: MediaItem(id: "mock1", title: "肖申克的救赎",
+                                              remarks: "HD", year: "1994", area: "美国"))
+                        .frame(width: 150)
+                    DoubanRatingBadge(title: "云初令", year: "2026")
+                    Spacer()
+                }
+                .padding(24)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .mmPageBackground()
+            } else
+            if mode.hasPrefix("player-ui") || mode == "player-drawer" {
                 // 无源 mock：黑底 + 控制层，专验播放器 UI 对齐/方向。
                 PlayerView(title: "示例影片 第1集",
                            result: PlayResult(url: "https://example.invalid/mock.mp4", format: "mp4"),
-                           lines: [PlayLine(id: "l1", name: "线路一",
-                                            episodes: [PlayEpisode(id: "e1", title: "第1集", urlHint: "x"),
-                                                       PlayEpisode(id: "e2", title: "第2集", urlHint: "y")])],
+                           lines: ["官方·4K-官方V", "官方·1080p", "备用线路"].enumerated().map { li, name in
+                               PlayLine(id: "l\(li)", name: name,
+                                        episodes: (1...24).map {
+                                            PlayEpisode(id: "l\(li)e\($0)", title: "第\($0)集", urlHint: "x")
+                                        })
+                           },
                            initialLineIndex: 0, initialEpisodeTitle: "第1集")
                     .onAppear {
-                        if mode == "player-ui-landscape" {
+                        if mode == "player-ui-portrait" {
                             DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
                                 OrientationManager.toggleFullscreen()
                             }
@@ -49,7 +94,7 @@ struct ScreenshotModeView: View {
                 }
             }
         }
-        .task { if !mode.hasPrefix("player-ui") { await load() } }
+        .task { if mode == "detail" || mode == "player" { await load() } }
     }
 
     private func load() async {

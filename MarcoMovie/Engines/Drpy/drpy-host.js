@@ -93,6 +93,13 @@
   };
   globalThis.clearItem = function (k) { try { local.delete('drpy', String(k)); } catch (e) {} };
   // jsp：drpy 里 pdfh 的别名封装
+  globalThis.$js = {
+    toString: function (fn) {
+      var src = String(fn);
+      var i = src.indexOf('{'), j = src.lastIndexOf('}');
+      return (i >= 0 && j > i) ? src.slice(i + 1, j) : src;
+    }
+  };
   globalThis.jsp = {
     pdfh: function (html, rule) { return pdfh(html, rule); },
     pdfa: function (html, rule) { return pdfa(html, rule); },
@@ -134,13 +141,32 @@
       搜索: '.module-search-item;.module-card-item-title&&Text;img&&data-src;.module-item-text&&Text;a&&href'
     }
   };
+  muban.vfed = {
+    class_parse: '.fed-pops-navbar li:gt(0);a&&Text;a&&href;/(\\d+).html',
+    一级: '.fed-list-item;.fed-list-title&&Text;.fed-list-pics&&data-original;.fed-list-remarks&&Text;a&&href',
+    二级: {
+      title: 'h1&&Text;.fed-deta-content li:eq(0)&&Text',
+      img: '.fed-deta-images img&&data-original',
+      desc: '.fed-deta-content li:eq(1)&&Text;.fed-deta-content li:eq(2)&&Text;.fed-deta-content li:eq(3)&&Text;.fed-deta-content li:eq(4)&&Text;.fed-deta-content li:eq(5)&&Text',
+      content: '.fed-part-esan&&Text',
+      tabs: '.fed-tabs-boxs .fed-tabs-item',
+      tab_text: 'Text',
+      lists: '.fed-play-item:eq(#id) li',
+      list_text: 'Text',
+      list_url: 'a&&href'
+    },
+    搜索: '.fed-list-item;.fed-list-title&&Text;.fed-list-pics&&data-original;.fed-list-remarks&&Text;a&&href'
+  };
+  muban['首图'] = muban.mxpro;
+  muban['首图2'] = muban.mxone5;
+  muban['默认'] = muban.mxpro;
   globalThis.muban = muban;
   globalThis.getMubans = function () { return muban; };
 
   // ---------- 规则状态 ----------
   var R = null;          // 规范化后的 rule
   var extValue = '';     // init(ext) 入参
-  var fetchParams = {};  // 规则 js 可读写的默认请求参数
+  var fetchParams = { headers: {} };  // 规则 js 可读写的默认请求参数
 
   function normalizeRule(raw) {
     var rule = {};
@@ -297,6 +323,8 @@
   }
 
   function baseScope(url) {
+    if (!fetchParams || typeof fetchParams !== 'object') fetchParams = { headers: {} };
+    if (!fetchParams.headers || typeof fetchParams.headers !== 'object') fetchParams.headers = ruleHeaders();
     return {
       input: url,
       MY_URL: url,
@@ -309,7 +337,7 @@
       request: function (u, opt) { return fetchText(u, opt); },
       req: req,
       pdfh: pdfh, pdfa: pdfa, pd: pd,
-      jsp: globalThis.jsp,
+      jsp: globalThis.jsp, $js: globalThis.$js,
       log: log, print: print,
       md5: md5, base64Encode: base64Encode, base64Decode: base64Decode,
       setItem: globalThis.setItem, getItem: globalThis.getItem, clearItem: globalThis.clearItem,
@@ -481,12 +509,14 @@
       throw new Error('drpy 宿主：未找到 rule 对象（脚本不是 drpy 规则形态）');
     }
     R = normalizeRule(raw);
+    fetchParams = { headers: ruleHeaders(), timeout: R.timeout };
     globalThis.rule = R;
     if (R['预处理']) {
       var code = String(R['预处理']);
       if (code.indexOf('js:') === 0) code = code.slice(3);
       runRuleJS(code, baseScope(R.host));
       R = normalizeRule(R); // 预处理可能改 host/headers
+      fetchParams = { headers: ruleHeaders(), timeout: R.timeout };
       globalThis.rule = R;
     }
     return R;

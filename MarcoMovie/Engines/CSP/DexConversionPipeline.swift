@@ -62,7 +62,8 @@ enum DexConversionPipeline {
     /// v2: ASM 增加 PKCS7Padding→PKCS5Padding、/None/→/ECB/ 算法名改写。
     /// v5: 递归调用环注入 StackGuard 栈深守卫（AiNew 崩溃根治）。
     // v7: CipherCompat 运行时 PKCS7 转发（Codex 269c299），旧 class 缓存需重建。
-    static let converterVersion = "dex2jar-2.4+asm-frames-v7-ciphercompat"
+    // v8: CompatibleDexReader 构造器跨指令/多级继承重写 + FishNative/WexNative 纯 Java shim + Java8 接口版本修复。
+    static let converterVersion = "dex2jar-2.4+asm-frames-v8-ctor-native-itf"
 
     static func isConverted(md5: String) -> Bool {
         guard let dir = try? jarDirectory(md5: md5) else { return false }
@@ -206,13 +207,140 @@ enum GuardDecryptor {
             throw EngineError.parse("守卫壳载荷 \(guardEntry) 提取失败（zip 条目损坏）")
         }
         let plain = decrypt(payload)
-        guard plain.count >= 4, plain[0] == 0x50, plain[1] == 0x4B,
-              plain[2] == 0x03, plain[3] == 0x04 else {
-            throw EngineError.parse(
-                "守卫壳解密失败：产物非 zip（S-box 可能已随版本轮换），"
-                + "该 jar 暂不可用")
+        if isZipMagic(plain) {
+            return plain
         }
-        return plain
+        // S-box 轮换兜底：固定表未命中 zip 魔数时，依次尝试通用字节替换族
+        // （旋转-异或 / 偏移-异或）与壳内 .so 静态 256 字节置换表，均以
+        // 完整 zip 中央目录 + classes.dex 探查校验，零误报。
+        let soPayloads = manifest.nativeLibraries
+            .filter { $0.hasSuffix(".so") }
+            .compactMap { DexConversionPipeline.extractEntry($0, from: jarData) }
+        if let recovered = recoverRotatedPayload(payload, soPayloads: soPayloads) {
+            AppLogger.shared.log(
+                "CSP", "守卫壳触发 S-box 轮换兜底解壳成功 entry=\(guardEntry) 策略=\(recovered.strategy)")
+            return recovered.data
+        }
+        throw EngineError.parse(
+            "守卫壳解密失败：产物非 zip（S-box 已轮换且兜底策略未命中），"
+            + "该 jar 暂不可用")
+    }
+
+    private static func isZipMagic(_ data: Data) -> Bool {
+        data.count >= 4 && data[0] == 0x50 && data[1] == 0x4B
+            && data[2] == 0x03 && data[3] == 0x04
+    }
+
+    /// 针对 S-box 轮换的纯 Swift 兜底恢复（<5ms，全量校验 zip 中央目录 + classes.dex）：
+    ///   1. 旋转-异或族：plain = ror_k(c ^ m) / ror_k(c) ^ m（8 × 256 × 2）
+    ///   2. 偏移-异或族：plain = (c &- d) ^ m / (c ^ m) &- d（256 × 2，d 由首字节 'P' 唯一反推）
+    ///   3. 壳内 .so 静态 256 字节双射表扫描（正向与逆表）
+    static func recoverRotatedPayload(
+        _ payload: Data,
+        soPayloads: [Data] = []
+    ) -> (data: Data, strategy: String)? {
+        guard payload.count >= 22 else { return nil }
+        let bytes = [UInt8](payload)
+        let b0 = bytes[0], b1 = bytes[1], b2 = bytes[2], b3 = bytes[3]
+
+        func ror(_ v: UInt8, _ k: Int) -> UInt8 {
+            k == 0 ? v : ((v >> k) | (v << (8 - k)))
+        }
+        func validateTable(_ table: [UInt8]) -> Data? {
+            guard table[Int(b0)] == 0x50, table[Int(b1)] == 0x4B,
+                  table[Int(b2)] == 0x03, table[Int(b3)] == 0x04 else { return nil }
+            var out = [UInt8](repeating: 0, count: bytes.count)
+            for idx in 0..<bytes.count { out[idx] = table[Int(bytes[idx])] }
+            let candidate = Data(out)
+            guard (try? DexConversionPipeline.probeManifest(jarData: candidate)) != nil else {
+                return nil
+            }
+            return candidate
+        }
+
+        // 1. 旋转-异或族
+        for k in 0..<8 {
+            for mask in 0...255 {
+                let m = UInt8(mask)
+                if ror(b0 ^ m, k) == 0x50 && ror(b1 ^ m, k) == 0x4B
+                    && ror(b2 ^ m, k) == 0x03 && ror(b3 ^ m, k) == 0x04 {
+                    var table = [UInt8](repeating: 0, count: 256)
+                    for c in 0...255 { table[c] = ror(UInt8(c) ^ m, k) }
+                    if let ok = validateTable(table) {
+                        return (ok, "ror\(k)-xor-\(String(format: "0x%02X", m))")
+                    }
+                }
+                if (ror(b0, k) ^ m) == 0x50 && (ror(b1, k) ^ m) == 0x4B
+                    && (ror(b2, k) ^ m) == 0x03 && (ror(b3, k) ^ m) == 0x04 {
+                    var table = [UInt8](repeating: 0, count: 256)
+                    for c in 0...255 { table[c] = ror(UInt8(c), k) ^ m }
+                    if let ok = validateTable(table) {
+                        return (ok, "xor-\(String(format: "0x%02X", m))-ror\(k)")
+                    }
+                }
+            }
+        }
+
+        // 2. 偏移-异或族
+        for mask in 0...255 {
+            let m = UInt8(mask)
+            let d1 = b0 &- (0x50 ^ m)
+            if ((b1 &- d1) ^ m) == 0x4B && ((b2 &- d1) ^ m) == 0x03 && ((b3 &- d1) ^ m) == 0x04 {
+                var table = [UInt8](repeating: 0, count: 256)
+                for c in 0...255 { table[c] = (UInt8(c) &- d1) ^ m }
+                if let ok = validateTable(table) {
+                    return (ok, "sub\(d1)-xor-\(String(format: "0x%02X", m))")
+                }
+            }
+            let d2 = (b0 ^ m) &- 0x50
+            if ((b1 ^ m) &- d2) == 0x4B && ((b2 ^ m) &- d2) == 0x03 && ((b3 ^ m) &- d2) == 0x04 {
+                var table = [UInt8](repeating: 0, count: 256)
+                for c in 0...255 { table[c] = (UInt8(c) ^ m) &- d2 }
+                if let ok = validateTable(table) {
+                    return (ok, "xor-\(String(format: "0x%02X", m))-sub\(d2)")
+                }
+            }
+        }
+
+        // 3. 壳内 .so 静态 256 字节双射表扫描（正向表与逆表）
+        let i0 = Int(b0), i1 = Int(b1), i2 = Int(b2), i3 = Int(b3)
+        for so in soPayloads where so.count >= 256 {
+            let sb = [UInt8](so)
+            let limit = sb.count - 256
+            var pos = 0
+            while pos <= limit {
+                let forwardHit = sb[pos + i0] == 0x50 && sb[pos + i1] == 0x4B
+                    && sb[pos + i2] == 0x03 && sb[pos + i3] == 0x04
+                let inverseHit = sb[pos + 0x50] == b0 && sb[pos + 0x4B] == b1
+                    && sb[pos + 0x03] == b2 && sb[pos + 0x04] == b3
+                if forwardHit || inverseHit {
+                    var seen = [Bool](repeating: false, count: 256)
+                    var isBijection = true
+                    for j in 0..<256 {
+                        let v = Int(sb[pos + j])
+                        if seen[v] { isBijection = false; break }
+                        seen[v] = true
+                    }
+                    if isBijection {
+                        if forwardHit {
+                            let table = Array(sb[pos..<(pos + 256)])
+                            if let ok = validateTable(table) {
+                                return (ok, "so-sbox-fwd@\(pos)")
+                            }
+                        }
+                        if inverseHit {
+                            var inv = [UInt8](repeating: 0, count: 256)
+                            for p in 0..<256 { inv[Int(sb[pos + p])] = UInt8(p) }
+                            if let ok = validateTable(inv) {
+                                return (ok, "so-sbox-inv@\(pos)")
+                            }
+                        }
+                    }
+                }
+                pos += 1
+            }
+        }
+        return nil
     }
 }
 

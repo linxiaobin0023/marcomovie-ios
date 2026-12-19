@@ -23,101 +23,61 @@ struct SettingsView: View {
     ]
 
     var body: some View {
-        Form {
-            Section {
-                Picker("外观", selection: binding(\.appearanceMode)) {
-                    ForEach(MMAppearanceMode.allCases) { mode in
-                        Text(mode.title).tag(mode.rawValue)
-                    }
+        MMFormPage {
+            MMFormSection(title: "外观",
+                          footer: "默认跟随系统；也可固定浅色或深色，立即生效。", card: false) {
+                MMSegmented(options: MMAppearanceMode.allCases.map { ($0.rawValue, $0.title) },
+                            selection: binding(\.appearanceMode))
                 }
-                .pickerStyle(.segmented)
-            } header: {
-                Text("外观")
-            } footer: {
-                Text("默认跟随系统；也可固定浅色或深色，立即生效。")
+            MMFormSection(title: "保活",
+                          footer: "开启后以静音音频保持后台运行，避免下载/解析被系统挂起。在 LiveContainer 中需 host 同时声明 audio 后台模式。") {
+                MMToggleRow(title: "后台保活", isOn: binding(\.keepAliveEnabled))
             }
-
-            Section {
-                Toggle("后台保活", isOn: binding(\.keepAliveEnabled))
-            } header: {
-                Text("保活")
-            } footer: {
-                Text("开启后以静音音频保持后台运行，避免下载/解析被系统挂起。在 LiveContainer 中需 host 同时声明 audio 后台模式。")
+            MMFormSection(title: "播放",
+                          footer: "关闭则使用系统 AVPlayer。MPV 对格式与字幕兼容性更好。") {
+                MMToggleRow(title: "优先 MPV 播放器", isOn: binding(\.preferMPVPlayer))
             }
-
-            Section {
-                Toggle("优先 MPV 播放器", isOn: binding(\.preferMPVPlayer))
-            } header: {
-                Text("播放")
-            } footer: {
-                Text("关闭则使用系统 AVPlayer。MPV 对格式与字幕兼容性更好。")
+            MMFormSection(title: "更新",
+                          footer: "填写后可检查 App 更新（经 livecontainer://install 安装）。留空不检查。") {
+                MMTextFieldRow(placeholder: "更新 feed 地址（可空）", text: $draft.updateFeedURL,
+                               keyboard: .URL) { store.saveSettings(draft) }
             }
-
-            Section {
-                // 文本框只改 draft，提交/离开页面时保存，避免逐字写盘刷日志。
-                TextField("更新 feed 地址（可空）", text: $draft.updateFeedURL)
-                    .textInputAutocapitalization(.never)
-                    .disableAutocorrection(true)
-                    .keyboardType(.URL)
-                    .onSubmit { store.saveSettings(draft) }
-            } header: {
-                Text("更新")
-            } footer: {
-                Text("填写后可检查 App 更新（经 livecontainer://install 安装）。留空不检查。")
-            }
-
             BackupSection()
-
-            Section {
-                TextField("WebDAV 地址", text: $draft.webdavURL)
-                    .textInputAutocapitalization(.never).disableAutocorrection(true).keyboardType(.URL)
-                    .onSubmit { store.saveSettings(draft) }
-                TextField("WebDAV 账号", text: $draft.webdavUsername)
-                    .textInputAutocapitalization(.never).disableAutocorrection(true)
-                    .onSubmit { store.saveSettings(draft) }
-                SecureField("WebDAV 应用密码", text: $draft.webdavPassword)
-                    .onSubmit { store.saveSettings(draft) }
-            } header: {
-                Text("WebDAV 同步")
-            } footer: {
-                Text("坚果云填 https://dav.jianguoyun.com/dav/MarcoMovie/ 并使用应用密码。密码加密存储。")
+            MMFormSection(title: "WebDAV 同步",
+                          footer: "坚果云填 https://dav.jianguoyun.com/dav/MarcoMovie/ 并使用应用密码。密码加密存储。") {
+                MMTextFieldRow(placeholder: "WebDAV 地址", text: $draft.webdavURL,
+                               keyboard: .URL) { store.saveSettings(draft) }
+                MMFormDivider()
+                MMTextFieldRow(placeholder: "WebDAV 账号", text: $draft.webdavUsername) { store.saveSettings(draft) }
+                MMFormDivider()
+                MMTextFieldRow(placeholder: "WebDAV 应用密码", text: $draft.webdavPassword,
+                               secure: true) { store.saveSettings(draft) }
             }
-
-            Section {
-                SecureField("TMDB API Key / Read Access Token", text: $draft.tmdbAPIKey)
-                    .textInputAutocapitalization(.never)
-                    .disableAutocorrection(true)
-                    .onSubmit { store.saveSettings(draft) }
-            } header: {
-                Text("TMDB 元数据")
-            } footer: {
-                Text("自填 Key 后详情页显示 TMDB 海报、简介与评分（themoviedb.org 免费申请）。Key 加密存储。留空不启用。")
+            MMFormSection(title: "TMDB 元数据",
+                          footer: "自填 Key 后详情页显示 TMDB 海报、简介与评分（themoviedb.org 免费申请）。Key 加密存储。留空不启用。") {
+                MMTextFieldRow(placeholder: "TMDB API Key / Read Access Token", text: $draft.tmdbAPIKey,
+                               secure: true) { store.saveSettings(draft) }
             }
-
-            Section {
-                TextField("弹弹Play AppId", text: $draft.dandanplayAppId)
-                    .textInputAutocapitalization(.never).disableAutocorrection(true)
-                    .onSubmit { store.saveSettings(draft) }
-                SecureField("弹弹Play AppSecret", text: $draft.dandanplayAppSecret)
-                    .onSubmit { store.saveSettings(draft) }
-                SecureField("assrt Token（射手网）", text: $draft.assrtToken)
-                    .textInputAutocapitalization(.never).disableAutocorrection(true)
-                    .onSubmit { store.saveSettings(draft) }
-                SecureField("OpenSubtitles API Key", text: $draft.openSubtitlesApiKey)
-                    .textInputAutocapitalization(.never).disableAutocorrection(true)
-                    .onSubmit { store.saveSettings(draft) }
-                TextField("OpenSubtitles 账号（下载需要）", text: $draft.openSubtitlesUsername)
-                    .textInputAutocapitalization(.never).disableAutocorrection(true)
-                    .onSubmit { store.saveSettings(draft) }
-                SecureField("OpenSubtitles 密码", text: $draft.openSubtitlesPassword)
-                    .onSubmit { store.saveSettings(draft) }
-            } header: {
-                Text("弹幕与字幕")
-            } footer: {
-                Text("在线弹幕走弹弹Play（doc.dandanplay.com 申请 AppId/AppSecret）；字幕搜索走 assrt（assrt.net 用户页 Token）与 OpenSubtitles（opensubtitles.com/consumers 申请 API Key，下载需填账号密码）。全部加密存储，留空不启用。")
+            MMFormSection(title: "弹幕与字幕",
+                          footer: "在线弹幕走弹弹Play（doc.dandanplay.com 申请 AppId/AppSecret）；字幕搜索走 assrt（assrt.net 用户页 Token）与 OpenSubtitles（opensubtitles.com/consumers 申请 API Key，下载需填账号密码）。全部加密存储，留空不启用。") {
+                MMTextFieldRow(placeholder: "弹弹Play AppId", text: $draft.dandanplayAppId) { store.saveSettings(draft) }
+                MMFormDivider()
+                MMTextFieldRow(placeholder: "弹弹Play AppSecret", text: $draft.dandanplayAppSecret,
+                               secure: true) { store.saveSettings(draft) }
+                MMFormDivider()
+                MMTextFieldRow(placeholder: "assrt Token（射手网）", text: $draft.assrtToken,
+                               secure: true) { store.saveSettings(draft) }
+                MMFormDivider()
+                MMTextFieldRow(placeholder: "OpenSubtitles API Key", text: $draft.openSubtitlesApiKey,
+                               secure: true) { store.saveSettings(draft) }
+                MMFormDivider()
+                MMTextFieldRow(placeholder: "OpenSubtitles 账号（下载需要）", text: $draft.openSubtitlesUsername) { store.saveSettings(draft) }
+                MMFormDivider()
+                MMTextFieldRow(placeholder: "OpenSubtitles 密码", text: $draft.openSubtitlesPassword,
+                               secure: true) { store.saveSettings(draft) }
             }
-
-            Section {
+            MMFormSection(title: "AI 助手（自带 Key）",
+                          footer: "填好后首页可 AI 挑片、搜索可 AI 理解、详情可问剧情。支持 OpenAI / DeepSeek / Moonshot / 通义等 OpenAI 兼容接口，Ollama 本地 Key 随便填一个。Key 加密存储；留空不启用、不发任何请求。只在你点 AI 功能时才把片名/观看记录发给该接口。") {
                 Menu {
                     ForEach(aiPresets) { preset in
                         Button(preset.name) {
@@ -127,61 +87,47 @@ struct SettingsView: View {
                         }
                     }
                 } label: {
-                    HStack {
+                    HStack(spacing: 12) {
                         Text("服务预设")
                         Spacer()
                         Text(aiPresets.first(where: { $0.baseURL == draft.aiBaseURL })?.name ?? "自定义")
-                            .foregroundColor(.secondary)
+                            .foregroundColor(MMDesign.textSecondary)
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(MMDesign.textTertiary)
                     }
+                    .mmFormRow()
                 }
-                TextField("接口地址（OpenAI 兼容）", text: $draft.aiBaseURL)
-                    .textInputAutocapitalization(.never).disableAutocorrection(true).keyboardType(.URL)
-                    .onSubmit { store.saveSettings(draft) }
-                SecureField("API Key", text: $draft.aiAPIKey)
-                    .textInputAutocapitalization(.never).disableAutocorrection(true)
-                    .onSubmit { store.saveSettings(draft) }
-                TextField("模型名，如 gpt-4o-mini", text: $draft.aiModel)
-                    .textInputAutocapitalization(.never).disableAutocorrection(true)
-                    .onSubmit { store.saveSettings(draft) }
-                Button {
+                MMFormDivider()
+                MMTextFieldRow(placeholder: "接口地址（OpenAI 兼容）", text: $draft.aiBaseURL,
+                               keyboard: .URL) { store.saveSettings(draft) }
+                MMFormDivider()
+                MMTextFieldRow(placeholder: "API Key", text: $draft.aiAPIKey,
+                               secure: true) { store.saveSettings(draft) }
+                MMFormDivider()
+                MMTextFieldRow(placeholder: "模型名，如 gpt-4o-mini", text: $draft.aiModel) { store.saveSettings(draft) }
+                MMFormDivider()
+                MMActionRow(title: aiTesting ? "测试中…" : "测试连接",
+                            disabled: aiTesting) {
                     Task { await testAI() }
-                } label: {
-                    HStack {
-                        if aiTesting { ProgressView() }
-                        Text(aiTesting ? "测试中…" : "测试连接")
-                    }
                 }
-                .disabled(aiTesting)
                 if let aiTestState {
+                    MMFormDivider()
                     Text(aiTestState)
-                        .font(.footnote)
-                        .foregroundColor(aiTestState.hasPrefix("连接成功") ? .green : .red)
+                        .font(.system(size: 13))
+                        .foregroundColor(aiTestState.hasPrefix("连接成功") ? MMDesign.success : MMDesign.danger)
+                        .mmFormRow()
                 }
-            } header: {
-                Text("AI 助手（自带 Key）")
-            } footer: {
-                Text("填好后首页可 AI 挑片、搜索可 AI 理解、详情可问剧情。支持 OpenAI / DeepSeek / Moonshot / 通义等 OpenAI 兼容接口，Ollama 本地 Key 随便填一个。Key 加密存储；留空不启用、不发任何请求。只在你点 AI 功能时才把片名/观看记录发给该接口。")
             }
-
-            Section {
-                NavigationLink {
-                    LogView()
-                } label: {
-                    Label("日志", systemImage: "doc.text")
-                }
+            MMFormSection {
+                MMNavRow(title: "日志", systemImage: "doc.text") { LogView() }
             }
         }
         .navigationTitle("设置")
-            .mmPageBackground()
-        .navigationBarTitleDisplayMode(.inline)
-        .onAppear {
-            draft = store.settings
-        }
+        .mmNavigationBar()
+        .onAppear { draft = store.settings }
         .onDisappear {
-            // feed 文本框未回车也保存，避免改动丢失。
-            if draft != store.settings {
-                store.saveSettings(draft)
-            }
+            if draft != store.settings { store.saveSettings(draft) }
         }
     }
 

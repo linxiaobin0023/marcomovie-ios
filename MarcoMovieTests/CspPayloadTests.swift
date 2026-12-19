@@ -61,11 +61,15 @@ final class CspPayloadTests: XCTestCase {
                        "com.example.Foo")
     }
 
-    func testHighRiskApiPrecheck() {
-        XCTAssertTrue(CspEngine.isHighRiskApi("csp_AiNewHuaJuanGuard"))
-        XCTAssertTrue(CspEngine.isHighRiskApi("csp_AiNewWogg"))
-        XCTAssertFalse(CspEngine.isHighRiskApi("csp_Douban"))
-        XCTAssertTrue(CspEngine.isHighRiskApi("csp_AiPan1MeGuard"))
-        XCTAssertTrue(CspEngine.isHighRiskApi("csp_AiQwMkvGuard"))
+    func testAiNewFamilySpiderClassNames() {
+        // AiNew/AiPan/AiQw 类族已通过 CompatibleDexReader 构造器重写根治 PAC 崩溃，
+        // 不再做预检拦截，统一映射为标准 Spider 类名。
+        XCTAssertEqual(CspEngine.spiderClassName(api: "csp_AiNewHuaJuanGuard"),
+                       "com.github.catvod.spider.AiNewHuaJuanGuard")
+        XCTAssertEqual(CspEngine.spiderClassName(api: "csp_AiPan1MeGuard"),
+                       "com.github.catvod.spider.AiPan1MeGuard")
+        XCTAssertEqual(CspEngine.spiderClassName(api: "csp_AiQwMkvGuard"),
+                       "com.github.catvod.spider.AiQwMkvGuard")
+        XCTAssertTrue(DexConversionPipeline.converterVersion.contains("v8"))
     }
 }

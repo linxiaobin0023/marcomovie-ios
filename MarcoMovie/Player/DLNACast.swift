@@ -150,7 +150,7 @@ final class DLNACaster: ObservableObject {
     // MARK: - 设备描述解析
 
     /// 抓描述 XML，找 AVTransport 服务的 controlURL（相对地址按 URLBase/LOCATION 解析）。
-    static func resolveRenderer(_ device: DLNADevice) async -> DLNARenderer? {
+    nonisolated static func resolveRenderer(_ device: DLNADevice) async -> DLNARenderer? {
         guard let url = URL(string: device.location),
               let data = try? await HTTPClient.shared.getData(url: url),
               let xml = String(data: data, encoding: .utf8),
@@ -164,7 +164,7 @@ final class DLNACaster: ObservableObject {
     }
 
     /// 纯函数（单测覆盖）：从描述 XML 提取 AVTransport controlURL 绝对地址。
-    static func avTransportControlURL(descriptionXML xml: String, location: String) -> String? {
+    nonisolated static func avTransportControlURL(descriptionXML xml: String, location: String) -> String? {
         // 逐个 <service> 块找 serviceType 含 AVTransport 的 controlURL
         let serviceBlocks = xml.components(separatedBy: "<service>")
         for block in serviceBlocks.dropFirst() {
@@ -187,7 +187,7 @@ final class DLNACaster: ObservableObject {
     // MARK: - SOAP
 
     @discardableResult
-    static func soap(renderer: DLNARenderer, action: String, body: String) async throws -> String {
+    nonisolated static func soap(renderer: DLNARenderer, action: String, body: String) async throws -> String {
         let envelope = soapEnvelope(action: action, body: body)
         guard let url = URL(string: renderer.controlURL) else {
             throw DLNACastError.noAVTransport(renderer.name)
@@ -211,7 +211,7 @@ final class DLNACaster: ObservableObject {
         return text
     }
 
-    static func soapEnvelope(action: String, body: String) -> String {
+    nonisolated static func soapEnvelope(action: String, body: String) -> String {
         """
         <?xml version="1.0" encoding="utf-8"?>\
         <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" \
@@ -221,7 +221,7 @@ final class DLNACaster: ObservableObject {
         """
     }
 
-    static func didlMetadata(url: String, title: String) -> String {
+    nonisolated static func didlMetadata(url: String, title: String) -> String {
         let mime = mimeType(for: url)
         return """
         <DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" \
@@ -235,7 +235,7 @@ final class DLNACaster: ObservableObject {
         """
     }
 
-    static func mimeType(for url: String) -> String {
+    nonisolated static func mimeType(for url: String) -> String {
         let lower = url.lowercased()
         if lower.contains(".m3u8") { return "application/vnd.apple.mpegurl" }
         if lower.contains(".mkv") { return "video/x-matroska" }
@@ -244,14 +244,14 @@ final class DLNACaster: ObservableObject {
         return "video/mp4"
     }
 
-    static func xmlEscape(_ text: String) -> String {
+    nonisolated static func xmlEscape(_ text: String) -> String {
         text.replacingOccurrences(of: "&", with: "&amp;")
             .replacingOccurrences(of: "<", with: "&lt;")
             .replacingOccurrences(of: ">", with: "&gt;")
             .replacingOccurrences(of: "\"", with: "&quot;")
     }
 
-    static func xmlValue(_ xml: String, tag: String) -> String? {
+    nonisolated static func xmlValue(_ xml: String, tag: String) -> String? {
         guard let open = xml.range(of: "<\(tag)>"),
               let close = xml.range(of: "</\(tag)>", range: open.upperBound..<xml.endIndex)
         else { return nil }
@@ -260,12 +260,12 @@ final class DLNACaster: ObservableObject {
         return value.isEmpty ? nil : value
     }
 
-    static func formatHMS(_ seconds: Double) -> String {
+    nonisolated static func formatHMS(_ seconds: Double) -> String {
         let total = max(Int(seconds), 0)
         return String(format: "%02d:%02d:%02d", total / 3600, (total % 3600) / 60, total % 60)
     }
 
-    static func parseHMS(_ text: String) -> Double {
+    nonisolated static func parseHMS(_ text: String) -> Double {
         let parts = text.split(separator: ":").compactMap { Double($0) }
         guard parts.count == 3 else { return 0 }
         return parts[0] * 3600 + parts[1] * 60 + parts[2]

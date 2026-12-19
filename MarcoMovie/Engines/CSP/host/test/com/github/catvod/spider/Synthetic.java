@@ -23,9 +23,12 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 import org.jsoup.Jsoup;
 
+import java.io.ByteArrayInputStream;
 import java.io.File;
+import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import javax.crypto.Cipher;
 
 /**
@@ -155,6 +158,42 @@ public class Synthetic extends Spider {
                 .put("User-Agent", Util.getWebViewUA())
                 .put("X-Probe-Code", String.valueOf(probe.code)));
         return result.toString();
+    }
+
+    @Override public Object[] proxy(Map<String, String> params) throws Exception {
+        String mode = params.get("mode");
+        if ("redirect".equals(mode)) {
+            Map<String, String> h = new HashMap<String, String>();
+            h.put("Location", "https://example.test/video.m3u8");
+            return new Object[] { Integer.valueOf(302), "text/plain", null, h };
+        }
+        if ("stream".equals(mode)) {
+            String range = params.get("range");
+            Map<String, String> h = new HashMap<String, String>();
+            h.put("Content-Range", "bytes 0-4/10");
+            h.put("X-Echo-Range", range == null ? "" : range);
+            return new Object[] {
+                    Integer.valueOf(206),
+                    "application/octet-stream",
+                    new ByteArrayInputStream("01234".getBytes(StandardCharsets.UTF_8)),
+                    h
+            };
+        }
+        if ("wexcookie".equals(mode)) {
+            String v = context.getSharedPreferences("NewWexFnw_preferences", 0)
+                    .getString("Wex_quark_cookie", "");
+            return new Object[] {
+                    Integer.valueOf(200),
+                    "text/plain; charset=utf-8",
+                    new ByteArrayInputStream(v.getBytes(StandardCharsets.UTF_8))
+            };
+        }
+        String msg = params.get("msg");
+        byte[] out = ("proxy:" + (msg == null ? "" : msg)).getBytes(StandardCharsets.UTF_8);
+        Map<String, String> h = new HashMap<String, String>();
+        h.put("X-Proxy-Hit", "yes");
+        return new Object[] { Integer.valueOf(200), "text/plain; charset=utf-8",
+                new ByteArrayInputStream(out), h };
     }
 
     @Override public void destroy() {

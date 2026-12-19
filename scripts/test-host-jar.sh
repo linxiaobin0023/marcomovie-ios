@@ -54,6 +54,6 @@ if [ -s "$DX_JAR" ]; then
     com.marcomovie.host.test.TestMain \
     "$WORK/synthetic-dex.jar" "$WORK/csp-work-dex" "$WORK/converted.jar"
 else
-  echo "HOSTTEST SKIP dex 管线（无 ${DX_JAR}；从 dex-tools-v2.4.zip 的 lib/dx-30.0.2.jar 取）"
+  echo "HOSTTEST SKIP dex 管线（无 $DX_JAR；从 dex-tools-v2.4.zip 的 lib/dx-30.0.2.jar 取）"
 fi
 echo "HOSTTEST OK"

@@ -118,6 +118,7 @@ final class AppStore: ObservableObject {
             cloudAccounts = file.cloudAccounts
             currentSourceId = file.currentSourceId
             AppLogger.shared.log("STORE", "已加载 store.json v\(file.version)：源 \(sources.count) / 收藏 \(favorites.count) / 历史 \(history.count)")
+            CspCloudCookieBridge.sync(accounts: cloudAccounts)
             // 旧明文凭据迁移：立即加密重存，明文不留在磁盘上。
             if AppSettings.storedJSONHasPlaintextSecrets(data) {
                 AppLogger.shared.log("STORE", "检测到明文凭据，加密迁移重存")
@@ -220,10 +221,12 @@ final class AppStore: ObservableObject {
     /// 导入或刷新一条订阅：合并站点（保留已有源 id/enabled），
     /// 当前源若被订阅更新移除则回落到第一个可用源。
     func applySubscription(_ record: SubscriptionRecord, parsed: ParsedSubscription) {
-        if let index = subscriptions.firstIndex(where: { $0.id == record.id }) {
-            subscriptions[index] = record
+        var updatedRecord = record
+        updatedRecord.parses = parsed.parses
+        if let index = subscriptions.firstIndex(where: { $0.id == updatedRecord.id }) {
+            subscriptions[index] = updatedRecord
         } else {
-            subscriptions.append(record)
+            subscriptions.append(updatedRecord)
         }
         sources = SubscriptionImporter.merge(existing: sources,
                                              subscriptionId: record.id,
@@ -385,6 +388,7 @@ final class AppStore: ObservableObject {
     func addCloudAccount(_ account: CloudAccount) {
         cloudAccounts.append(account)
         save()
+        CspCloudCookieBridge.sync(accounts: cloudAccounts)
         AppLogger.shared.log("STORE", "添加网盘账号: \(account.kind.displayName) \(account.name)")
     }
 
@@ -392,11 +396,13 @@ final class AppStore: ObservableObject {
         guard let index = cloudAccounts.firstIndex(where: { $0.id == account.id }) else { return }
         cloudAccounts[index] = account
         save()
+        CspCloudCookieBridge.sync(accounts: cloudAccounts)
     }
 
     func deleteCloudAccount(id: UUID) {
         cloudAccounts.removeAll { $0.id == id }
         save()
+        CspCloudCookieBridge.sync(accounts: cloudAccounts)
     }
 
     /// token 刷新后回写凭据（阿里 access/refresh 轮换等）。
@@ -404,5 +410,6 @@ final class AppStore: ObservableObject {
         guard let index = cloudAccounts.firstIndex(where: { $0.id == id }) else { return }
         cloudAccounts[index].secrets = secrets
         save()
+        CspCloudCookieBridge.sync(accounts: cloudAccounts)
     }
 }

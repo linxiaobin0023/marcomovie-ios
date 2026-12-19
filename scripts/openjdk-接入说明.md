@@ -199,12 +199,15 @@ ios-tools 快照能链能装，但直接点火即退，逐层缺件如下，均�
    cant find zipfs support；OkHttp TaskRunner 静态初始化要
    java/util/logging/Logger，缺失时 homeContent 抛
    NoClassDefFoundError。build-host-jar.sh 从构建 JDK 的 jmods
-   提取三者类（只依赖 java.base）：zipfs/unsupported 进 host.jar
-   （zipfs 另以 META-INF/services 注册 provider）；
+   提取 zipfs 类进 host.jar（另以 META-INF/services 注册
+   provider）；jdk.unsupported 不走 jmod（见 8）；
    java.logging 是 java.* 包，放普通 classpath 会抛
-   SecurityException: Prohibited package name，单独打
-   build/logging.jar，postbuild 装入 bundle 根，JvmBridge 以
-   -Xbootclasspath/a:<java.home>/logging.jar 挂载。
+   SecurityException: Prohibited package name，
+   -Xbootclasspath/a:logging.jar 又让 HotSpot 打开 bootstrap
+   zip 崩溃（2026-12-19 模拟器实测，禁止再用）。正解：精简
+   shim 源码在 host/src/java/util/logging，随 host.jar 分发，
+   JvmBridge 点火后经 LoggingShimInstall 取类字节，以 JNI
+   DefineClass(NULL loader) 定义到 bootstrap。
 4. **缺 libverify**：合并静态库不含 libverify，类验证抛
    VerifyError: Could not link verifier。暂以
    -XX:+UnlockDiagnosticVMOptions -XX:-BytecodeVerificationLocal
@@ -215,6 +218,27 @@ ios-tools 快照能链能装，但直接点火即退，逐层缺件如下，均�
    java.time 初始化抛 Error: FileNotFoundException。
    build-host-jar.sh 从构建 JDK staging 到 build/，postbuild
    装入 bundle lib/。
+6. **crypto.policy 占位符**：csp-java.security 模板的
+   crypto.policy=crypto.policydir-tbd 未替换，JCE 初始化抛
+   SecurityException: Can't read cryptographic policy
+   directory。改 unlimited + scripts/csp-crypto-policy/
+   unlimited/*.policy 随包装入 conf/security/policy/unlimited/
+   （2026-12-19 模拟器实测）。
+7. **name-bound JNI native 被 dead-strip**：libnet 一批 native
+   不走 RegisterNatives，HotSpot 按 Java_<类>_<方法> 符号名
+   dlsym 绑定；symbol_keeper 只保注册型符号，Inet6AddressImpl.
+   lookupAllHostAddr 等 26 个符号被链接器丢弃，DNS 抛
+   UnsatisfiedLinkError。JvmBridge.c 以 used 保活表引用全部
+   26 个符号强制拉入（换快照须重算 libsim.a 与 App 符号差集）。
+8. **sun.misc.Unsafe 版本错位**：iOS 快照为 JDK 27（class
+   major 71），构建 JDK 17 jmod 提取的 sun.misc 类内部字段
+   已变更（ARRAY_BOOLEAN_BASE_OFFSET 被移除）抛
+   NoSuchFieldError。改自有 shim host/src/sun/misc（反射委托
+   jdk.internal.misc，方法名双时代回退）；host.jar 类在
+   unnamed module，JvmBridge 另加 --add-exports/--add-opens
+   （jdk.internal.reflect/misc、java.lang/util/io/nio 等）。
+   以上修复后 2026-12-19 模拟器 niuhu csp_Douban homeContent
+   出数据：categories=9、items=20、homeMs=2144、missing=[]。
 
 未验证项 3、5 已销（模拟器）；真机仍待冒烟（见上 1、4 与
 minos 17.5）。Nucleus jdk-mobile 预构建（ios-simulator/device

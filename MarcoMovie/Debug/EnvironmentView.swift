@@ -10,15 +10,22 @@ struct EnvironmentView: View {
     @State private var rows: [(String, String)] = []
 
     var body: some View {
-        List {
-            ForEach(Array(rows.enumerated()), id: \.offset) { pair in
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(pair.element.0).font(.caption).foregroundColor(.secondary)
-                    Text(pair.element.1).font(.system(.footnote, design: .monospaced))
+        MMFormPage {
+            MMInfoSection {
+                ForEach(Array(rows.enumerated()), id: \.offset) { pair in
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(pair.element.0)
+                            .font(.system(size: 12.5))
+                            .foregroundColor(MMDesign.textSecondary)
+                        Text(pair.element.1)
+                            .font(.system(size: 13, design: .monospaced))
+                            .textSelection(.enabled)
+                    }
                 }
             }
         }
         .navigationTitle("环境信息")
+        .mmNavigationBar()
         .toolbar {
             Button("刷新并记录") { refresh(logIt: true) }
         }

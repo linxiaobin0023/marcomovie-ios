@@ -54,20 +54,22 @@ final class CspEngine: SourceEngine {
                 itemSource = "homeVideoContent"
             }
         }
-        if result.items.isEmpty, let first = result.categories.first {
+        if result.items.isEmpty, !result.categories.isEmpty {
             // 二级兜底：APP 类 spider 的 homeVideoContent 常回空，
-            // 条目只在 categoryContent 出（2026-12-19 五配置复测
-            // items=0 的 ok 站大头）。取首分类第一页填充推荐区，
-            // 失败静默（配置中心类分类可能不可调）。
-            if let catJSON = try? await invoke(
-                config: config, method: "categoryContent",
-                args: [first.id, "1", false, [String: String]()]),
-               let catItems = try? CspResultParser.parseList(json: catJSON, mediaOnly: true),
-               !catItems.isEmpty {
-                result = (result.categories, catItems)
-                itemSource = "categoryContent"
-                AppLogger.shared.log(
-                    "CSP", "home 首分类兜底 源=\(config.name) 分类=\(first.name) 条目=\(catItems.count)")
+            // 条目只在 categoryContent 出；部分源首分类为配置/公告空 tab，
+            // 顺次试前 3 个分类直到拿到非空条目，失败静默。
+            for cat in result.categories.prefix(3) {
+                if let catJSON = try? await invoke(
+                    config: config, method: "categoryContent",
+                    args: [cat.id, "1", false, [String: String]()]),
+                   let catItems = try? CspResultParser.parseList(json: catJSON, mediaOnly: true),
+                   !catItems.isEmpty {
+                    result = (result.categories, catItems)
+                    itemSource = "categoryContent"
+                    AppLogger.shared.log(
+                        "CSP", "home 分类兜底 源=\(config.name) 分类=\(cat.name) 条目=\(catItems.count)")
+                    break
+                }
             }
         }
         AppLogger.shared.log(
@@ -102,10 +104,18 @@ final class CspEngine: SourceEngine {
             config: config, method: "playerContent",
             args: [episode.flag ?? "", episode.urlHint, [String]()])
         do {
-            return try CspResultParser.parsePlay(json: json, episode: episode)
+            return try CspResultParser.parsePlay(
+                json: json, episode: episode, localProxyPort: runtime.proxyPort())
         } catch let page as PlaySniffNeeded {
-            // parse=1 在 JVM 队列外嗅探（移植 Codex 269c299），弹幕地址回填不丢。
-            return try await resolvePage(page)
+            // parse=1 / jx=1 在 JVM 队列外走订阅 parses 或 WebView 嗅探（移植 Codex 269c299），弹幕地址回填不丢。
+            return try await PlayParseResolver.resolve(page: page, config: config)
+        }
+    }
+
+    func syncCloudCookiesIfStarted(_ payloadJSON: String) {
+        guard runtime.isStarted else { return }
+        CspWorker.enqueue { [runtime] in
+            runtime.syncCloudCookies(payloadJSON)
         }
     }
 
@@ -201,26 +211,23 @@ final class CspEngine: SourceEngine {
         return api
     }
 
-    /// 高危类形态预检隔离（AiNew 家族）：.ips 原生栈实锤其
-    /// homeContent 虚调用解析（merge.y3.m.c bci138）在 Zero
-    /// CompilationPolicy::compile_if_required 内 PAC 解引用崩溃，
-    /// -Xint/-UseCompiler/CompileThreshold/CompileOnly/大栈/
-    /// StackGuard 均无法阻止（崩溃在编译判定内部，非栈深）。
-    /// 同 jar 其余站正常，故按 spider 类族预检：invoke 前直接
-    /// 报错跳过，不再让 App 崩一次才进哨兵黑名单。
+    /// AiNew 家族预检开关：deep-fixes 构造器修复后 2026-12-19
+    /// 五配置复测王二小 30/30、AiNew 站不崩，已默认放行；
+    /// 带 -MMBlockHighRiskCsp 启动参数可恢复隔离（应急开关）。
     static func isHighRiskApi(_ api: String) -> Bool {
         let name = api.hasPrefix("csp_") ? String(api.dropFirst(4)) : api
-        // AiNew/AiPan/AiQw 同族（共用 AiPan1Me 基类与 merge.y3
-        // 解析路径，王二小试跑 16 站全崩实测）。
         return name.hasPrefix("AiNew") || name.hasPrefix("AiPan")
             || name.hasPrefix("AiQw")
             || name.contains(".AiNew") || name.contains(".AiPan")
     }
+    static var allowHighRiskCsp: Bool {
+        !ProcessInfo.processInfo.arguments.contains("-MMBlockHighRiskCsp")
+    }
 
     private func invoke(config: SourceConfig, method: String, args: [Any]) async throws -> String {
-        if Self.isHighRiskApi(config.api) {
+        if Self.isHighRiskApi(config.api), !Self.allowHighRiskCsp {
             throw EngineError.network(
-                "该源为 AiNew 类高危形态（Zero 虚调用解析崩溃），已预检隔离跳过（\(config.api)）")
+                "该源为 AiNew 类高危形态，已预检隔离跳过（\(config.api)）")
         }
         if CspCrashGuard.isBlacklisted(api: config.api) {
             throw EngineError.network("该源上次导致 JVM 崩溃，已隔离跳过（\(config.api)）")
@@ -252,8 +259,7 @@ final class CspEngine: SourceEngine {
         let (convertedJar, manifest) = try await prepareJar(config: config)
         if manifest.needsNative {
             AppLogger.shared.log(
-                "CSP", "jar 含 .so \(manifest.nativeLibraries)，纯 Java 路径先行，"
-                    + "命中 native 方法将明确报错（Phase 3b Unicorn）")
+                "CSP", "jar 含 .so \(manifest.nativeLibraries)，走纯 Java 与内置 native shim 兼容路径")
         }
         // 守卫壳配置 api 带 *Guard 后缀（壳桩类名），真 jar 里类名无后缀
         // （王二小 97 站全量核对：剥 Guard 后全部命中）。

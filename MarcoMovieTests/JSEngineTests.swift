@@ -452,4 +452,71 @@ final class JSEngineTests: XCTestCase {
         XCTAssertEqual(JSScriptCache.scriptURL(for: mjs),
                        "https://example.com/danmaku.mjs?k=abc")
     }
+
+    /// drpy2 官方站形态：home 仅返分类、homeVod 返首页条目，且 detail(vod_url) 要求 String 入参并调 split。
+    func testDrpy2StyleHomeVodAndStringDetail() async throws {
+        let script = """
+        function home(filter) {
+          return JSON.stringify({ class: [{ type_id: 'tv', type_name: '电视剧' }] });
+        }
+        function homeVod() {
+          return JSON.stringify({ list: [
+            { vod_id: 'tv$https://v.qq.com/x/cover/abc.html@@extra', vod_name: '官方剧集' }
+          ]});
+        }
+        function detail(vod_url) {
+          var fyclass = '';
+          if (vod_url.indexOf('$') > -1) {
+            var tmp = vod_url.split('$');
+            fyclass = tmp[0];
+            vod_url = tmp[1];
+          }
+          var detailUrl = vod_url.split('@@')[0];
+          return JSON.stringify({ list: [{
+            vod_id: detailUrl,
+            vod_name: '官方剧集-' + fyclass,
+            vod_play_from: '官方',
+            vod_play_url: '第1集$' + detailUrl
+          }]});
+        }
+        function DRPY() {}
+        function getRule() { return {}; }
+        export default { home, homeVod, detail, DRPY, getRule };
+        """
+        let engine = makeEngine(script: script)
+        let config = makeConfig()
+        let home = try await engine.home(config: config)
+        XCTAssertEqual(home.categories.map(\.name), ["电视剧"])
+        XCTAssertEqual(home.items.count, 1)
+        XCTAssertEqual(home.items[0].title, "官方剧集")
+
+        let detail = try await engine.detail(config: config, itemId: home.items[0].id)
+        XCTAssertEqual(detail.item.title, "官方剧集-tv")
+        XCTAssertEqual(detail.lines.first?.episodes.first?.urlHint,
+                       "https://v.qq.com/x/cover/abc.html")
+    }
+
+    /// 普通 JS spider 未导 DRPY/homeVod 但 detail(id) 直接调字符串方法：首试数组抛 TypeError 后自动切字符串重试。
+    func testPlainSpiderStringDetailFallback() async throws {
+        let script = """
+        module.exports = {
+          home: function() {
+            return JSON.stringify({ class: [], list: [{ vod_id: 'cat$99', vod_name: '回退测试' }] });
+          },
+          detail: function(id) {
+            var parts = id.split('$');
+            return JSON.stringify({ list: [{
+              vod_id: parts[1],
+              vod_name: '分类-' + parts[0],
+              vod_play_from: '默认',
+              vod_play_url: '正片$https://fixture.local/99.m3u8'
+            }]});
+          }
+        };
+        """
+        let engine = makeEngine(script: script)
+        let detail = try await engine.detail(config: makeConfig(), itemId: "cat$99")
+        XCTAssertEqual(detail.item.id, "99")
+        XCTAssertEqual(detail.item.title, "分类-cat")
+    }
 }

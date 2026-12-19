@@ -1,82 +1,58 @@
 import SwiftUI
 
 /// 我的：源管理、设置、调试、日志入口与版本信息。
-/// DebugHomeView 由 Debug 层提供。
+/// 自绘卡片（不用 List：Section header 系统白块与暖灰割裂）。
 struct ProfileView: View {
     @EnvironmentObject private var store: AppStore
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                HStack {
-                    Text("我的")
-                        .font(MMDesign.Typography.largeTitle)
-                        .foregroundColor(MMDesign.textPrimary)
-                    Spacer()
-                }
-                .padding(.horizontal, MMDesign.Space.page)
-                .padding(.top, 8)
-                .padding(.bottom, 4)
-            List {
-                Section {
-                    NavigationLink {
-                        SourceListView()
-                    } label: {
-                        HStack {
-                            Label("源管理", systemImage: "antenna.radiowaves.left.and.right")
-                            Spacer()
-                            Text(store.currentSource?.name ?? "未添加")
-                                .font(Theme.captionFont)
-                                .foregroundColor(Theme.secondaryText)
+                MMRootHeader(title: "我的")
+                MMFormPage {
+                    MMFormSection {
+                        MMNavRow(title: "源管理",
+                                 systemImage: "antenna.radiowaves.left.and.right",
+                                 value: store.currentSource?.name ?? "未添加") {
+                            SourceListView()
+                        }
+                        MMFormDivider(inset: 56)
+                        MMNavRow(title: "网盘与媒体库",
+                                 systemImage: "cloud",
+                                 value: store.cloudAccounts.isEmpty ? "未添加" : "\(store.cloudAccounts.count) 个账号") {
+                            CloudHomeView()
+                        }
+                        MMFormDivider(inset: 56)
+                        MMNavRow(title: "设置", systemImage: "gearshape") {
+                            SettingsView()
                         }
                     }
-                    NavigationLink {
-                        CloudHomeView()
-                    } label: {
-                        HStack {
-                            Label("网盘与媒体库", systemImage: "cloud")
-                            Spacer()
-                            Text(store.cloudAccounts.isEmpty ? "未添加" : "\(store.cloudAccounts.count) 个账号")
-                                .font(Theme.captionFont)
-                                .foregroundColor(Theme.secondaryText)
+                    MMFormSection {
+                        MMNavRow(title: "调试", systemImage: "wrench.and.screwdriver") {
+                            DebugHomeView()
+                        }
+                        MMFormDivider(inset: 56)
+                        MMNavRow(title: "日志", systemImage: "doc.text") {
+                            LogView()
                         }
                     }
-                    NavigationLink {
-                        SettingsView()
-                    } label: {
-                        Label("设置", systemImage: "gearshape")
+                    MMFormSection(title: "关于") {
+                        HStack {
+                            Text("MarcoMovie")
+                            Spacer()
+                            Text(versionText)
+                                .foregroundColor(MMDesign.textSecondary)
+                        }
+                        .mmFormRow()
+                        MMFormDivider(inset: 56)
+                        Text("纯本地运行，不内置任何内容源。")
+                            .font(.system(size: 13))
+                            .foregroundColor(MMDesign.textSecondary)
+                            .mmFormRow()
                     }
-                }
-
-                Section {
-                    NavigationLink {
-                        DebugHomeView()
-                    } label: {
-                        Label("调试", systemImage: "wrench.and.screwdriver")
-                    }
-                    NavigationLink {
-                        LogView()
-                    } label: {
-                        Label("日志", systemImage: "doc.text")
-                    }
-                }
-
-                Section("关于") {
-                    HStack {
-                        Text("MarcoMovie")
-                        Spacer()
-                        Text(versionText)
-                            .foregroundColor(Theme.secondaryText)
-                    }
-                    Text("纯本地运行，不内置任何内容源。")
-                        .font(Theme.captionFont)
-                        .foregroundColor(Theme.secondaryText)
                 }
             }
-            }
-            .navigationTitle("")
-            .navigationBarTitleDisplayMode(.inline)
-            .mmNavigationBar()
+            .navigationBarHidden(true)
             .mmPageBackground()
         }
     }

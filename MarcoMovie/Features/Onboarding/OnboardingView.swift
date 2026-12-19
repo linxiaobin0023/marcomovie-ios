@@ -284,8 +284,10 @@ struct HomeRecommendationsView: View {
     @EnvironmentObject private var store: AppStore
     var onImportTap: () -> Void
 
-    @State private var sections: [RecommendationSection] = []
-    @State private var isLoading = true
+    @State private var sections: [RecommendationSection] = HomeRecommendationsView.cachedSections
+    @State private var isLoading = HomeRecommendationsView.cachedSections.isEmpty
+    /// 进程级缓存：深/浅切换重建视图时不重新拉榜单、不闪空状态。
+    private static var cachedSections: [RecommendationSection] = []
     @State private var searchTitle: String? = nil
     @State private var showImportGuide = false
 
@@ -315,12 +317,18 @@ struct HomeRecommendationsView: View {
             }
         }
         .task {
-            sections = await RecommendationService.fetchSections()
+            if sections.isEmpty {
+                let fetched = await RecommendationService.fetchSections()
+                if !fetched.isEmpty {
+                    sections = fetched
+                    Self.cachedSections = fetched
+                }
+            }
             isLoading = false
         }
         .background(
             NavigationLink(
-                destination: SearchView(initialKeyword: searchTitle ?? ""),
+                destination: SearchView(initialKeyword: searchTitle ?? "", embedded: true),
                 isActive: Binding(get: { searchTitle != nil },
                                   set: { if !$0 { searchTitle = nil } })
             ) { EmptyView() }

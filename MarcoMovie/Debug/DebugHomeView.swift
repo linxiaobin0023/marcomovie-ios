@@ -7,39 +7,22 @@ import SwiftUI
 
 struct DebugHomeView: View {
     var body: some View {
-        List {
-            Section(header: Text("后台与局域网")) {
-                NavigationLink {
-                    KeepAliveView()
-                } label: {
-                    Label("后台保活测试", systemImage: "waveform")
-                }
-                NavigationLink {
-                    DLNAView()
-                } label: {
-                    Label("DLNA 发现测试", systemImage: "tv")
-                }
+        MMFormPage {
+            MMFormSection(title: "后台与局域网") {
+                MMNavRow(title: "后台保活测试", systemImage: "waveform") { KeepAliveView() }
+                MMFormDivider(inset: 56)
+                MMNavRow(title: "DLNA 发现测试", systemImage: "tv") { DLNAView() }
             }
-            Section(header: Text("更新与环境")) {
-                NavigationLink {
-                    UpdateChainView()
-                } label: {
-                    Label("更新链测试", systemImage: "arrow.down.circle")
-                }
-                NavigationLink {
-                    EnvironmentView()
-                } label: {
-                    Label("环境信息", systemImage: "info.circle")
-                }
+            MMFormSection(title: "更新与环境") {
+                MMNavRow(title: "更新链测试", systemImage: "arrow.down.circle") { UpdateChainView() }
+                MMFormDivider(inset: 56)
+                MMNavRow(title: "环境信息", systemImage: "info.circle") { EnvironmentView() }
             }
-            Section(header: Text("日志")) {
-                NavigationLink {
-                    LogView()
-                } label: {
-                    Label("日志", systemImage: "doc.text")
-                }
+            MMFormSection(title: "日志") {
+                MMNavRow(title: "日志", systemImage: "doc.text") { LogView() }
             }
         }
         .navigationTitle("调试")
+        .mmNavigationBar()
     }
 }

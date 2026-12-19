@@ -5,6 +5,8 @@ import java.util.List;
 
 /** android shim：常用子集。 */
 public final class TextUtils {
+    public enum TruncateAt { START, MIDDLE, END, MARQUEE }
+
     private TextUtils() { }
 
     public static boolean isEmpty(CharSequence str) {

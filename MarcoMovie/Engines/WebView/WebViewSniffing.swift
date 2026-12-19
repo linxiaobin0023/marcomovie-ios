@@ -13,8 +13,12 @@ import Foundation
 struct PlaySniffNeeded: Error, LocalizedError {
     var url: String
     var headers: [String: String]
-    /// CSP play 透传的弹幕地址（嗅探后回填 PlayResult，本地 danmaku 透传不丢）。
+    /// CSP / JS play 透传的弹幕地址（嗅探/解析后回填 PlayResult，本地 danmaku 透传不丢）。
     var danmakuURL: String? = nil
+    /// jx=1 信号：官站链接优先交由订阅 parses 解析器处理。
+    var jx: Bool = false
+    /// 播放线路名（匹配 parses[].flags）。
+    var flag: String? = nil
     var errorDescription: String? {
         "播放地址需 WebView 嗅探（parse=1）：\(url)"
     }

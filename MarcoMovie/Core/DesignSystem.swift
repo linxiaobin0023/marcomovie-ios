@@ -15,14 +15,15 @@ enum MMDesign {
 
     // MARK: 色板（深/浅动态，纯黑白灰）
 
-    static let bgCanvas = dynamic(dark: 0x0B0B0C, light: 0xF7F7F5)
-    static let bgCard = dynamic(dark: 0x1B1B1D, light: 0xFFFFFF)
-    static let bgSheet = dynamic(dark: 0x1B1B1D, light: 0xFFFFFF)
-    static let bgSubtle = dynamic(dark: 0x262628, light: 0xEFEFED)
-    static let bgPressed = dynamic(dark: 0x2E2E30, light: 0xE8E8E6)
+    // 浅色对齐 Muse 暖灰：底 #F5F3F0，卡/控件浅暖灰玻璃层，不用纯白。
+    static let bgCanvas = dynamic(dark: 0x0B0B0C, light: 0xF5F3F0)
+    static let bgCard = dynamic(dark: 0x1B1B1D, light: 0xFBF9F6)
+    static let bgSheet = dynamic(dark: 0x1B1B1D, light: 0xFAF8F5)
+    static let bgSubtle = dynamic(dark: 0x262628, light: 0xECE8E1)
+    static let bgPressed = dynamic(dark: 0x2E2E30, light: 0xE2DDD4)
     static let textPrimary = dynamic(dark: 0xF5F5F4, light: 0x141414)
     static let textSecondary = dynamic(dark: 0xC9C9CC, light: 0x55555A)
-    static let textTertiary = dynamic(dark: 0x8E8E93, light: 0x9A9AA0)
+    static let textTertiary = dynamic(dark: 0x8E8E93, light: 0x76767E)
     static let hairline = Color(uiColor: UIColor { trait in
         trait.userInterfaceStyle == .dark
             ? UIColor.white.withAlphaComponent(0.10)
@@ -95,7 +96,7 @@ enum MMDesign {
     /// 大片黑底、标题错位的问题；RootView onAppear 调用覆盖旧配置。
     static func configureNavigationBar() {
         let bg = UIColor { trait in
-            UIColor(hex: trait.userInterfaceStyle == .dark ? 0x0B0B0C : 0xF7F7F5)
+            UIColor(hex: trait.userInterfaceStyle == .dark ? 0x0B0B0C : 0xF5F3F0)
         }
         let fg = UIColor { trait in
             UIColor(hex: trait.userInterfaceStyle == .dark ? 0xF5F5F4 : 0x141414)
@@ -186,7 +187,7 @@ struct MMGlassModifier: ViewModifier {
 
     func body(content: Content) -> some View {
         if #available(iOS 26.0, *) {
-            content.glassEffect(.regular, in: RoundedRectangle(cornerRadius: radius))
+            content.glassEffect(.regular, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
         } else {
             content
                 .background(.ultraThinMaterial)
@@ -194,13 +195,13 @@ struct MMGlassModifier: ViewModifier {
                     LinearGradient(
                         colors: effectiveDark
                             ? [.white.opacity(0.14), .white.opacity(0.05), .white.opacity(0.09)]
-                            : [.white.opacity(0.55), .white.opacity(0.28), .white.opacity(0.40)],
+                            : [Color(hex: 0xFBF9F6).opacity(0.72), Color(hex: 0xF1EDE6).opacity(0.55), Color(hex: 0xFAF8F5).opacity(0.62)],
                         startPoint: .topLeading, endPoint: .bottomTrailing)
                 )
-                .clipShape(RoundedRectangle(cornerRadius: radius))
+                .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
                 .overlay(
-                    RoundedRectangle(cornerRadius: radius)
-                        .stroke(effectiveDark ? Color.white.opacity(0.26) : Color.white.opacity(0.8),
+                    RoundedRectangle(cornerRadius: radius, style: .continuous)
+                        .stroke(effectiveDark ? Color.white.opacity(0.26) : Color.black.opacity(0.06),
                                 lineWidth: 0.5)
                 )
                 .shadow(color: .black.opacity(effectiveDark ? 0.35 : 0.10), radius: 18, x: 0, y: 10)
@@ -227,7 +228,7 @@ extension View {
     /// 实心卡片（bgCard + 大圆角 + 柔影，无描边噪音）。
     func mmCard(radius: CGFloat = MMDesign.Radius.card) -> some View {
         background(MMDesign.bgCard)
-            .clipShape(RoundedRectangle(cornerRadius: radius))
+            .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
             .shadow(color: .black.opacity(0.07), radius: 20, x: 0, y: 10)
             .shadow(color: .black.opacity(0.04), radius: 4, x: 0, y: 2)
     }
@@ -237,7 +238,7 @@ struct MMNavigationBarModifier: ViewModifier {
     @Environment(\.colorScheme) private var colorScheme
     func body(content: Content) -> some View {
         content
-            .navigationBarTitleDisplayMode(.large)
+            .navigationBarTitleDisplayMode(.inline)
             .toolbarBackground(MMDesign.bgCanvas, for: .navigationBar)
             .toolbarBackground(.visible, for: .navigationBar)
             .toolbarColorScheme(colorScheme == .dark ? .dark : .light, for: .navigationBar)
@@ -259,7 +260,46 @@ extension MMDesign {
         /// 全局统一弹性曲线：Tab/指示块/抽屉/淡入共用。
         static let spring = Animation.spring(response: 0.38, dampingFraction: 0.82)
         static let snappy = Animation.spring(response: 0.30, dampingFraction: 0.85)
+        /// 右侧抽屉滑入/滑出：稍长行程、落点不弹过头。
+        static let drawer = Animation.spring(response: 0.44, dampingFraction: 0.86)
+        /// 全屏进/退方向旋转：与系统几何旋转同节奏的布局过渡。
+        static let rotation = Animation.spring(response: 0.52, dampingFraction: 0.88)
         static let fade = Animation.easeInOut(duration: 0.28)
+
+        /// Reduce Motion 时一律降级为短淡入淡出（UIKit 侧同判）。
+        static var reduceMotion: Bool { UIAccessibility.isReduceMotionEnabled }
+        static func resolved(_ animation: Animation) -> Animation {
+            reduceMotion ? .easeInOut(duration: 0.18) : animation
+        }
+    }
+}
+
+/// 统一动画入口：自动尊重 Reduce Motion，避免各处裸 withAnimation 漏判。
+func withMMAnimation(_ animation: Animation = MMDesign.Motion.spring,
+                     _ body: () -> Void) {
+    withAnimation(MMDesign.Motion.resolved(animation), body)
+}
+
+extension AnyTransition {
+    /// 右侧抽屉：从右滑入/向右滑出 + 淡入（选集/设置面板共用）。
+    static var mmDrawer: AnyTransition {
+        .move(edge: .trailing).combined(with: .opacity)
+    }
+    /// 空/加载/内容状态切换：淡入 + 轻微上浮缩放。
+    static var mmStateSwap: AnyTransition {
+        .opacity.combined(with: .scale(scale: 0.985)).combined(with: .offset(y: 6))
+    }
+    /// 浮层/toast：自下轻浮现。
+    static var mmFloatUp: AnyTransition {
+        .opacity.combined(with: .offset(y: 12))
+    }
+}
+
+extension View {
+    /// 值变化动画（统一曲线 + Reduce Motion 降级）。
+    func mmAnimation<V: Equatable>(_ animation: Animation = MMDesign.Motion.spring,
+                                   value: V) -> some View {
+        self.animation(MMDesign.Motion.resolved(animation), value: value)
     }
 }
 
@@ -324,6 +364,7 @@ struct MMChip: View {
                 .modifier(ChipGlass(isSelected: isSelected))
         }
         .buttonStyle(MMPressStyle())
+        .mmAnimation(MMDesign.Motion.snappy, value: isSelected)
     }
 
     private struct ChipGlass: ViewModifier {
@@ -392,4 +433,30 @@ struct MMSkeletonGrid: View {
         }
         .padding(.horizontal, MMDesign.Space.page)
     }
+}
+
+
+/// 五个根 Tab 统一自绘页眉：系统导航栏全部隐藏，避免
+/// hidden/large/inline 三种形态切换时高度变化造成抖动。
+/// 页眉高度恒定 52（标题 28pt + 上下留白），五页完全一致。
+struct MMRootHeader<Trailing: View>: View {
+    let title: String
+    @ViewBuilder var trailing: () -> Trailing
+    var body: some View {
+        HStack(alignment: .center) {
+            Text(title)
+                .font(MMDesign.Typography.largeTitle)
+                .tracking(-0.6)
+                .foregroundColor(MMDesign.textPrimary)
+                .lineLimit(1)
+            Spacer(minLength: 0)
+            trailing()
+        }
+        .padding(.horizontal, MMDesign.Space.page)
+        .frame(height: 52)
+    }
+}
+
+extension MMRootHeader where Trailing == EmptyView {
+    init(title: String) { self.init(title: title) { EmptyView() } }
 }

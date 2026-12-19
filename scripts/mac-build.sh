@@ -67,6 +67,15 @@ xcodegen --version || { echo "xcodegen unavailable"; exit 1; }
 MM_SIM_TESTS=$MM_SIM_TESTS MM_SERIAL=${MM_SERIAL:-1} MM_CONFIG_ONLY=${MM_CONFIG_ONLY:-} MM_CONFIG_SITE=${MM_CONFIG_SITE:-} MM_SKIP_CSPTEST=${MM_SKIP_CSPTEST:-} bash scripts/ci-build.sh 2>&1 | tee build.log
 rc=${PIPESTATUS[0]}
 ls -lh MarcoMovie.ipa 2>/dev/null
+# 局域网共享目录：手机同 Wi-Fi 下载 http://<Mac局域网IP>:8899/MarcoMovie.ipa
+# (launchd com.marcomovie.ipa-share 开机自启，指向 ~/MarcoMovie-IPA)
+if [ $rc -eq 0 ] && [ -f MarcoMovie.ipa ]; then
+  mkdir -p ~/MarcoMovie-IPA
+  cp -f MarcoMovie.ipa ~/MarcoMovie-IPA/MarcoMovie.ipa
+  cp -f MarcoMovie.ipa ~/MarcoMovie-IPA/MarcoMovie-$(date +%Y%m%d-%H%M).ipa
+  echo "IPA shared: ~/MarcoMovie-IPA/MarcoMovie.ipa"
+  ls -lh ~/MarcoMovie-IPA/MarcoMovie.ipa
+fi
 exit $rc
 REMOTE
 BUILD_RC=${PIPESTATUS[0]}
@@ -84,7 +93,7 @@ if [ "$PULL_IPA" = "1" ]; then
   rsync -az --progress -e "$SSH_WRAPPER" "$MAC_USER@$MAC_HOST:$REMOTE_DIR/MarcoMovie.ipa" build/MarcoMovie.ipa \
     && ls -lh build/MarcoMovie.ipa || echo "IPA pull failed (build rc=$BUILD_RC)"
 else
-  echo "IPA 留在 Mac: ~/$REMOTE_DIR/MarcoMovie.ipa（需要拉回加 --pull-ipa）"
+  echo "IPA 留在 Mac 局域网共享目录: ~/MarcoMovie-IPA/MarcoMovie.ipa（手机同 Wi-Fi: http://192.168.5.145:8899/MarcoMovie.ipa；需要拉回 VM 加 --pull-ipa）"
 fi
 echo "[TIMING] total=$(( $(date +%s) - T0 ))s"
 exit $BUILD_RC
