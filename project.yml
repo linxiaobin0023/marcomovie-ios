@@ -32,8 +32,11 @@ targets:
       # 否则 XcodeGen 解析失败（AVFoundation 本就由播放器使用）。
       - sdk: AVFoundation.framework
       # BEGIN PYTHON ENGINE（scripts/ci-build.sh 拉取失败时整块剥离降级）
+      # 仅 embed 不静态 link：运行时首次使用 Python 源时经 dlopen(RTLD_GLOBAL) 懒加载，
+      # 冷启动零 dyld 映射开销（LiveContainer 启动明显减负）。
       - framework: Vendor/Python.xcframework
         embed: true
+        link: false
       # END PYTHON ENGINE
       # BEGIN MPV ENGINE
       - package: MPVKit
@@ -56,9 +59,26 @@ targets:
       - sdk: libz.tbd
       # END CSP JVM
     postBuildScripts:
-      # 常驻占位：PYTHON/CSP 两块同时剥离时 postBuildScripts 仍为非空数组。
+      # 常驻项：Release 模式下剥离主二进制与嵌入动态库的本地调试符号（保留全局 Java_* JNI 符号）
       - name: MarcoMovie postbuild
-        script: 'echo "MarcoMovie postbuild"'
+        script: |
+          echo "MarcoMovie postbuild ($CONFIGURATION)"
+          if [ "$CONFIGURATION" = "Release" ]; then
+            SIGN_ID="${EXPANDED_CODE_SIGN_IDENTITY:--}"
+            BIN="$TARGET_BUILD_DIR/$EXECUTABLE_PATH"
+            if [ -f "$BIN" ]; then
+              strip -x "$BIN" 2>/dev/null || true
+            fi
+            for fw in Python LibTorrent OpenSSL; do
+              FW_DIR="$CODESIGNING_FOLDER_PATH/Frameworks/${fw}.framework"
+              FW_BIN="$FW_DIR/${fw}"
+              if [ -f "$FW_BIN" ]; then
+                chmod u+w "$FW_BIN" 2>/dev/null || true
+                strip -x "$FW_BIN" 2>/dev/null || true
+                /usr/bin/codesign --force --sign "$SIGN_ID" -o runtime --timestamp=none "$FW_DIR" 2>/dev/null || true
+              fi
+            done
+          fi
       # BEGIN PYTHON ENGINE
       - name: Install Python stdlib
         script: '/bin/bash "$SRCROOT/scripts/python-xcode-postbuild.sh"'
@@ -82,7 +102,6 @@ targets:
         MARKETING_VERSION: "0.1.0"
         CURRENT_PROJECT_VERSION: "1"
         IPHONEOS_DEPLOYMENT_TARGET: "16.0"
-        ENABLE_TESTABILITY: YES
         # Python/CSP 的 postBuild 脚本都要读 Vendor 并写 bundle，常驻关闭沙盒；
         # FRAMEWORK_SEARCH_PATHS 同理两块共用，放常驻区避免重复键。
         ENABLE_USER_SCRIPT_SANDBOXING: NO
@@ -128,6 +147,21 @@ targets:
           - "$(inherited)"
           - "@executable_path/Frameworks"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_OPTIMIZATION: space
+        DEAD_CODE_STRIPPING: YES
+      configs:
+        Debug:
+          ENABLE_TESTABILITY: YES
+        Release:
+          ENABLE_TESTABILITY: NO
+          DEPLOYMENT_POSTPROCESSING: YES
+          STRIP_INSTALLED_PRODUCT: YES
+          # non-global (strip -x)：剥离 23 万+ 本地符号（立减 ~19MB），同时保留 OpenJDK Zero 必需的 480 个全局 Java_* JNI 符号
+          STRIP_STYLE: non-global
+          STRIP_SWIFT_SYMBOLS: YES
+          SWIFT_OPTIMIZATION_LEVEL: "-Osize"
+          GCC_OPTIMIZATION_LEVEL: "z"
+          DEBUG_INFORMATION_FORMAT: dwarf-with-dsym
   # 单元测试 target：仅供本地 Xcode 运行，CI 不跑测试。
   MarcoMovieTests:
     type: bundle.unit-test

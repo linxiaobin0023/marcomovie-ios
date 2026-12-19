@@ -55,8 +55,9 @@ fi
 rm -rf "$DEST/java.home" "$DEST/lib"
 mkdir -p "$DEST/lib/lib"
 cp "$SRC_BUNDLE/lib/modules" "$DEST/lib/lib/modules"
-cp -al "$DEST/lib/lib/modules" "$DEST/lib/modules" 2>/dev/null \
-  || cp "$SRC_BUNDLE/lib/modules" "$DEST/lib/modules"
+# 用相对软链代替硬链接：zip/IPA 不支持硬链接，硬链接会让 30MB 的 modules 被打包两份白占 9.3MB IPA。
+# 配合 ci-build.sh 的 `cp -a` 与 `zip -y`，IPA 与安装后的 APFS 均仅存一份实体文件。
+ln -sf "lib/modules" "$DEST/lib/modules"
 [ -f "$SRC_BUNDLE/release" ] && cp "$SRC_BUNDLE/release" "$DEST/release"
 cp "$HOST_JAR" "$DEST/host.jar"
 for f in tzdb.dat cacerts; do

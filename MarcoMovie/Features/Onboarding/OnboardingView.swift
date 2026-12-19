@@ -79,7 +79,12 @@ struct OnboardingView: View {
             .padding(.horizontal, MMDesign.Space.page)
         }
         .mmPageBackground()
-        .onAppear { detectClipboard() }
+        .onAppear {
+            // 延后到首帧渲染后再读系统剪贴板，避免冷启动首帧阻塞在 UIPasteboard IPC。
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                detectClipboard()
+            }
+        }
         .sheet(isPresented: $showPasteImport) {
             SubscriptionImportView(initialURL: clipboardURL ?? "",
                                    onImported: { finish() })

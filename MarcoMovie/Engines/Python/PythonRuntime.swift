@@ -1,6 +1,64 @@
 #if MM_PYTHON_ENGINE
+import Darwin
 import Foundation
-import Python
+
+/// 运行时 dlopen 懒加载 Python.framework：
+/// 避免冷启动 dyld/LiveContainer 提前映射 4.4MB Python 动态库，仅在首次调用 Python 源时加载。
+private enum DynamicPythonBridge {
+    typealias PyInitializeFn = @convention(c) () -> Void
+    typealias PyIsInitializedFn = @convention(c) () -> Int32
+    typealias PyRunSimpleStringFn = @convention(c) (UnsafePointer<CChar>) -> Int32
+
+    private static var loaded = false
+    private static var handle: UnsafeMutableRawPointer?
+    private static var fnInitialize: PyInitializeFn?
+    private static var fnIsInitialized: PyIsInitializedFn?
+    private static var fnRunSimpleString: PyRunSimpleStringFn?
+
+    static func ensureLoaded() throws {
+        if loaded { return }
+        let candidates: [String] = [
+            Bundle.main.privateFrameworksPath.map { $0 + "/Python.framework/Python" },
+            "@rpath/Python.framework/Python"
+        ].compactMap { $0 }
+
+        var opened: UnsafeMutableRawPointer?
+        var lastErr = "unknown"
+        for path in candidates {
+            // RTLD_GLOBAL 必须开启，以便 _ssl/_json 等 Python C 扩展模块解析 Py* 符号。
+            if let h = dlopen(path, RTLD_NOW | RTLD_GLOBAL) {
+                opened = h
+                break
+            }
+            if let errPtr = dlerror() {
+                lastErr = String(cString: errPtr)
+            }
+        }
+        guard let h = opened else {
+            throw EngineError.notImplemented(
+                kind: .python,
+                integrationPath: "dlopen Python.framework 失败：\(lastErr)")
+        }
+        guard let pInit = dlsym(h, "Py_Initialize"),
+              let pIsInit = dlsym(h, "Py_IsInitialized"),
+              let pRun = dlsym(h, "PyRun_SimpleString") else {
+            throw EngineError.notImplemented(
+                kind: .python,
+                integrationPath: "Python.framework 缺少核心 C API 符号")
+        }
+        handle = h
+        fnInitialize = unsafeBitCast(pInit, to: PyInitializeFn.self)
+        fnIsInitialized = unsafeBitCast(pIsInit, to: PyIsInitializedFn.self)
+        fnRunSimpleString = unsafeBitCast(pRun, to: PyRunSimpleStringFn.self)
+        loaded = true
+    }
+
+    static func initialize() { fnInitialize?() }
+    static func isInitialized() -> Int32 { fnIsInitialized?() ?? 0 }
+    static func runSimpleString(_ code: String) -> Int32 {
+        code.withCString { fnRunSimpleString?($0) ?? -1 }
+    }
+}
 
 /// CPython 运行时（BeeWare Python-Apple-support 3.11-b15，Python 3.11.18）。
 ///
@@ -63,7 +121,7 @@ final class PythonRuntime {
                     do {
                         try self.ensureInitialized()
                         let driver = "_mm_run('\(payloadB64)', '\(outPath)')\n"
-                        let rc = driver.withCString { PyRun_SimpleString($0) }
+                        let rc = DynamicPythonBridge.runSimpleString(driver)
                         guard rc == 0, let data = FileManager.default.contents(atPath: outPath),
                               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                             throw EngineError.parse("Python 运行时无返回 method=\(method) rc=\(rc)")
@@ -99,10 +157,12 @@ final class PythonRuntime {
         if let initError { throw EngineError.notImplemented(kind: .python, integrationPath: initError) }
         let resourcePath = Bundle.main.resourcePath ?? ""
         let pythonHome = resourcePath + "/python"
-        guard FileManager.default.fileExists(atPath: pythonHome + "/lib/python3.11") else {
+        guard FileManager.default.fileExists(atPath: pythonHome + "/lib/python3.11")
+                || FileManager.default.fileExists(atPath: pythonHome + "/lib/python311.zip") else {
             initError = "bundle 内缺 Python 标准库（postbuild 未执行）"
             throw EngineError.notImplemented(kind: .python, integrationPath: initError!)
         }
+        try DynamicPythonBridge.ensureLoaded()
         setenv("PYTHONHOME", pythonHome, 1)
         setenv("PYTHONPATH", pythonHome + "/lib/python3.11/site-packages", 1)
         // 把 .pyc 缓存写到可写的 Caches 目录，加速冷启动模块导入（bundle 保持只读）。
@@ -114,13 +174,13 @@ final class PythonRuntime {
         } else {
             setenv("PYTHONDONTWRITEBYTECODE", "1", 1)
         }
-        Py_Initialize()
-        guard Py_IsInitialized() != 0 else {
+        DynamicPythonBridge.initialize()
+        guard DynamicPythonBridge.isInitialized() != 0 else {
             initError = "Py_Initialize 失败"
             throw EngineError.notImplemented(kind: .python, integrationPath: initError!)
         }
         // bootstrap 只在解释器初始化时执行一次，保证 _mm_registry 与连接池跨调用持久复用！
-        let rc = Self.bootstrap.withCString { PyRun_SimpleString($0) }
+        let rc = DynamicPythonBridge.runSimpleString(Self.bootstrap)
         guard rc == 0 else {
             initError = "Python 宿主 bootstrap 初始化失败 rc=\(rc)"
             throw EngineError.parse(initError!)

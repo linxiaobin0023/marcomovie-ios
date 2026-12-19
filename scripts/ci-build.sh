@@ -250,9 +250,9 @@ echo "App: $APP_PATH"
 test -n "$APP_PATH"
 rm -rf build/Payload MarcoMovie.ipa
 mkdir -p build/Payload
-cp -R "$APP_PATH" build/Payload/
-# -1 快速压缩：IPA 略大但打包明显更快，artifact 上传差可忽略
-(cd build && zip -qr -1 ../MarcoMovie.ipa Payload)
+cp -a "$APP_PATH" build/Payload/
+# -y 保留相对软链（避免 lib/modules 被解引用打两份），-9 最大压缩显著缩小 IPA 体积
+(cd build && zip -qry -9 ../MarcoMovie.ipa Payload)
 ls -lh MarcoMovie.ipa
 
 # ---------- 模拟器冒烟 + 单测 + 配置自测 ----------

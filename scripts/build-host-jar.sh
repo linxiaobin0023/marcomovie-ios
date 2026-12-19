@@ -51,9 +51,6 @@ com/google/code/gson/gson/2.8.9/gson-2.8.9.jar
 org/jsoup/jsoup/1.18.1/jsoup-1.18.1.jar
 org/ow2/asm/asm/9.7.1/asm-9.7.1.jar
 org/ow2/asm/asm-tree/9.7.1/asm-tree-9.7.1.jar
-org/ow2/asm/asm-commons/9.7.1/asm-commons-9.7.1.jar
-org/ow2/asm/asm-analysis/9.7.1/asm-analysis-9.7.1.jar
-org/ow2/asm/asm-util/9.7.1/asm-util-9.7.1.jar
 "
 for path in $MAVEN_DEPS; do
   file="$DEPS_DIR/$(basename "$path")"
@@ -62,9 +59,8 @@ for path in $MAVEN_DEPS; do
     curl -fsSL -o "$file" "$MAVEN/$path"
   fi
 done
-# dex2jar 2.4 不在 Maven Central，从 GitHub release zip 取核心 jar
-# （排除 dx/icu4j/antlr/smali 等转换管线不需要的大件）
-DEX_JARS="dex-tools-v2.4.jar dex-translator-v2.4.jar dex-reader-v2.4.jar dex-reader-api-v2.4.jar dex-ir-v2.4.jar dex-writer-v2.4.jar d2j-base-cmd-v2.4.jar"
+# dex2jar 2.4 只保留内存转译实际用到的 4 个核心 jar（剔除未引用的 dex-tools/dex-writer/d2j-base-cmd）
+DEX_JARS="dex-translator-v2.4.jar dex-reader-v2.4.jar dex-reader-api-v2.4.jar dex-ir-v2.4.jar"
 NEED_DEX=0
 for j in $DEX_JARS; do [ -s "$DEPS_DIR/$j" ] || NEED_DEX=1; done
 if [ "$NEED_DEX" = "1" ]; then
@@ -189,7 +185,18 @@ cp "$JDK_DIR/lib/tzdb.dat" build/tzdb.dat
 cp "$JDK_DIR/lib/security/cacerts" build/cacerts
 echo "HOSTJAR staged build/tzdb.dat build/cacerts"
 
-"$JAR_TOOL" cf "$OUT" -C "$WORK/classes" .
+# 使用 deflate-9 最高压缩打包 host.jar，比默认 jar cf 更紧凑
+python3 - "$WORK/classes" "$OUT" <<'PYEOF3'
+import os, sys, zipfile
+root_dir, out_jar = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(out_jar, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+    for cur, dirs, files in os.walk(root_dir):
+        dirs.sort()
+        for fn in sorted(files):
+            full = os.path.join(cur, fn)
+            rel = os.path.relpath(full, root_dir)
+            zf.write(full, rel)
+PYEOF3
 # java.util.logging shim 必须在 host.jar 内（JvmBridge DefineClass 载体）
 LOGGING_CLASSES=$("$JAR_TOOL" tf "$OUT" | grep -c '^java/util/logging/.*\.class$' || true)
 if [ "$LOGGING_CLASSES" -lt 10 ]; then

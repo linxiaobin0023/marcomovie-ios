@@ -44,6 +44,10 @@ struct RootView: View {
             if let mode = ScreenshotMode.requested {
                 // 截图验证直达根视图（cover 呈现会下沉/与引导 cover 竞争）。
                 ScreenshotModeView(mode: mode).environmentObject(store)
+            } else if showOnboarding {
+                // 首次启动直接渲染引导页，不再在底层同步构建 TabView + HomeView 双套视图树。
+                OnboardingView { onboardingDismissed = true }
+                    .environmentObject(store)
             } else if #available(iOS 26.0, *) {
                 officialTabView
             } else {
@@ -51,12 +55,6 @@ struct RootView: View {
             }
         }
         .background(MMDesign.bgCanvas.ignoresSafeArea())
-        .fullScreenCover(isPresented: Binding(
-            get: { showOnboarding },
-            set: { if !$0 { onboardingDismissed = true } })) {
-            OnboardingView { onboardingDismissed = true }
-                .environmentObject(store)
-        }
     }
 
     /// iOS 26+ 官方 Liquid Glass TabBar：系统悬浮玻璃胶囊、选中透镜

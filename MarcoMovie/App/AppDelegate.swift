@@ -11,9 +11,11 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         ConfigTestRunner.startIfRequested()
         // CSP JVM 自测：仅启动参数带 -MMCspTest 时动作。
         CspTestRunner.startIfRequested()
-        // BT 任务恢复延后到首帧渲染后，避免冷启动主线程初始化 libtorrent Session。
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-            TorrentManager.shared.restoreOnLaunch()
+        // 仅当存在历史 BT 任务时才在首帧后初始化 libtorrent Session；无 BT 任务冷启零触碰。
+        if AppStore.shared.downloads.contains(where: \.isTorrent) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                TorrentManager.shared.restoreOnLaunch()
+            }
         }
         return true
     }

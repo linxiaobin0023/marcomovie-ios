@@ -376,4 +376,49 @@ final class PerformanceOptimizationTests: XCTestCase {
             print("[BENCH] Zero JVM LazyDex \(item.name): cold=\(String(format: "%.0f", coldMs))ms warm=\(String(format: "%.0f", warmMs))ms")
         }
     }
+
+    // MARK: - Python dlopen 懒加载 + python311.zip 裁剪完整性验证
+
+    func testPythonLazyDlopenAndTrimmedZipStdlibImports() async throws {
+        let script = """
+        import json, ssl, hashlib, sqlite3, urllib.parse, base64, re, encodings
+        import requests, bs4, certifi, charset_normalizer, idna, pyaes
+        from base.spider import Spider
+
+        class Spider(Spider):
+            def init(self, extend=""): pass
+            def homeContent(self, filter):
+                ca_exists = bool(certifi.where())
+                soup = bs4.BeautifulSoup("<div><b>BingTV</b></div>", "html.parser")
+                return {
+                    "class": [{"type_id": "1", "type_name": soup.b.text}],
+                    "list": [{"vod_id": "py1", "vod_name": "CA:" + str(ca_exists) + ":" + hashlib.md5(b"ok").hexdigest()[:6]}]
+                }
+        """
+        let tmpScript = FileManager.default.temporaryDirectory
+            .appendingPathComponent("py-trim-\(UUID().uuidString).py")
+        try Data(script.utf8).write(to: tmpScript)
+        defer { try? FileManager.default.removeItem(at: tmpScript) }
+
+        let t0 = CFAbsoluteTimeGetCurrent()
+        let raw: String
+        do {
+            raw = try await PythonRuntime.shared.call(
+                key: "perf-py-trim",
+                scriptPath: tmpScript.path,
+                ext: "",
+                method: "home",
+                args: [true],
+                timeout: 20
+            )
+        } catch EngineError.notImplemented {
+            return
+        }
+        let elapsedMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+        let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any])
+        let list = try XCTUnwrap(obj["list"] as? [[String: Any]])
+        let name = list.first?["vod_name"] as? String ?? ""
+        XCTAssertTrue(name.hasPrefix("CA:True:"), "Python 裁剪版标准库/certifi 异常：\(name)")
+        print("[BENCH] Python dlopen + python311.zip + requests/bs4/ssl/certifi = \(String(format: "%.1f", elapsedMs))ms")
+    }
 }
