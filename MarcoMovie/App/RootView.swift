@@ -12,6 +12,14 @@ struct RootView: View {
            let n = Int(args[i + 1]), (0...4).contains(n) { return n }
         return 0
     }()
+    /// 已激活过的 Tab 集合：冷启动仅构建当前选中 Tab（默认首页），避免 TabView 首帧同步实例化
+    /// DownloadsView（拉起后台 URLSession / TorrentManager）与其余 3 个非首屏 Tab。
+    @State private var activatedTabs: Set<Int> = {
+        let args = ProcessInfo.processInfo.arguments
+        if let i = args.firstIndex(of: "-MMTab"), i + 1 < args.count,
+           let n = Int(args[i + 1]), (0...4).contains(n) { return [n] }
+        return [0]
+    }()
     @State private var onboardingDismissed = false
     /// 底栏拖动中的玻璃块位移（pt），松手吸附到最近 Tab。
     @State private var dockDragOffset: CGFloat = 0
@@ -65,34 +73,50 @@ struct RootView: View {
     @available(iOS 26.0, *)
     private var officialTabView: some View {
         TabView(selection: $selection) {
-            Tab(value: 0) { HomeView() } label: {
+            Tab(value: 0) {
+                if activatedTabs.contains(0) { HomeView() } else { Color.clear }
+            } label: {
                 Image(systemName: "house.fill").accessibilityLabel("首页")
             }
-            Tab(value: 1) { SearchView() } label: {
+            Tab(value: 1) {
+                if activatedTabs.contains(1) { SearchView() } else { Color.clear }
+            } label: {
                 Image(systemName: "magnifyingglass").accessibilityLabel("搜索")
             }
-            Tab(value: 2) { FavoritesView() } label: {
+            Tab(value: 2) {
+                if activatedTabs.contains(2) { FavoritesView() } else { Color.clear }
+            } label: {
                 Image(systemName: "heart.fill").accessibilityLabel("收藏")
             }
-            Tab(value: 3) { DownloadsView() } label: {
+            Tab(value: 3) {
+                if activatedTabs.contains(3) { DownloadsView() } else { Color.clear }
+            } label: {
                 Image(systemName: "arrow.down").accessibilityLabel("下载")
             }
-            Tab(value: 4) { ProfileView() } label: {
+            Tab(value: 4) {
+                if activatedTabs.contains(4) { ProfileView() } else { Color.clear }
+            } label: {
                 Image(systemName: "person.fill").accessibilityLabel("我的")
             }
         }
         .tint(MMDesign.textPrimary)
         .tabBarMinimizeBehavior(.never)
+        .onChange(of: selection) { newTab in
+            activatedTabs.insert(newTab)
+        }
     }
 
     /// iOS 16–25 回退：系统 TabView 隐藏 TabBar + 自绘玻璃 dock。
     private var legacyTabView: some View {
         TabView(selection: $selection) {
-            tabPage(0) { HomeView() }
-            tabPage(1) { SearchView() }
-            tabPage(2) { FavoritesView() }
-            tabPage(3) { DownloadsView() }
-            tabPage(4) { ProfileView() }
+            tabPage(0) { if activatedTabs.contains(0) { HomeView() } else { Color.clear } }
+            tabPage(1) { if activatedTabs.contains(1) { SearchView() } else { Color.clear } }
+            tabPage(2) { if activatedTabs.contains(2) { FavoritesView() } else { Color.clear } }
+            tabPage(3) { if activatedTabs.contains(3) { DownloadsView() } else { Color.clear } }
+            tabPage(4) { if activatedTabs.contains(4) { ProfileView() } else { Color.clear } }
+        }
+        .onChange(of: selection) { newTab in
+            activatedTabs.insert(newTab)
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             dock

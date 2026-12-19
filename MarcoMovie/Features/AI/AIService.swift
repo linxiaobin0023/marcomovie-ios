@@ -54,7 +54,13 @@ enum AIError: LocalizedError {
 
 enum AIService {
 
-    static var isEnabled: Bool { AIConfig.current.isReady }
+    /// 冷启动判断是否显示 AI 入口：不触发 Keychain 解密，纯内存字段判断。
+    static var isEnabled: Bool {
+        let s = AppStore.shared.settings
+        return !s.aiModel.trimmingCharacters(in: .whitespaces).isEmpty
+            && s.hasAIAPIKey
+            && endpointURL(baseURL: s.aiBaseURL) != nil
+    }
 
     /// base 归一化：去尾斜杠；用户填了完整 /chat/completions 也不重复拼。
     static func endpointURL(baseURL: String) -> URL? {

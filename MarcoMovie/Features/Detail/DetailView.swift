@@ -179,6 +179,10 @@ struct DetailView: View {
         .mmAnimation(MMDesign.Motion.spring, value: inline == nil)
         .mmAnimation(MMDesign.Motion.fade, value: isLoading)
         .task {
+            // 详情页后台静默预热 MPVRuntime.framework，首播时直接命中已映射库（零感知延迟）。
+            if store.settings.preferMPVPlayer {
+                MPVPlayerEngine.prewarmRuntimeAsync()
+            }
             // 详情加载与 TMDB 查询完全并行，互不阻塞。
             async let tmdbFetch = fetchTMDB()
             await loadDetail()

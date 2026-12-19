@@ -169,7 +169,13 @@ struct HomeView: View {
                 restoreCache()
                 await reload()
             }
-            .onAppear { detectClipboard() }
+            .onAppear {
+                // 延迟到首帧之后再查剪贴板，避免冷启动主线程同步 UIPasteboard IPC。
+                guard store.currentSource == nil else { return }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                    detectClipboard()
+                }
+            }
             .sheet(isPresented: $showAIRecommend) {
                 AIRecommendView().environmentObject(store)
             }

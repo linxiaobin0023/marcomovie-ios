@@ -11,6 +11,9 @@ enum SecretVault {
     private static let keychainAccount = "aes256gcm"
     private static let lock = NSLock()
     private static var cipherCache: [String: String] = [:]
+    private static var plainCache: [String: String] = [:]
+    /// 仅供单测/诊断观测：统计实际发生的 AES 解密次数（验证冷启动解码零解密/零 Keychain IPC）。
+    private(set) static var decryptOperationCount: Int = 0
 
     // MARK: - 对外接口
 
@@ -27,7 +30,9 @@ enum SecretVault {
             let encoded = prefix + combined.base64EncodedString()
             lock.lock()
             if cipherCache.count > 128 { cipherCache.removeAll(keepingCapacity: true) }
+            if plainCache.count > 128 { plainCache.removeAll(keepingCapacity: true) }
             cipherCache[plaintext] = encoded
+            plainCache[encoded] = plaintext
             lock.unlock()
             return encoded
         } catch {
@@ -47,6 +52,16 @@ enum SecretVault {
         return encrypt(plaintext)
     }
 
+    /// 懒解密专用缓存读取：未加密原样返回；同一密文在进程内只解密一次（零重复 Keychain/AES）。
+    static func decryptCached(_ stored: String) -> String {
+        guard isEncrypted(stored) else { return stored }
+        lock.lock()
+        let hit = plainCache[stored]
+        lock.unlock()
+        if let hit { return hit }
+        return decrypt(stored)
+    }
+
     /// 解密；非密文格式原样返回（旧明文兼容）。解密失败返回空串并记日志。
     static func decrypt(_ stored: String) -> String {
         guard isEncrypted(stored) else { return stored }
@@ -59,12 +74,15 @@ enum SecretVault {
             let box = try AES.GCM.SealedBox(combined: combined)
             let data = try AES.GCM.open(box, using: key())
             let plain = String(data: data, encoding: .utf8) ?? ""
+            lock.lock()
+            decryptOperationCount += 1
             if !plain.isEmpty {
-                lock.lock()
                 if cipherCache.count > 128 { cipherCache.removeAll(keepingCapacity: true) }
+                if plainCache.count > 128 { plainCache.removeAll(keepingCapacity: true) }
                 cipherCache[plain] = stored
-                lock.unlock()
+                plainCache[stored] = plain
             }
+            lock.unlock()
             return plain
         } catch {
             AppLogger.shared.log("VAULT", "解密失败（密钥变更？）: \(error.localizedDescription)")

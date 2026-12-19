@@ -421,4 +421,64 @@ final class PerformanceOptimizationTests: XCTestCase {
         XCTAssertTrue(name.hasPrefix("CA:True:"), "Python 裁剪版标准库/certifi 异常：\(name)")
         print("[BENCH] Python dlopen + python311.zip + requests/bs4/ssl/certifi = \(String(format: "%.1f", elapsedMs))ms")
     }
+
+    // MARK: - 冷启动零 Keychain 懒解密验证
+
+    func testSecretVaultLazyDecryptionZeroDecryptOnDecode() throws {
+        var settings = AppSettings()
+        settings.webdavPassword = "pwd-\(UUID().uuidString)"
+        settings.aiAPIKey = "sk-test-\(UUID().uuidString)"
+        settings.aiModel = "gpt-4o-mini"
+        let account = CloudAccount(
+            kind: .quark,
+            name: "测试夸克",
+            secrets: ["cookie": "k=\(UUID().uuidString)"]
+        )
+
+        let settingsData = try JSONEncoder().encode(settings)
+        let accountData = try JSONEncoder().encode(account)
+        let rawSettingsText = String(data: settingsData, encoding: .utf8) ?? ""
+        XCTAssertTrue(rawSettingsText.contains("enc:v1:"), "设置密文必须加密落盘")
+
+        let beforeDecode = SecretVault.decryptOperationCount
+        let decodedSettings = try JSONDecoder().decode(AppSettings.self, from: settingsData)
+        let decodedAccount = try JSONDecoder().decode(CloudAccount.self, from: accountData)
+        // 解码与 hasAIAPIKey 判断不得触发任何 AES/Keychain 解密。
+        XCTAssertTrue(decodedSettings.hasAIAPIKey)
+        XCTAssertEqual(SecretVault.decryptOperationCount, beforeDecode, "冷启动解码阶段不应触发 SecretVault.decrypt")
+
+        // 原样二次落盘同样零解密，且密文完好保留。
+        let reencoded = try JSONEncoder().encode(decodedSettings)
+        XCTAssertEqual(SecretVault.decryptOperationCount, beforeDecode, "未读取明文直接二次落盘不应触发解密")
+        XCTAssertTrue((String(data: reencoded, encoding: .utf8) ?? "").contains("enc:v1:"))
+
+        // 真正读取明文属性时按需解密且返回原值。
+        XCTAssertEqual(decodedSettings.webdavPassword, settings.webdavPassword)
+        XCTAssertEqual(decodedSettings.aiAPIKey, settings.aiAPIKey)
+        XCTAssertEqual(decodedAccount.secrets["cookie"], account.secrets["cookie"])
+        XCTAssertEqual(decodedSettings, settings)
+        XCTAssertEqual(decodedAccount, account)
+    }
+
+    // MARK: - MPVRuntime 按需 dlopen 验证
+
+    func testMPVRuntimeLazyDlopenAndLifecycle() throws {
+        guard let res = MPVPlayerEngine.runRuntimeSelfTest() else {
+            // 降级构建无 MPVRuntime，跳过
+            return
+        }
+        XCTAssertTrue(res.ok, "MPVRuntime.framework 按需 dlopen/mpv_create 失败: \(res.detail)")
+        print("[BENCH] MPVRuntime dlopen + mpv_create = \(String(format: "%.1f", res.loadMs))ms (\(res.detail))")
+    }
+
+    // MARK: - BTRuntime（LibTorrent + OpenSSL）按需 dlopen 验证
+
+    func testBTRuntimeLazyDlopenAndSession() throws {
+        guard let res = TorrentManager.runRuntimeSelfTest() else {
+            // 降级构建无 BTRuntime，跳过
+            return
+        }
+        XCTAssertTrue(res.ok, "BTRuntime.framework 按需 dlopen/Session 失败: \(res.detail)")
+        print("[BENCH] BTRuntime (LibTorrent+OpenSSL) dlopen + session = \(String(format: "%.1f", res.loadMs))ms (\(res.detail))")
+    }
 }

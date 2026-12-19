@@ -333,17 +333,22 @@ private final class WebViewResourcePool {
     private var pooledExtractView: WKWebView?
     private var pooledSniffView: WKWebView?
 
+    private static let trackerRuleFragments = [
+        "doubleclick", "googlesyndication", "google-analytics", "googletagmanager",
+        "cnzz\\\\.com", "hm\\\\.baidu\\\\.com", "umeng\\\\.com", "51\\\\.la",
+    ].map { #"{"trigger":{"url-filter":".*\#($0).*"},"action":{"type":"block"}}"# }.joined(separator: ",\n")
+
     private static let extractRulesJSON = """
     [
       {"trigger":{"url-filter":".*","resource-type":["image","font","style-sheet","media"]},"action":{"type":"block"}},
-      {"trigger":{"url-filter":".*(doubleclick|googlesyndication|google-analytics|googletagmanager|cnzz\\\\.com|hm\\\\.baidu\\\\.com|umeng\\\\.com|51\\\\.la).*"},"action":{"type":"block"}}
+      \(trackerRuleFragments)
     ]
     """
 
     private static let sniffRulesJSON = """
     [
       {"trigger":{"url-filter":".*","resource-type":["image","font"]},"action":{"type":"block"}},
-      {"trigger":{"url-filter":".*(doubleclick|googlesyndication|google-analytics|googletagmanager|cnzz\\\\.com|hm\\\\.baidu\\\\.com|umeng\\\\.com|51\\\\.la).*"},"action":{"type":"block"}}
+      \(trackerRuleFragments)
     ]
     """
 
@@ -351,10 +356,10 @@ private final class WebViewResourcePool {
         guard !didAttemptRules else { return }
         didAttemptRules = true
         let store = WKContentRuleListStore.default()
-        if let compiled = await compile(store: store, id: "mm-block-extract-v1", json: Self.extractRulesJSON) {
+        if let compiled = await compile(store: store, id: "mm-block-extract-v2", json: Self.extractRulesJSON) {
             extractRuleList = compiled
         }
-        if let compiled = await compile(store: store, id: "mm-block-sniff-v1", json: Self.sniffRulesJSON) {
+        if let compiled = await compile(store: store, id: "mm-block-sniff-v2", json: Self.sniffRulesJSON) {
             sniffRuleList = compiled
         }
     }

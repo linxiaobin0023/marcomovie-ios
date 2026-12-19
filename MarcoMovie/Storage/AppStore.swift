@@ -144,10 +144,11 @@ final class AppStore: ObservableObject {
             currentSourceId = file.currentSourceId
             AppLogger.shared.log("STORE", "已加载 store.json v\(file.version)：源 \(sources.count) / 收藏 \(favorites.count) / 历史 \(history.count)")
 
-            // 网盘 Cookie 沙盒同步移到后台，不阻塞首帧渲染。
+            // 网盘 Cookie 沙盒同步延后到首帧之后在后台执行，不与首帧争抢 CPU/Keychain IPC。
             if !cloudAccounts.isEmpty {
                 let accountsCopy = cloudAccounts
                 Task.detached(priority: .utility) {
+                    try? await Task.sleep(nanoseconds: 350_000_000)
                     CspCloudCookieBridge.sync(accounts: accountsCopy)
                 }
             }
