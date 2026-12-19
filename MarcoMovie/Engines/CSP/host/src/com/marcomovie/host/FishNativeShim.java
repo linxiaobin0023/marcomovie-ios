@@ -5,6 +5,7 @@ import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import javax.crypto.Cipher;
 import javax.crypto.Mac;
@@ -27,6 +28,9 @@ public final class FishNativeShim {
     private static final byte[] URL_MASK = sha256(URL_KEY);
     private static final SecureRandom RANDOM = new SecureRandom();
     private static final AtomicLong LEASE_SEQ = new AtomicLong(1000L);
+    private static final int MAX_SEC_TEXT_CACHE = 512;
+    private static final ConcurrentHashMap<String, String> SEC_TEXT_CACHE =
+            new ConcurrentHashMap<String, String>();
 
     private static final String[] SV_TABLE = new String[] {
         "fish_req", "fish_resp", "kill", "killMsg", "updateUrl", "content",
@@ -195,6 +199,10 @@ public final class FishNativeShim {
         if (token == null || !token.startsWith("N1.") || token.length() <= 3) {
             return "";
         }
+        String cached = SEC_TEXT_CACHE.get(token);
+        if (cached != null) {
+            return cached;
+        }
         try {
             String b64 = token.substring(3).trim()
                     .replace('-', '+').replace('_', '/');
@@ -226,7 +234,12 @@ public final class FishNativeShim {
             }
             byte[] aesKey = Arrays.copyOfRange(encKeyFull, 0, 16);
             byte[] plain = aesDec(aesKey, iv, ct);
-            return plain == null ? "" : new String(plain, StandardCharsets.UTF_8);
+            String result = plain == null ? "" : new String(plain, StandardCharsets.UTF_8);
+            if (SEC_TEXT_CACHE.size() >= MAX_SEC_TEXT_CACHE) {
+                SEC_TEXT_CACHE.clear();
+            }
+            SEC_TEXT_CACHE.put(token, result);
+            return result;
         } catch (Exception e) {
             return "";
         }

@@ -60,6 +60,306 @@ final class CompatibleDexReader extends DexFileReader {
         super(data);
     }
 
+    /**
+     * 供 LazyDexClassLoader 单类按需转换用的只读层级查询视图，
+     * 避免为了恢复一个类的内联构造器而解析整包全部 3,900+ 个类体。
+     */
+    interface DexHierarchyLookup {
+        /** DEX 描述符（如 "Lcom/foo/Bar;"）对应的直接父类描述符；不在 DEX 内返回 null。 */
+        String superClassOf(String classDesc);
+        /** 该描述符是否为 DEX 内的非接口类。 */
+        boolean isDexClass(String classDesc);
+        /** 返回该 DEX 类声明的所有构造器原型（可为空列表）。 */
+        List<Proto> declaredInitProtos(String classDesc);
+        /** 若类在 DEX 中未声明该构造器，或声明的仅是平凡转发构造器，则返回 true。 */
+        boolean isMissingOrTrivialInit(String classDesc, Proto proto, String targetAncestor);
+    }
+
+    /** 单类构造器恢复（LazyDexClassLoader 路径）：行为与整包 accept 等价。 */
+    static void restoreSingleClass(DexClassNode type,
+                                   DexHierarchyLookup lookup,
+                                   Map<String, Set<Proto>> neededDexCtors) {
+        if (type == null) return;
+        if (type.fields != null) {
+            for (DexFieldNode field : type.fields) {
+                if (field.cst instanceof String
+                        && !"Ljava/lang/String;".equals(field.field.getType())) {
+                    field.cst = null;
+                }
+            }
+        }
+        if (type.methods != null) {
+            int count = type.methods.size();
+            for (int i = 0; i < count; i++) {
+                DexMethodNode method = type.methods.get(i);
+                if (method.codeNode != null && method.codeNode.stmts != null) {
+                    restoreConstructorsLazy(type, method, lookup, neededDexCtors);
+                }
+            }
+        }
+        if ((type.access & DexConstants.ACC_INTERFACE) != 0 || type.superClass == null) {
+            return;
+        }
+        // 1. 补齐调用方已登记的缺失构造器（含本类刚刚向自己登记的）。
+        Set<Proto> extra = neededDexCtors.get(type.className);
+        if (extra != null && !extra.isEmpty()) {
+            List<Proto> snapshot;
+            synchronized (extra) {
+                snapshot = new ArrayList<Proto>(extra);
+            }
+            for (Proto proto : snapshot) {
+                if (findInit(type, proto) == null) {
+                    addForwardingInit(type, proto);
+                }
+            }
+        }
+        // 2. R8 剥光所有构造器的类（0 个 <init>）：即使先于调用方加载，也自动沿 DEX
+        //    父类链补齐对应纯转发构造器（至少补 ()V 或首个有构造器的 DEX 祖先签名），
+        //    确保已定义类不会缺构造器导致 NoSuchMethodError/VerifyError。
+        if (!hasAnyInit(type)) {
+            Set<String> seenDesc = new HashSet<String>();
+            String anc = type.superClass;
+            Set<String> visited = new HashSet<String>();
+            while (anc != null && visited.add(anc)) {
+                if (OBJECT.equals(anc)) {
+                    Proto empty = new Proto(new String[0], "V");
+                    if (seenDesc.add(empty.getDesc())) {
+                        addForwardingInit(type, empty);
+                        registerChainForwarding(type.superClass, OBJECT, empty, lookup, neededDexCtors);
+                    }
+                    break;
+                }
+                if (!lookup.isDexClass(anc)) {
+                    break;
+                }
+                List<Proto> ancProtos = lookup.declaredInitProtos(anc);
+                if (ancProtos != null && !ancProtos.isEmpty()) {
+                    for (Proto p : ancProtos) {
+                        if (seenDesc.add(p.getDesc())) {
+                            addForwardingInit(type, p);
+                            registerChainForwarding(type.superClass, anc, p, lookup, neededDexCtors);
+                        }
+                    }
+                    break;
+                }
+                anc = lookup.superClassOf(anc);
+            }
+        }
+    }
+
+    private static boolean hasAnyInit(DexClassNode type) {
+        if (type.methods == null) return false;
+        for (DexMethodNode m : type.methods) {
+            if ("<init>".equals(m.method.getName())) return true;
+        }
+        return false;
+    }
+
+    private static void restoreConstructorsLazy(DexClassNode ownerClass,
+                                                DexMethodNode method,
+                                                DexHierarchyLookup lookup,
+                                                Map<String, Set<Proto>> neededDexCtors) {
+        List<DexStmtNode> body = method.codeNode.stmts;
+        boolean isInit = "<init>".equals(method.method.getName());
+        int thisReg = -1;
+        if (isInit && (method.access & DexConstants.ACC_STATIC) == 0) {
+            int paramRegs = countParamWords(method.method.getParameterTypes()) + 1;
+            int candidate = method.codeNode.totalRegister - paramRegs;
+            if (candidate >= 0) thisReg = candidate;
+        }
+        Map<Integer, AllocToken> uninit = new HashMap<Integer, AllocToken>();
+        for (int i = 0; i < body.size(); i++) {
+            DexStmtNode stmt = body.get(i);
+            if (stmt == null || stmt instanceof DexLabelStmtNode) continue;
+            Op op = stmt.op;
+            if (op == null) continue;
+            if (op == Op.NEW_INSTANCE) {
+                TypeStmtNode alloc = (TypeStmtNode) stmt;
+                uninit.put(alloc.a, new AllocToken(alloc.type));
+                continue;
+            }
+            if (isMoveObject(op)) {
+                Stmt2RNode mv = (Stmt2RNode) stmt;
+                AllocToken token = uninit.get(mv.b);
+                if (token != null) {
+                    uninit.put(mv.a, token);
+                } else {
+                    uninit.remove(mv.a);
+                }
+                continue;
+            }
+            if (isInvokeDirect(op)) {
+                MethodStmtNode call = (MethodStmtNode) stmt;
+                if ("<init>".equals(call.method.getName()) && call.args.length > 0) {
+                    int recv = call.args[0];
+                    AllocToken token = uninit.get(recv);
+                    if (token != null) {
+                        clearToken(uninit, token);
+                        String allocType = token.type;
+                        String calledOwner = call.method.getOwner();
+                        if (!allocType.equals(calledOwner)
+                                && isStrictAncestorLazy(calledOwner, allocType, lookup)
+                                && ensureChainingChainLazy(allocType, calledOwner,
+                                        call.method.getProto(), lookup, neededDexCtors)) {
+                            Method ctor = new Method(
+                                    allocType, "<init>", call.method.getProto());
+                            body.set(i, new MethodStmtNode(op, call.args, ctor));
+                        }
+                        continue;
+                    }
+                    if (isInit && recv == thisReg && ownerClass.superClass != null) {
+                        String calledOwner = call.method.getOwner();
+                        String directSuper = ownerClass.superClass;
+                        if (!ownerClass.className.equals(calledOwner)
+                                && !directSuper.equals(calledOwner)
+                                && isStrictAncestorLazy(calledOwner, directSuper, lookup)
+                                && ensureChainingChainLazy(directSuper, calledOwner,
+                                        call.method.getProto(), lookup, neededDexCtors)) {
+                            Method ctor = new Method(
+                                    directSuper, "<init>", call.method.getProto());
+                            body.set(i, new MethodStmtNode(op, call.args, ctor));
+                        }
+                    }
+                }
+                continue;
+            }
+            clearWrittenRegister(uninit, stmt, op);
+        }
+    }
+
+    static boolean isStrictAncestorLazy(String ancestor, String child,
+                                        DexHierarchyLookup lookup) {
+        if (ancestor == null || child == null || ancestor.equals(child)) {
+            return false;
+        }
+        String cur = child;
+        Set<String> seen = new HashSet<String>();
+        while (cur != null && seen.add(cur)) {
+            if (!lookup.isDexClass(cur)) return false;
+            String sup = lookup.superClassOf(cur);
+            if (ancestor.equals(sup)) return true;
+            if (OBJECT.equals(ancestor) && sup != null && !lookup.isDexClass(sup)) {
+                return false;
+            }
+            cur = sup;
+        }
+        return false;
+    }
+
+    private static boolean ensureChainingChainLazy(String startType,
+                                                   String targetAncestor,
+                                                   Proto proto,
+                                                   DexHierarchyLookup lookup,
+                                                   Map<String, Set<Proto>> neededDexCtors) {
+        List<String> chain = new ArrayList<String>();
+        String cur = startType;
+        Set<String> seen = new HashSet<String>();
+        while (cur != null && !cur.equals(targetAncestor) && seen.add(cur)) {
+            if (!lookup.isDexClass(cur)) return false;
+            String sup = lookup.superClassOf(cur);
+            if (sup == null) return false;
+            chain.add(cur);
+            cur = sup;
+        }
+        if (!targetAncestor.equals(cur) || chain.isEmpty()) return false;
+
+        for (String cls : chain) {
+            if (!lookup.isMissingOrTrivialInit(cls, proto, targetAncestor)) {
+                return false;
+            }
+        }
+        for (String cls : chain) {
+            recordNeededDexCtor(neededDexCtors, cls, proto);
+        }
+        return true;
+    }
+
+    private static void registerChainForwarding(String startType,
+                                                String targetAncestor,
+                                                Proto proto,
+                                                DexHierarchyLookup lookup,
+                                                Map<String, Set<Proto>> neededDexCtors) {
+        String cur = startType;
+        Set<String> seen = new HashSet<String>();
+        while (cur != null && !cur.equals(targetAncestor) && seen.add(cur)) {
+            if (!lookup.isDexClass(cur)) break;
+            recordNeededDexCtor(neededDexCtors, cur, proto);
+            cur = lookup.superClassOf(cur);
+        }
+    }
+
+    private static void recordNeededDexCtor(Map<String, Set<Proto>> neededDexCtors,
+                                            String classDesc,
+                                            Proto proto) {
+        Set<Proto> set = neededDexCtors.get(classDesc);
+        if (set == null) {
+            Set<Proto> created = new HashSet<Proto>();
+            Set<Proto> raced = neededDexCtors.putIfAbsent(classDesc, created);
+            set = raced != null ? raced : created;
+        }
+        synchronized (set) {
+            for (Proto existing : set) {
+                if (existing.getDesc().equals(proto.getDesc())) return;
+            }
+            set.add(proto);
+        }
+    }
+
+    static void addForwardingInit(DexClassNode node, Proto proto) {
+        if (node.superClass == null || findInit(node, proto) != null) return;
+        Method ctor = new Method(node.className, "<init>", proto);
+        Method superCtor = new Method(node.superClass, "<init>", proto);
+        int totalRegs = countParamWords(proto.getParameterTypes()) + 1;
+        int[] args = new int[totalRegs];
+        for (int r = 0; r < totalRegs; r++) args[r] = r;
+        Op invokeOp = totalRegs <= 5
+                ? Op.INVOKE_DIRECT : Op.INVOKE_DIRECT_RANGE;
+        int access = DexConstants.ACC_PUBLIC
+                | DexConstants.ACC_CONSTRUCTOR
+                | DexConstants.ACC_SYNTHETIC;
+        DexCodeVisitor code = node.visitMethod(access, ctor).visitCode();
+        code.visitRegister(totalRegs);
+        code.visitMethodStmt(invokeOp, args, superCtor);
+        code.visitStmt0R(Op.RETURN_VOID);
+        code.visitEnd();
+    }
+
+    static boolean isTrivialForwardInitLazy(DexMethodNode method,
+                                            String directSuper,
+                                            String targetAncestor,
+                                            DexHierarchyLookup lookup) {
+        if (method.codeNode == null || method.codeNode.stmts == null) return false;
+        DexStmtNode first = null;
+        DexStmtNode second = null;
+        for (DexStmtNode s : method.codeNode.stmts) {
+            if (s instanceof DexLabelStmtNode) continue;
+            if (first == null) first = s;
+            else if (second == null) second = s;
+            else return false;
+        }
+        if (first == null || second == null || second.op != Op.RETURN_VOID) {
+            return false;
+        }
+        if (!isInvokeDirect(first.op)) return false;
+        MethodStmtNode call = (MethodStmtNode) first;
+        if (!"<init>".equals(call.method.getName())
+                || !method.method.getDesc().equals(call.method.getDesc())) {
+            return false;
+        }
+        String owner = call.method.getOwner();
+        boolean ownerOk = owner.equals(directSuper)
+                || owner.equals(targetAncestor)
+                || isStrictAncestorLazy(owner, directSuper, lookup);
+        if (!ownerOk) return false;
+        int paramRegs = countParamWords(method.method.getParameterTypes()) + 1;
+        int baseReg = method.codeNode.totalRegister - paramRegs;
+        if (call.args.length != paramRegs) return false;
+        for (int k = 0; k < paramRegs; k++) {
+            if (call.args[k] != baseReg + k) return false;
+        }
+        return true;
+    }
+
     @Override public void accept(DexFileVisitor visitor, int config) {
         super.accept(visitor, config);
         if (!(visitor instanceof DexFileNode)) return;

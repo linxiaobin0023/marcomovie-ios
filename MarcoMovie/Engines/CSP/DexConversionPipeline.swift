@@ -418,6 +418,7 @@ struct CspJarMeta: Codable, Equatable {
     var dexEntries: [String]
     var nativeLibraries: [String]
     var hasAssets: Bool
+    var wasGuardUnwrapped: Bool? = nil
     /// dex2jar/ASM 工具版本标识，工具升级时据此失效缓存重转。
     var converterVersion: String
     var convertedAt: Date?

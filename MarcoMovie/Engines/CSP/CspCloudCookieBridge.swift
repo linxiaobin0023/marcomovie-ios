@@ -110,9 +110,16 @@ enum CspCloudCookieBridge {
                 for name in names {
                     let fileURL = dir.appendingPathComponent(name)
                     if value.isEmpty {
-                        try? fm.removeItem(at: fileURL)
+                        if fm.fileExists(atPath: fileURL.path) {
+                            try? fm.removeItem(at: fileURL)
+                        }
                     } else {
-                        try? Data(value.utf8).write(to: fileURL, options: .atomic)
+                        let newData = Data(value.utf8)
+                        // 内容未变时跳过原子写盘，消除重复启动/同步的 25+ 次无效 fsync。
+                        if let existing = try? Data(contentsOf: fileURL), existing == newData {
+                            continue
+                        }
+                        try? newData.write(to: fileURL, options: .atomic)
                     }
                 }
             }

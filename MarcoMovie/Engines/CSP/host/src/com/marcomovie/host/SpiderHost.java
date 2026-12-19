@@ -82,14 +82,18 @@ public final class SpiderHost {
         }
     }
 
-    /** 标记已由 TrackingClassLoader 计数的 ClassNotFoundException，避免 wrap/recordLinkage 重复记两次。 */
-    private static final class TrackedClassNotFoundException extends ClassNotFoundException {
+    /** 标记已由 TrackingClassLoader / LazyDexClassLoader 计数的 ClassNotFoundException，避免重复记两次。 */
+    static final class TrackedClassNotFoundException extends ClassNotFoundException {
         TrackedClassNotFoundException(String name, Throwable cause) {
             super(name, cause);
         }
     }
 
     private static final ThreadLocal<Boolean> SUPPRESS_MISSING = new ThreadLocal<Boolean>();
+
+    static boolean isSuppressingMissing() {
+        return Boolean.TRUE.equals(SUPPRESS_MISSING.get());
+    }
 
     /** 记录缺失类的插件 loader（父=host loader）。 */
     private static final class TrackingClassLoader extends URLClassLoader {
@@ -115,8 +119,12 @@ public final class SpiderHost {
 
     private static final ConcurrentHashMap<String, SpiderEntry> SPIDERS =
             new ConcurrentHashMap<String, SpiderEntry>();
-    private static final ConcurrentHashMap<String, TrackingClassLoader> LOADERS =
-            new ConcurrentHashMap<String, TrackingClassLoader>();
+    private static final ConcurrentHashMap<String, ClassLoader> LOADERS =
+            new ConcurrentHashMap<String, ClassLoader>();
+    /** 每个插件 ClassLoader 的静态 Proxy.proxy(Map) 方法缓存（消除每分片反射查找）。 */
+    private static final ConcurrentHashMap<ClassLoader, Method[]> PROXY_METHODS =
+            new ConcurrentHashMap<ClassLoader, Method[]>();
+    private static final Method[] NO_PROXY_METHODS = new Method[0];
     /** 最近使用的 jar 路径（队头最新），代理路由按此顺序优先命中当前活跃源的 Proxy 类。 */
     private static final ConcurrentLinkedDeque<String> RECENT_JARS =
             new ConcurrentLinkedDeque<String>();
@@ -152,6 +160,18 @@ public final class SpiderHost {
         return String.valueOf(CspProxyServer.getPort());
     }
 
+    /** 供 Swift NativeMediaProxyServer 注册本地原生流媒体代理端口与密钥。 */
+    public static String configureNativeProxy(String portText, String secret) {
+        int port = -1;
+        try {
+            if (portText != null && !portText.trim().isEmpty()) {
+                port = Integer.parseInt(portText.trim());
+            }
+        } catch (NumberFormatException ignored) { }
+        CspProxyServer.configureNativeProxy(port, secret);
+        return "ok";
+    }
+
     public static String ping(String arg1, String arg2) {
         return "ok";
     }
@@ -182,43 +202,32 @@ public final class SpiderHost {
                         "createSpider: converted jar 不存在: " + convertedJar);
             }
             String jarKey = jarFile.getCanonicalPath();
-            TrackingClassLoader loader = LOADERS.get(jarKey);
+            ClassLoader loader = LOADERS.get(jarKey);
             if (loader == null) {
-                TrackingClassLoader created = new TrackingClassLoader(
-                        new URL[] {jarFile.toURI().toURL()},
-                        SpiderHost.class.getClassLoader());
-                TrackingClassLoader raced = LOADERS.putIfAbsent(jarKey, created);
+                ClassLoader created;
+                if (LazyDexClassLoader.isRawDexJar(jarFile)) {
+                    File lazyCacheDir = new File(
+                            jarFile.getParentFile(),
+                            "lazy-classes-" + DexConvert.LAZY_CACHE_VERSION);
+                    created = new LazyDexClassLoader(
+                            jarFile, lazyCacheDir, SpiderHost.class.getClassLoader());
+                } else {
+                    created = new TrackingClassLoader(
+                            new URL[] {jarFile.toURI().toURL()},
+                            SpiderHost.class.getClassLoader());
+                }
+                ClassLoader raced = LOADERS.putIfAbsent(jarKey, created);
                 if (raced != null) {
-                    try { created.close(); } catch (Exception ignored) { }
+                    closeLoaderQuietly(created);
                     loader = raced;
                 } else {
                     loader = created;
                 }
             }
             try {
-                // 先不初始化地加载类、注入插件 Init，再触发静态初始化：
-                // 王二小等 jar 的 Spider 静态块直接 Init.context().getCacheDir()，
-                // Init 未注入时 context() 为 null → ExceptionInInitializerError 全灭。
+                // 先不初始化地加载类、构造一次 Context/Application 并注入插件 Init，再触发静态初始化：
+                // 避免重复构造 Context/Application 与两次磁盘 prefs 写入。
                 Class<?> clazz = Class.forName(className, false, loader);
-                File spiderWorkDir0 = workDir != null && !workDir.isEmpty()
-                        ? new File(workDir)
-                        : new File(Environment.getDataDirectory(),
-                                "jars/" + md5Hex(jarKey));
-                File assets0 = assetsDir != null && !assetsDir.isEmpty()
-                        ? new File(assetsDir)
-                        : new File(jarFile.getParentFile(), "assets");
-                HostContext earlyContext = new HostContext(spiderWorkDir0,
-                        assets0.isDirectory() ? assets0 : null, loader);
-                applyCloudCookiesToPrefsDir(new File(spiderWorkDir0, "shared_prefs"));
-                HostApplication earlyApplication = new HostApplication(earlyContext);
-                initPlugin(loader, jarKey, earlyApplication);
-                Class.forName(className, true, loader);
-                Object instance = clazz.getDeclaredConstructor().newInstance();
-                if (!(instance instanceof Spider)) {
-                    throw new IllegalArgumentException("createSpider: " + className
-                            + " 未继承 com.github.catvod.crawler.Spider");
-                }
-                Spider spider = (Spider) instance;
                 File spiderWorkDir = workDir != null && !workDir.isEmpty()
                         ? new File(workDir)
                         : new File(Environment.getDataDirectory(),
@@ -231,6 +240,13 @@ public final class SpiderHost {
                 applyCloudCookiesToPrefsDir(new File(spiderWorkDir, "shared_prefs"));
                 HostApplication application = new HostApplication(context);
                 initPlugin(loader, jarKey, application);
+                Class.forName(className, true, loader);
+                Object instance = clazz.getDeclaredConstructor().newInstance();
+                if (!(instance instanceof Spider)) {
+                    throw new IllegalArgumentException("createSpider: " + className
+                            + " 未继承 com.github.catvod.crawler.Spider");
+                }
+                Spider spider = (Spider) instance;
                 spider.init(application, ext == null ? "" : ext);
                 String handle = "spider-" + HANDLE_SEQ.incrementAndGet();
                 SPIDERS.put(handle, new SpiderEntry(spider, className, jarKey));
@@ -440,9 +456,16 @@ public final class SpiderHost {
         }
         INITED_JARS.remove(jarKey);
         RECENT_JARS.remove(jarKey);
-        TrackingClassLoader loader = LOADERS.remove(jarKey);
+        ClassLoader loader = LOADERS.remove(jarKey);
         if (loader != null) {
-            try { loader.close(); } catch (Exception ignored) { }
+            PROXY_METHODS.remove(loader);
+            closeLoaderQuietly(loader);
+        }
+    }
+
+    private static void closeLoaderQuietly(ClassLoader loader) {
+        if (loader instanceof java.io.Closeable) {
+            try { ((java.io.Closeable) loader).close(); } catch (Exception ignored) { }
         }
     }
 
@@ -475,7 +498,7 @@ public final class SpiderHost {
         for (String jarKey : RECENT_JARS) orderedJars.add(jarKey);
         for (String jarKey : LOADERS.keySet()) orderedJars.add(jarKey);
         for (String jarKey : orderedJars) {
-            TrackingClassLoader loader = LOADERS.get(jarKey);
+            ClassLoader loader = LOADERS.get(jarKey);
             if (loader == null) continue;
             Object[] res = tryJarStaticProxy(loader, params);
             if (res != null) return res;
@@ -510,23 +533,35 @@ public final class SpiderHost {
     }
 
     private static Object[] tryJarStaticProxy(ClassLoader loader, Map<String, String> params) {
-        for (String proxyClassName : new String[] {
-                "com.github.catvod.spider.Proxy",
-                "com.github.catvod.spider.ProxyOrigin"}) {
-            Class<?> cls = loadClassQuietly(loader, proxyClassName);
-            if (cls == null) continue;
+        Method[] methods = PROXY_METHODS.get(loader);
+        if (methods == null) {
+            List<Method> found = new ArrayList<Method>(2);
+            for (String proxyClassName : new String[] {
+                    "com.github.catvod.spider.Proxy",
+                    "com.github.catvod.spider.ProxyOrigin"}) {
+                Class<?> cls = loadClassQuietly(loader, proxyClassName);
+                if (cls == null) continue;
+                try {
+                    Method m = cls.getMethod("proxy", Map.class);
+                    if (Modifier.isStatic(m.getModifiers())) {
+                        found.add(m);
+                    }
+                } catch (NoSuchMethodException ignored) {
+                } catch (Throwable ignored) { }
+            }
+            methods = found.isEmpty() ? NO_PROXY_METHODS : found.toArray(new Method[0]);
+            PROXY_METHODS.put(loader, methods);
+        }
+        for (Method m : methods) {
             try {
-                Method m = cls.getMethod("proxy", Map.class);
-                if (!Modifier.isStatic(m.getModifiers())) continue;
                 Object ret = m.invoke(null, params);
                 if (ret instanceof Object[] && ((Object[]) ret).length > 0) {
                     return (Object[]) ret;
                 }
-            } catch (NoSuchMethodException ignored) {
             } catch (Throwable t) {
                 Throwable cause = t instanceof java.lang.reflect.InvocationTargetException
                         && t.getCause() != null ? t.getCause() : t;
-                System.err.println("W/SpiderHost: " + proxyClassName
+                System.err.println("W/SpiderHost: " + m.getDeclaringClass().getName()
                         + ".proxy failed: " + cause);
             }
         }

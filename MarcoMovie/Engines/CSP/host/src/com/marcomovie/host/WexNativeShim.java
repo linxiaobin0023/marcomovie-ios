@@ -25,6 +25,10 @@ public final class WexNativeShim {
     private static final byte[] MYCRYPTO_KEY =
             "grgrefrbvdregthtbvvm".getBytes(StandardCharsets.UTF_8);
     private static final TimeZone CN_TZ = TimeZone.getTimeZone("Asia/Shanghai");
+    private static final long CN_OFFSET_MS = 8L * 3600L * 1000L;
+    private static final long DAY_MS = 24L * 3600L * 1000L;
+    private static volatile long cachedCnDay = Long.MIN_VALUE;
+    private static volatile byte[] cachedLoadNiMaKey;
 
     private WexNativeShim() { }
 
@@ -74,9 +78,18 @@ public final class WexNativeShim {
     }
 
     private static byte[] todayLoadNiMaKey() {
+        long now = System.currentTimeMillis();
+        long cnDay = Math.floorDiv(now + CN_OFFSET_MS, DAY_MS);
+        byte[] key = cachedLoadNiMaKey;
+        if (key != null && cachedCnDay == cnDay) {
+            return key;
+        }
         SimpleDateFormat fmt = new SimpleDateFormat("yyyyMMdd", Locale.US);
         fmt.setTimeZone(CN_TZ);
-        return (fmt.format(new Date()) + "woshini8").getBytes(StandardCharsets.UTF_8);
+        byte[] fresh = (fmt.format(new Date(now)) + "woshini8").getBytes(StandardCharsets.UTF_8);
+        cachedLoadNiMaKey = fresh;
+        cachedCnDay = cnDay;
+        return fresh;
     }
 
     // ================= MyCrypto (libdecjni.so) =================

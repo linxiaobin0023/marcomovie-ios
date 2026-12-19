@@ -13,12 +13,31 @@ import Foundation
 final class CspEngine: SourceEngine {
     let kind: SourceKind = .cspJar
 
+    private struct HandleRecord {
+        let handle: String
+        var lastUsed: Date
+    }
+
+    private struct CachedJarIndexEntry: Codable {
+        let md5: String
+        let wasGuardUnwrapped: Bool
+        let dexEntries: [String]
+        let nativeLibraries: [String]
+        let hasAssets: Bool
+        let checkedAt: Date
+    }
+
     private let runtime: JvmRuntime
-    /// 源 id → Spider 实例句柄（runtime 侧注册表 id）。
-    private var handles: [UUID: String] = [:]
+    /// 源 id → Spider 实例句柄（带 LRU 上限 16，防止 Zero JVM 堆长期累积旧插件实例）。
+    private var handles: [UUID: HandleRecord] = [:]
+    private let maxCachedHandles = 16
+    /// 并发 prepareJar 去重（相同 jar URL 只下载/准备一次）。
+    private var inFlightPreparations: [String: Task<(URL, CspJarManifest), Error>] = [:]
     /// jar md5 → 转换状态（UI 徽标数据源，合并时接 Features 层）。
     private(set) var conversionStates: [String: CspConversionState] = [:]
     private let lock = NSLock()
+    /// URL 级缓存有效期（6 小时内同一 URL 且本地 spider.jar 完好则零网络秒复用）。
+    private static let jarURLCacheTTL: TimeInterval = 6 * 3600
 
     init(runtime: JvmRuntime = NativeJvmRuntime()) {
         self.runtime = runtime
@@ -125,25 +144,102 @@ final class CspEngine: SourceEngine {
         return result
     }
 
-    // MARK: - jar 准备（下载 → 探查 → 转换，导入时与首次调用共用）
+    // MARK: - jar 准备（md5/URL 缓存命中零下载 → 探查/解壳 → 按需懒转译秒就绪）
 
-    /// 确保 jar 已下载并转换，返回 converted.jar 路径与清单。
-    /// 转换在调用方队列执行（耗时十几秒量级，导入流程应后台调并报进度）。
+    /// 确保 jar 已落盘就绪，返回可供 SpiderHost 加载的 jar 路径（直接返回 spider.jar 走 LazyDexClassLoader，
+    /// 若磁盘已有同版本全量 converted.jar 亦可复用；冷启不再卡死 160 秒全量转译）。
     func prepareJar(config: SourceConfig) async throws -> (convertedJar: URL, manifest: CspJarManifest) {
         guard let jarURLString = config.jar, let jarURL = URL(string: jarURLString) else {
             throw EngineError.invalidConfig("CSP 源缺少 jar 地址（config.jar 为空）")
         }
+
+        // 1. 优先用配置自带 ;md5; 直接命中本地缓存（0ms 网络！）
+        if let expectedMD5 = config.jarMD5?.lowercased(),
+           let cached = loadReadyLocalJar(md5: expectedMD5) {
+            setState(.ready(needsNative: cached.manifest.needsNative), md5: expectedMD5)
+            return cached
+        }
+
+        // 2. 无 ;md5; 时查本地 URL 索引（6 小时内校验过且本地文件完好则零下载秒复用）
+        if let idx = LocalCache.shared.lookup(
+            namespace: "csp_jarurl", key: jarURLString, as: CachedJarIndexEntry.self
+        ).value, let cached = loadReadyLocalJar(md5: idx.md5, fallbackEntry: idx) {
+            setState(.ready(needsNative: cached.manifest.needsNative), md5: idx.md5)
+            return cached
+        }
+
+        // 3. 合并同一 URL 的并发下载/解壳任务，防止多源共用同一 spider.jar 重复拉取
+        let task: Task<(URL, CspJarManifest), Error> = lock.withLock {
+            if let existing = inFlightPreparations[jarURLString] {
+                return existing
+            }
+            let created = Task<(URL, CspJarManifest), Error> { [weak self] in
+                guard let self else { throw CancellationError() }
+                return try await self.downloadAndStageJar(jarURLString: jarURLString, jarURL: jarURL)
+            }
+            inFlightPreparations[jarURLString] = created
+            return created
+        }
+        defer {
+            lock.withLock {
+                if inFlightPreparations[jarURLString] == task {
+                    inFlightPreparations.removeValue(forKey: jarURLString)
+                }
+            }
+        }
+        return try await task.value
+    }
+
+    private func loadReadyLocalJar(md5: String, fallbackEntry: CachedJarIndexEntry? = nil) -> (convertedJar: URL, manifest: CspJarManifest)? {
+        guard let dir = try? DexConversionPipeline.jarDirectory(md5: md5) else { return nil }
+        let fm = FileManager.default
+        let spiderJar = dir.appendingPathComponent("spider.jar")
+        let convertedJar = dir.appendingPathComponent("converted.jar")
+        let hasConverted = DexConversionPipeline.isConverted(md5: md5)
+        let targetJar: URL
+        if hasConverted {
+            targetJar = convertedJar
+        } else if fm.fileExists(atPath: spiderJar.path) {
+            targetJar = spiderJar
+        } else {
+            return nil
+        }
+
+        if let metaData = try? Data(contentsOf: dir.appendingPathComponent("meta.json")),
+           let meta = try? JSONDecoder().decode(CspJarMeta.self, from: metaData) {
+            var manifest = CspJarManifest(
+                dexEntries: meta.dexEntries,
+                nativeLibraries: meta.nativeLibraries,
+                hasAssets: meta.hasAssets
+            )
+            manifest.wasGuardUnwrapped = fallbackEntry?.wasGuardUnwrapped ?? meta.wasGuardUnwrapped ?? false
+            return (targetJar, manifest)
+        }
+        if let fallbackEntry {
+            var manifest = CspJarManifest(
+                dexEntries: fallbackEntry.dexEntries,
+                nativeLibraries: fallbackEntry.nativeLibraries,
+                hasAssets: fallbackEntry.hasAssets
+            )
+            manifest.wasGuardUnwrapped = fallbackEntry.wasGuardUnwrapped
+            return (targetJar, manifest)
+        }
+        return nil
+    }
+
+    private func downloadAndStageJar(jarURLString: String, jarURL: URL) async throws -> (URL, CspJarManifest) {
         CspConversionCenter.shared.update(md5: jarURLString, state: .downloading)
         let data: Data
         do {
-            let (downloaded, response) = try await URLSession.shared.data(from: jarURL)
-            if let http = response as? HTTPURLResponse, http.statusCode != 200 {
-                throw EngineError.network("jar 下载 HTTP \(http.statusCode)：\(jarURLString)")
-            }
-            data = downloaded
+            data = try await HTTPClient.shared.getData(url: jarURL)
+        } catch let error as HTTPError {
+            CspConversionCenter.shared.update(md5: jarURLString, state: .notStarted)
+            throw EngineError.network("jar 下载失败（\(error.localizedDescription)）：\(jarURLString)")
         } catch let error as EngineError {
+            CspConversionCenter.shared.update(md5: jarURLString, state: .notStarted)
             throw error
         } catch {
+            CspConversionCenter.shared.update(md5: jarURLString, state: .notStarted)
             throw EngineError.network("jar 下载失败：\(error.localizedDescription)")
         }
 
@@ -151,8 +247,6 @@ final class CspEngine: SourceEngine {
         CspConversionCenter.shared.update(md5: jarURLString, state: .notStarted)
         var manifest = try DexConversionPipeline.probeManifest(jarData: data)
         var jarData = data
-        // DexNative 守卫壳（王二小）：S-box 解密 assets/*.guard 得真 jar
-        // 再走 dex2jar 管线；解密失败在此明确报错，不拿壳 dex 硬跑。
         if let unwrapped = try GuardDecryptor.unwrapGuardJar(
             jarData: data, manifest: manifest) {
             jarData = unwrapped
@@ -166,39 +260,47 @@ final class CspEngine: SourceEngine {
         let jarFile = dir.appendingPathComponent("spider.jar")
         let convertedJar = dir.appendingPathComponent("converted.jar")
 
-        // spider.jar 落盘解壳后的真 jar（非壳时即原始 jar）；
-        // converterVersion 已 bump，旧壳转换产物自动失效重转。
-        try jarData.write(to: jarFile, options: .atomic)
-        if DexConversionPipeline.isConverted(md5: md5) {
-            setState(.ready(needsNative: manifest.needsNative), md5: md5)
-            return (convertedJar, manifest)
+        // 仅当 spider.jar 不存在或大小变化时落盘，避免重复覆盖整个 2-3MB 文件。
+        let existingSize = (try? FileManager.default.attributesOfItem(atPath: jarFile.path)[.size] as? Int) ?? -1
+        if existingSize != jarData.count {
+            try jarData.write(to: jarFile, options: .atomic)
         }
 
-        setState(.converting, md5: md5)
-        let started = Date()
-        do {
-            try runtime.convertDex(
-                jarFile: jarFile, dexEntries: manifest.dexEntries, outputJar: convertedJar)
-        } catch {
-            setState(.failed(String(describing: error)), md5: md5)
-            throw error
-        }
         let meta = CspJarMeta(
             md5: md5, sourceURL: jarURLString,
             dexEntries: manifest.dexEntries,
             nativeLibraries: manifest.nativeLibraries,
             hasAssets: manifest.hasAssets,
+            wasGuardUnwrapped: manifest.wasGuardUnwrapped,
             converterVersion: DexConversionPipeline.converterVersion,
             convertedAt: Date(),
-            conversionSeconds: Date().timeIntervalSince(started))
+            conversionSeconds: 0)
         if let encoded = try? JSONEncoder().encode(meta) {
             try? encoded.write(to: dir.appendingPathComponent("meta.json"), options: .atomic)
         }
+
+        let indexEntry = CachedJarIndexEntry(
+            md5: md5,
+            wasGuardUnwrapped: manifest.wasGuardUnwrapped,
+            dexEntries: manifest.dexEntries,
+            nativeLibraries: manifest.nativeLibraries,
+            hasAssets: manifest.hasAssets,
+            checkedAt: Date()
+        )
+        LocalCache.shared.store(
+            indexEntry,
+            namespace: "csp_jarurl",
+            key: jarURLString,
+            ttl: Self.jarURLCacheTTL,
+            staleTTL: Self.jarURLCacheTTL
+        )
+
+        let readyJar = DexConversionPipeline.isConverted(md5: md5) ? convertedJar : jarFile
         setState(.ready(needsNative: manifest.needsNative), md5: md5)
         AppLogger.shared.log(
-            "CSP", "jar 转换完成 md5=\(md5) dex=\(manifest.dexEntries.count) "
+            "CSP", "jar 就绪（按需单类转译）md5=\(md5) dex=\(manifest.dexEntries.count) "
                 + "needsNative=\(manifest.needsNative)")
-        return (convertedJar, manifest)
+        return (readyJar, manifest)
     }
 
     // MARK: - 内部
@@ -244,44 +346,52 @@ final class CspEngine: SourceEngine {
             }
         } catch let timeout as CspWorker.Timeout {
             // 超时实例回收：排队等当前 JNI 结束后销毁，下次调用重建。
-            lock.lock(); handles[config.id] = nil; lock.unlock()
+            lock.withLock { handles[config.id] = nil }
             CspWorker.enqueue { [runtime] in runtime.destroySpider(handle: handle) }
             throw EngineError.network(timeout.localizedDescription)
         }
     }
 
     private func spiderHandle(config: SourceConfig) async throws -> String {
-        lock.lock()
-        let cached = handles[config.id]
-        lock.unlock()
+        let cached: String? = lock.withLock {
+            guard var record = handles[config.id] else { return nil }
+            record.lastUsed = Date()
+            handles[config.id] = record
+            return record.handle
+        }
         if let cached { return cached }
 
-        let (convertedJar, manifest) = try await prepareJar(config: config)
+        let (jarURL, manifest) = try await prepareJar(config: config)
         if manifest.needsNative {
             AppLogger.shared.log(
                 "CSP", "jar 含 .so \(manifest.nativeLibraries)，走纯 Java 与内置 native shim 兼容路径")
         }
-        // 守卫壳配置 api 带 *Guard 后缀（壳桩类名），真 jar 里类名无后缀
-        // （王二小 97 站全量核对：剥 Guard 后全部命中）。
         var api = config.api
         if manifest.wasGuardUnwrapped, api.hasSuffix("Guard") {
             api = String(api.dropLast("Guard".count))
         }
-        CspCrashGuard.begin(api: config.api, name: config.name, method: "createSpider")
-        let handle: String
-        do {
-            handle = try runtime.createSpider(
-                convertedJar: convertedJar,
-                className: Self.spiderClassName(api: api),
-                ext: config.ext)
-        } catch {
-            CspCrashGuard.end()
-            throw error
+        let className = Self.spiderClassName(api: api)
+        let ext = config.ext
+        // 统一经 CspWorker.run 异步派发到 64MB 大栈线程，严禁在 Swift 协作线程池同步阻塞 semaphore.wait。
+        let handle = try await CspWorker.run(timeout: 60, stage: "「\(config.name)」createSpider") { [runtime] in
+            CspCrashGuard.begin(api: config.api, name: config.name, method: "createSpider")
+            defer { CspCrashGuard.end() }
+            return try runtime.createSpider(convertedJar: jarURL, className: className, ext: ext)
         }
-        CspCrashGuard.end()
-        lock.lock()
-        handles[config.id] = handle
-        lock.unlock()
+        var evicted: [String] = []
+        lock.withLock {
+            handles[config.id] = HandleRecord(handle: handle, lastUsed: Date())
+            while handles.count > maxCachedHandles {
+                guard let victim = handles
+                    .filter({ $0.key != config.id })
+                    .min(by: { $0.value.lastUsed < $1.value.lastUsed }) else { break }
+                handles.removeValue(forKey: victim.key)
+                evicted.append(victim.value.handle)
+            }
+        }
+        for staleHandle in evicted {
+            CspWorker.enqueue { [runtime] in runtime.destroySpider(handle: staleHandle) }
+        }
         return handle
     }
 

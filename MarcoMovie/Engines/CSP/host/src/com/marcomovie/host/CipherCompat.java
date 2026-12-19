@@ -10,17 +10,13 @@ public final class CipherCompat {
 
     public static Cipher getInstance(String transformation)
             throws NoSuchAlgorithmException, NoSuchPaddingException {
-        try {
-            return Cipher.getInstance(transformation);
-        } catch (NoSuchAlgorithmException | NoSuchPaddingException unsupported) {
-            // AES 的块长固定为 16 字节，SunJCE 的 PKCS5Padding 对 AES 使用同一填充规则。
-            if ("AES/CBC/PKCS7Padding".equalsIgnoreCase(transformation)) {
-                return Cipher.getInstance("AES/CBC/PKCS5Padding");
-            }
-            if ("AES/ECB/PKCS7Padding".equalsIgnoreCase(transformation)) {
-                return Cipher.getInstance("AES/ECB/PKCS5Padding");
-            }
-            throw unsupported;
+        // 预先将 Android PKCS7Padding 映射为 SunJCE 的 PKCS5Padding，避免每次加密抛并捕获异常。
+        if ("AES/CBC/PKCS7Padding".equalsIgnoreCase(transformation)) {
+            return Cipher.getInstance("AES/CBC/PKCS5Padding");
         }
+        if ("AES/ECB/PKCS7Padding".equalsIgnoreCase(transformation)) {
+            return Cipher.getInstance("AES/ECB/PKCS5Padding");
+        }
+        return Cipher.getInstance(transformation);
     }
 }

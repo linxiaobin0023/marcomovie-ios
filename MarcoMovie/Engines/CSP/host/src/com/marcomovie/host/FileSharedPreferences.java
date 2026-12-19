@@ -14,8 +14,13 @@ import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * SharedPreferences 文件-backed 实现：按 name 分文件（&lt;dir&gt;/&lt;name&gt;.json），
@@ -25,11 +30,20 @@ import java.util.concurrent.ConcurrentHashMap;
 public final class FileSharedPreferences implements SharedPreferences {
     private static final ConcurrentHashMap<String, FileSharedPreferences> CACHE =
             new ConcurrentHashMap<String, FileSharedPreferences>();
+    private static final ExecutorService ASYNC_WRITER = Executors.newSingleThreadExecutor(
+            new ThreadFactory() {
+                @Override public Thread newThread(Runnable r) {
+                    Thread t = new Thread(null, r, "mm-prefs-writer", 1024L * 1024L);
+                    t.setDaemon(true);
+                    return t;
+                }
+            });
 
     private final File file;
     private final HashMap<String, Object> values = new HashMap<String, Object>();
     private final List<OnSharedPreferenceChangeListener> listeners =
             new ArrayList<OnSharedPreferenceChangeListener>();
+    private final AtomicBoolean persistScheduled = new AtomicBoolean(false);
 
     public static FileSharedPreferences forName(File dir, String name) {
         String safe = name == null ? "default" : name.replaceAll("[^A-Za-z0-9._-]", "_");
@@ -249,26 +263,53 @@ public final class FileSharedPreferences implements SharedPreferences {
         }
 
         @Override public boolean commit() {
-            List<String> changed = new ArrayList<String>();
-            boolean ok;
-            synchronized (FileSharedPreferences.this) {
-                if (clearAll) values.clear();
-                for (String key : removals) {
-                    values.remove(key);
-                    changed.add(key);
-                }
-                for (Map.Entry<String, Object> e : pending.entrySet()) {
-                    values.put(e.getKey(), e.getValue());
-                    changed.add(e.getKey());
-                }
-                ok = persistLocked();
-            }
-            for (String key : changed) notifyChanged(key);
-            return ok;
+            return applyChanges(true);
         }
 
         @Override public void apply() {
-            commit();
+            applyChanges(false);
+        }
+
+        private boolean applyChanges(boolean synchronous) {
+            List<String> changed = new ArrayList<String>();
+            boolean dirty = false;
+            boolean ok = true;
+            synchronized (FileSharedPreferences.this) {
+                if (clearAll && !values.isEmpty()) {
+                    values.clear();
+                    dirty = true;
+                }
+                for (String key : removals) {
+                    if (values.containsKey(key)) {
+                        values.remove(key);
+                        changed.add(key);
+                        dirty = true;
+                    }
+                }
+                for (Map.Entry<String, Object> e : pending.entrySet()) {
+                    Object prev = values.get(e.getKey());
+                    if (!Objects.equals(prev, e.getValue())) {
+                        values.put(e.getKey(), e.getValue());
+                        changed.add(e.getKey());
+                        dirty = true;
+                    }
+                }
+                if (dirty) {
+                    if (synchronous) {
+                        persistScheduled.set(false);
+                        ok = persistLocked();
+                    } else if (persistScheduled.compareAndSet(false, true)) {
+                        ASYNC_WRITER.execute(new Runnable() {
+                            @Override public void run() {
+                                persistScheduled.set(false);
+                                persistLocked();
+                            }
+                        });
+                    }
+                }
+            }
+            for (String key : changed) notifyChanged(key);
+            return ok;
         }
     }
 }

@@ -130,6 +130,50 @@ static JavaVM *g_vm = NULL;
 static jclass g_hostClass = NULL;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 
+// 预缓存 SpiderHost 静态方法 ID，消除每次 JNI 调用的 GetStaticMethodID 查找开销。
+typedef struct {
+    const char *name;
+    jmethodID mid;
+} CachedHostMethod;
+
+static CachedHostMethod g_hostMethods[] = {
+    {"configure", NULL},
+    {"ping", NULL},
+    {"proxyPort", NULL},
+    {"configureNativeProxy", NULL},
+    {"syncCloudCookies", NULL},
+    {"convertDex", NULL},
+    {"createSpider", NULL},
+    {"invokeSpider", NULL},
+    {"destroySpider", NULL},
+    {"destroy", NULL},
+    {"missingClassReport", NULL},
+    {"resetMissingReport", NULL},
+};
+static const size_t g_hostMethodCount = sizeof(g_hostMethods) / sizeof(g_hostMethods[0]);
+
+static void cache_host_methods(JNIEnv *env) {
+    const char *sig = "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;";
+    for (size_t i = 0; i < g_hostMethodCount; i++) {
+        jmethodID mid = (*env)->GetStaticMethodID(env, g_hostClass, g_hostMethods[i].name, sig);
+        if ((*env)->ExceptionCheck(env)) {
+            (*env)->ExceptionClear(env);
+            mid = NULL;
+        }
+        g_hostMethods[i].mid = mid;
+    }
+}
+
+static jmethodID lookup_host_method(JNIEnv *env, const char *method) {
+    for (size_t i = 0; i < g_hostMethodCount; i++) {
+        if (g_hostMethods[i].mid && strcmp(g_hostMethods[i].name, method) == 0) {
+            return g_hostMethods[i].mid;
+        }
+    }
+    return (*env)->GetStaticMethodID(
+        env, g_hostClass, method, "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;");
+}
+
 static void set_err(char *buf, int len, const char *msg) {
     if (buf && len > 0) snprintf(buf, len, "%s", msg ? msg : "unknown");
 }
@@ -404,11 +448,12 @@ bool mm_jvm_start(const char *javaHome, const char *hostJar, const char *workDir
         {"-XX:CompileOnly=com/marcomovie/host/NeverCompile.never", NULL},
         {"-XX:CompileCommand=exclude,*.*", NULL},
         {"-XX:-ProfileInterpreter", NULL},
-        {"-XX:ReservedCodeCacheSize=32m", NULL},
-        {"-XX:InitialCodeCacheSize=32m", NULL},
-        {"-XX:NonNMethodCodeHeapSize=16m", NULL},
-        {"-XX:NonProfiledCodeHeapSize=8m", NULL},
-        {"-XX:ProfiledCodeHeapSize=8m", NULL},
+        // Zero 纯解释绝不生成 JIT 机器码，将 CodeCache 收缩至 8MB（原 32MB），省下 ~24MB RSS。
+        {"-XX:ReservedCodeCacheSize=8m", NULL},
+        {"-XX:InitialCodeCacheSize=2m", NULL},
+        {"-XX:NonNMethodCodeHeapSize=4m", NULL},
+        {"-XX:NonProfiledCodeHeapSize=2m", NULL},
+        {"-XX:ProfiledCodeHeapSize=2m", NULL},
         {"-XX:+UseSerialGC", NULL},
         // ios-tools XCFramework 合并库不含 libverify，类验证时
         // verify_byte_codes 符号缺失抛 VerifyError: Could not link
@@ -475,6 +520,7 @@ bool mm_jvm_start(const char *javaHome, const char *hostJar, const char *workDir
         return false;
     }
     g_hostClass = (jclass)(*env)->NewGlobalRef(env, cls);
+    cache_host_methods(env);
     pthread_mutex_unlock(&g_lock);
     return true;
 }
@@ -501,8 +547,7 @@ char *mm_jvm_call_host(const char *method, const char *arg1, const char *arg2,
         goto done;
     }
     {
-        jmethodID mid = (*env)->GetStaticMethodID(
-            env, g_hostClass, method, "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;");
+        jmethodID mid = lookup_host_method(env, method);
         if (!mid) {
             char *e = exception_to_string(env);
             set_err(errBuf, errBufLen, e ? e : "host method not found");

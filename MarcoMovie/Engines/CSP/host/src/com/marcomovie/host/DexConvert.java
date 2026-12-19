@@ -1,6 +1,16 @@
 package com.marcomovie.host;
 
-import com.googlecode.d2j.dex.Dex2jar;
+import com.googlecode.d2j.DexConstants;
+import com.googlecode.d2j.dex.ClassVisitorFactory;
+import com.googlecode.d2j.dex.Dex2Asm;
+import com.googlecode.d2j.dex.DexExceptionHandler;
+import com.googlecode.d2j.dex.ExDex2Asm;
+import com.googlecode.d2j.node.DexAnnotationNode;
+import com.googlecode.d2j.node.DexClassNode;
+import com.googlecode.d2j.node.DexFieldNode;
+import com.googlecode.d2j.node.DexFileNode;
+import com.googlecode.d2j.node.DexMethodNode;
+import com.googlecode.d2j.reader.DexFileReader;
 
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.ClassVisitor;
@@ -70,7 +80,52 @@ import java.util.zip.ZipEntry;
  */
 public final class DexConvert {
 
+    /** 按需单类落盘缓存版本；改写规则升级时递增自动失效旧 .class 缓存。 */
+    static final String LAZY_CACHE_VERSION = "v9-lazy2";
+
     private DexConvert() { }
+
+    /** 异常安全且零磁盘 zipfs 开销的 ExDex2Asm 适配器（全量与单类共用）。 */
+    static final class InMemoryDex2Asm extends ExDex2Asm {
+        InMemoryDex2Asm() {
+            super(METHOD_ERROR_HANDLER);
+        }
+
+        static Object collectClzInfoOpaque(DexFileNode dfn) {
+            return collectClzInfo(dfn);
+        }
+
+        @SuppressWarnings("unchecked")
+        void convertClassWithOpaqueClzMap(int dexVersion,
+                                          DexClassNode dcn,
+                                          ClassVisitorFactory cvf,
+                                          Object clzMap) {
+            convertClass(dexVersion, dcn, cvf, (Map<String, Clz>) clzMap);
+        }
+    }
+
+    static final DexExceptionHandler METHOD_ERROR_HANDLER = new DexExceptionHandler() {
+        @Override public void handleFileException(Exception e) {
+            System.err.println("W/DexConvert: dex 文件级异常: " + e);
+        }
+
+        @Override public void handleMethodTranslateException(
+                com.googlecode.d2j.Method method,
+                DexMethodNode methodNode,
+                MethodVisitor mv,
+                Exception e) {
+            // 生成合法抛出异常体，避免空方法在 COMPUTE_FRAMES 阶段失败。
+            mv.visitCode();
+            mv.visitTypeInsn(Opcodes.NEW, "java/lang/RuntimeException");
+            mv.visitInsn(Opcodes.DUP);
+            mv.visitLdcInsn("d2j translate failed: " + (e == null ? "?" : e.toString()));
+            mv.visitMethodInsn(Opcodes.INVOKESPECIAL,
+                    "java/lang/RuntimeException", "<init>", "(Ljava/lang/String;)V", false);
+            mv.visitInsn(Opcodes.ATHROW);
+            mv.visitMaxs(3, 1);
+            mv.visitEnd();
+        }
+    };
 
     /** 转换统计。 */
     public static final class Stats {
@@ -95,27 +150,14 @@ public final class DexConvert {
         File parent = outputJar.getParentFile();
         if (parent != null && !parent.exists()) parent.mkdirs();
         Stats stats = new Stats();
-        // 第一遍：全部 dex 转 class 字节收集（同名先到先得）+ assets。
-        Map<String, byte[]> classes = new LinkedHashMap<String, byte[]>();
+        // 第一遍：零临时 zip 文件，dex2jar 直接在内存输出 ASM ClassNode（同名先到先得）+ assets。
+        Map<String, ClassNode> nodes = new LinkedHashMap<String, ClassNode>();
         Map<String, byte[]> assets = new LinkedHashMap<String, byte[]>();
         if (isRawDex(input)) {
             byte[] dexBytes = readAll(new FileInputStream(input));
-            collectOneDex(dexBytes, parent, classes, stats);
+            collectOneDexInMemory(dexBytes, nodes, stats);
         } else {
-            collectJar(input, dexEntries, parent, classes, assets, stats);
-        }
-        // 解析全部类节点（构造器合成需改目标类本身，不能流式逐类）。
-        Map<String, ClassNode> nodes = new LinkedHashMap<String, ClassNode>();
-        for (Map.Entry<String, byte[]> e : classes.entrySet()) {
-            try {
-                ClassNode node = new ClassNode();
-                new ClassReader(e.getValue()).accept(
-                        node, ClassReader.EXPAND_FRAMES);
-                nodes.put(e.getKey(), node);
-            } catch (Throwable t) {
-                // 解析失败的类原样保留（写出时走原始字节）。
-                nodes.put(e.getKey(), null);
-            }
+            collectJar(input, dexEntries, nodes, assets, stats);
         }
         Hierarchy hierarchy = new Hierarchy(nodes.values());
         Map<String, byte[]> synthesized = new LinkedHashMap<String, byte[]>();
@@ -139,9 +181,8 @@ public final class DexConvert {
         JarOutputStream jos = new JarOutputStream(new FileOutputStream(tmpOut));
         try {
             for (Map.Entry<String, ClassNode> e : nodes.entrySet()) {
-                byte[] fixed = e.getValue() == null
-                        ? classes.get(e.getKey())
-                        : writeClass(e.getValue(), hierarchy);
+                if (e.getValue() == null) continue;
+                byte[] fixed = writeClass(e.getValue(), hierarchy);
                 jos.putNextEntry(new JarEntry(e.getKey()));
                 jos.write(fixed);
                 jos.closeEntry();
@@ -190,7 +231,7 @@ public final class DexConvert {
     }
 
     private static void collectJar(File jarFile, List<String> dexEntries,
-                                   File parent, Map<String, byte[]> classes,
+                                   Map<String, ClassNode> nodes,
                                    Map<String, byte[]> assets, Stats stats)
             throws Exception {
         JarFile jar = new JarFile(jarFile);
@@ -217,7 +258,7 @@ public final class DexConvert {
                             "convertDex: dex 条目不存在: " + dexName);
                 }
                 byte[] dexBytes = readAll(jar.getInputStream(dexEntry));
-                collectOneDex(dexBytes, parent, classes, stats);
+                collectOneDexInMemory(dexBytes, nodes, stats);
             }
             java.util.Enumeration<JarEntry> e = jar.entries();
             while (e.hasMoreElements()) {
@@ -234,41 +275,42 @@ public final class DexConvert {
         }
     }
 
-    private static void collectOneDex(byte[] dexBytes, File parent,
-                                      Map<String, byte[]> classes,
-                                      Stats stats) throws Exception {
-        File tmpJar = File.createTempFile("mm-dex2jar-", ".jar", parent);
-        try {
-            Dex2jar.from(new CompatibleDexReader(dexBytes)).to(tmpJar.toPath());
-            stats.dexCount++;
-            JarFile converted = new JarFile(tmpJar);
-            try {
-                java.util.Enumeration<JarEntry> ce = converted.entries();
-                while (ce.hasMoreElements()) {
-                    JarEntry entry = ce.nextElement();
-                    String name = entry.getName();
-                    if (entry.isDirectory() || !name.endsWith(".class")) {
-                        continue;
-                    }
-                    if (classes.containsKey(name)) {
-                        stats.conflictCount++;
-                        continue;
-                    }
-                    classes.put(name, readAll(converted.getInputStream(entry)));
+    /** 零临时 zipfs：直接将 DEX 转成内存 ASM ClassNode，省去整包 zip 读写与二次 ClassReader 解析。 */
+    private static void collectOneDexInMemory(byte[] dexBytes,
+                                              final Map<String, ClassNode> nodes,
+                                              final Stats stats) throws Exception {
+        DexFileNode dfn = new DexFileNode();
+        new CompatibleDexReader(dexBytes).accept(dfn, DexFileReader.IGNORE_READ_EXCEPTION);
+        stats.dexCount++;
+        new InMemoryDex2Asm().convertDex(dfn, new ClassVisitorFactory() {
+            @Override public ClassVisitor create(String name) {
+                String entryName = name + ".class";
+                if (nodes.containsKey(entryName)) {
+                    stats.conflictCount++;
+                    return null;
                 }
-            } finally {
-                converted.close();
+                ClassNode cn = new ClassNode(Opcodes.ASM9);
+                nodes.put(entryName, cn);
+                return cn;
             }
-        } finally {
-            tmpJar.delete();
+        });
+    }
+
+    /** 轻量方法签名（供 LazyDexClassLoader 头文件扫描合成抽象类实现用）。 */
+    static final class MethodSig {
+        final int access;
+        final String name;
+        final String desc;
+        MethodSig(int access, String name, String desc) {
+            this.access = access;
+            this.name = name;
+            this.desc = desc;
         }
     }
 
-    // ---- 类层级表 ----
-
     /**
      * 插件类层级（类名 → 父类/接口）+ 字段泛型签名 + TypeToken 类集合。
-     * host 类（java/android/gson/okhttp 垫片）层级经反射补，缓存。
+     * 同时支持全量 ClassNode 构造（convertDex）与头文件轻量构造（LazyDexClassLoader）。
      */
     static final class Hierarchy {
         final Map<String, String> superOf = new HashMap<String, String>();
@@ -282,17 +324,27 @@ public final class DexConvert {
         private final Map<String, Boolean> hostKnown =
                 new HashMap<String, Boolean>();
 
-        /** 类节点表（构造器/抽象方法合成用）。 */
+        /** 类节点表（全量模式填充）。 */
         final Map<String, ClassNode> nodesByName =
                 new HashMap<String, ClassNode>();
+        /** 全部插件类名集合（全量与按需模式均填充）。 */
+        final Set<String> knownPluginClasses = new HashSet<String>();
+        /** 类访问标志（ACC_INTERFACE / ACC_ABSTRACT 等）。 */
+        final Map<String, Integer> accessOf = new HashMap<String, Integer>();
+        /** 头文件模式下各插件类的方法签名表（供抽象子类合成用）。 */
+        final Map<String, List<MethodSig>> headerMethods =
+                new HashMap<String, List<MethodSig>>();
         /** 已有构造器："类名 描述符"。 */
-        final Set<String> existingCtors = new HashSet<String>();
+        final Set<String> existingCtors =
+                Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap<String, Boolean>());
 
         Hierarchy(java.util.Collection<ClassNode> nodes) {
             for (ClassNode node : nodes) {
                 if (node == null) continue;
                 String name = node.name;
                 nodesByName.put(name, node);
+                knownPluginClasses.add(name);
+                accessOf.put(name, Integer.valueOf(node.access));
                 superOf.put(name, node.superName);
                 List<String> ifaces = new ArrayList<String>();
                 if (node.interfaces != null) ifaces.addAll(node.interfaces);
@@ -324,12 +376,93 @@ public final class DexConvert {
                     }
                 }
             }
-            // host Gson TypeToken 同样会被 R8 内联直接实例化。
             typeTokenClasses.add("com/google/gson/reflect/TypeToken");
         }
 
+        /** 按需模式构造函数：仅从 SKIP_CODE 头文件 DexFileNode 构建完整继承/签名/构造器图。 */
+        Hierarchy() {
+            typeTokenClasses.add("com/google/gson/reflect/TypeToken");
+        }
+
+        void addDexHeaderClass(DexClassNode dcn) {
+            String name = dexDescToInternal(dcn.className);
+            if (name == null || !knownPluginClasses.add(name)) return;
+            accessOf.put(name, Integer.valueOf(dcn.access));
+            superOf.put(name, dexDescToInternal(dcn.superClass));
+            List<String> ifaces = new ArrayList<String>();
+            if (dcn.interfaceNames != null) {
+                for (String itf : dcn.interfaceNames) {
+                    String internal = dexDescToInternal(itf);
+                    if (internal != null) ifaces.add(internal);
+                }
+            }
+            interfacesOf.put(name, ifaces);
+            if (dcn.fields != null) {
+                for (DexFieldNode f : dcn.fields) {
+                    String sig = extractDexSignature(f.anns);
+                    if (sig != null) {
+                        fieldSignatures.put(
+                                name + "." + f.field.getName() + ":" + f.field.getType(),
+                                sig);
+                    }
+                }
+            }
+            if (dcn.methods != null) {
+                List<MethodSig> sigs = new ArrayList<MethodSig>(dcn.methods.size());
+                for (DexMethodNode m : dcn.methods) {
+                    String mName = m.method.getName();
+                    String mDesc = m.method.getDesc();
+                    if ("<init>".equals(mName)) {
+                        existingCtors.add(name + " " + mDesc);
+                    }
+                    sigs.add(new MethodSig(m.access, mName, mDesc));
+                }
+                headerMethods.put(name, sigs);
+            }
+        }
+
+        boolean isPluginClass(String internalName) {
+            return internalName != null && knownPluginClasses.contains(internalName);
+        }
+
+        int classAccess(String internalName) {
+            Integer acc = accessOf.get(internalName);
+            return acc != null ? acc.intValue() : 0;
+        }
+
+        static String dexDescToInternal(String desc) {
+            if (desc == null || desc.isEmpty()) return null;
+            if (desc.startsWith("L") && desc.endsWith(";") && desc.length() > 2) {
+                return desc.substring(1, desc.length() - 1);
+            }
+            return desc;
+        }
+
+        private static String extractDexSignature(List<DexAnnotationNode> anns) {
+            if (anns == null) return null;
+            for (DexAnnotationNode ann : anns) {
+                if (!"Ldalvik/annotation/Signature;".equals(ann.type) || ann.items == null) {
+                    continue;
+                }
+                for (DexAnnotationNode.Item item : ann.items) {
+                    if (!"value".equals(item.name) || item.value == null) continue;
+                    if (item.value instanceof Object[]) {
+                        Object[] arr = (Object[]) item.value;
+                        StringBuilder sb = new StringBuilder();
+                        for (Object o : arr) {
+                            if (o != null) sb.append(o);
+                        }
+                        if (sb.length() > 0) return sb.toString();
+                    } else if (item.value instanceof String) {
+                        return (String) item.value;
+                    }
+                }
+            }
+            return null;
+        }
+
         /** host 类层级反射补录（插件类已在表内，不走反射加载）。 */
-        private void ensureHost(String name) {
+        private synchronized void ensureHost(String name) {
             if (superOf.containsKey(name) || hostKnown.containsKey(name)) return;
             hostKnown.put(name, Boolean.TRUE);
             try {
@@ -512,6 +645,24 @@ public final class DexConvert {
             node.accept(fallbackVisitor);
             return fallback.toByteArray();
         }
+    }
+
+    /** 单类按需 ASM 改写与写出入口（供 LazyDexClassLoader 调用）。 */
+    static byte[] rewriteSingleClass(ClassNode node,
+                                     Hierarchy hierarchy,
+                                     Map<String, byte[]> synthesized,
+                                     Map<String, Set<String>> neededCtors) {
+        fixInterfaceCompatibility(node);
+        rewriteKnownNativeClasses(node);
+        rewriteTypeTokenNews(node, hierarchy, synthesized);
+        rewriteNetworkCalls(node);
+        rewriteNewObject(node, hierarchy, synthesized, neededCtors);
+        rewriteWrongInit(node, hierarchy, neededCtors);
+        rewriteSuperInit(node, hierarchy, neededCtors);
+        collectMissingCtors(node, hierarchy, neededCtors);
+        synthesizeConstructorsForNode(node, hierarchy, neededCtors);
+        injectStackGuardsSingleClass(node);
+        return writeClass(node, hierarchy);
     }
 
     /** 兼容旧调用（单类无层级表时退化为原行为）。 */
@@ -704,7 +855,7 @@ public final class DexConvert {
                 MethodInsnNode m = (MethodInsnNode) insn;
                 if (m.getOpcode() == Opcodes.INVOKESPECIAL
                         && "<init>".equals(m.name)
-                        && hierarchy.nodesByName.containsKey(m.owner)
+                        && hierarchy.isPluginClass(m.owner)
                         && !hierarchy.existingCtors.contains(
                                 m.owner + " " + m.desc)) {
                     needCtor(neededCtors, m.owner, m.desc);
@@ -729,7 +880,7 @@ public final class DexConvert {
                 TypeInsnNode typeInsn = (TypeInsnNode) insns[i];
                 if (typeInsn.getOpcode() != Opcodes.NEW
                         || "java/lang/Object".equals(typeInsn.desc)
-                        || !hierarchy.nodesByName.containsKey(typeInsn.desc)) {
+                        || !hierarchy.isPluginClass(typeInsn.desc)) {
                     continue;
                 }
                 int localSlot = -1;
@@ -820,7 +971,7 @@ public final class DexConvert {
                         && !m.owner.equals(node.name)
                         && hierarchy.isAssignable(m.owner, node.name)) {
                     m.owner = node.superName;
-                    if (hierarchy.nodesByName.containsKey(node.superName)) {
+                    if (hierarchy.isPluginClass(node.superName)) {
                         needCtor(neededCtors, node.superName, m.desc);
                     }
                 }
@@ -1142,7 +1293,7 @@ public final class DexConvert {
                 FieldInsnNode f = (FieldInsnNode) insns[j];
                 if (fieldOwner == null
                         && (localSlot < 0 || receiverMatches)
-                        && hierarchy.nodesByName.containsKey(f.owner)
+                        && hierarchy.isPluginClass(f.owner)
                         && isStrictSubclass(f.owner, newType, hierarchy)) {
                     fieldOwner = f.owner;
                 }
@@ -1217,10 +1368,10 @@ public final class DexConvert {
             // 字段）；字段类型是 String 等具体值类型时对象是接收者。
             if (fieldType != null && fieldOwner != null
                     && !hierarchy.isAssignable(fieldType, fieldOwner)) {
-                ClassNode ft = hierarchy.nodesByName.get(fieldType);
-                if (ft != null && (ft.access
-                        & (Opcodes.ACC_INTERFACE
-                                | Opcodes.ACC_ABSTRACT)) != 0) {
+                if (hierarchy.isPluginClass(fieldType)
+                        && (hierarchy.classAccess(fieldType)
+                                & (Opcodes.ACC_INTERFACE
+                                        | Opcodes.ACC_ABSTRACT)) != 0) {
                     return fieldType;
                 }
             }
@@ -1284,8 +1435,7 @@ public final class DexConvert {
             String candidate, String initDesc, Hierarchy hierarchy,
             Map<String, byte[]> synthesized,
             Map<String, Set<String>> neededCtors) {
-        ClassNode target = hierarchy.nodesByName.get(candidate);
-        if (target == null) {
+        if (!hierarchy.isPluginClass(candidate)) {
             // host 类（如 java/util/ArrayList 被降级时）：仅在确为可实例化具体类
             // 且具备对应构造器时才改写，杜绝把 new Object() 错改成 new java/util/Map()。
             try {
@@ -1302,8 +1452,9 @@ public final class DexConvert {
                 return null;
             }
         }
-        boolean isInterface = (target.access & Opcodes.ACC_INTERFACE) != 0;
-        boolean isAbstract = (target.access & Opcodes.ACC_ABSTRACT) != 0;
+        int access = hierarchy.classAccess(candidate);
+        boolean isInterface = (access & Opcodes.ACC_INTERFACE) != 0;
+        boolean isAbstract = (access & Opcodes.ACC_ABSTRACT) != 0;
         if (!isInterface && !isAbstract) return candidate;
         String implName = candidate + "$mmImpl";
         if (!synthesized.containsKey(implName)) {
@@ -1312,8 +1463,7 @@ public final class DexConvert {
             // 合成类构造器已自带，父类构造器缺失时补合成。
             if (!isInterface) {
                 String sup = hierarchy.superOf.get(candidate);
-                if (sup != null
-                        && hierarchy.nodesByName.containsKey(sup)) {
+                if (sup != null && hierarchy.isPluginClass(sup)) {
                     needCtor(neededCtors, sup, "()V");
                 }
                 needCtor(neededCtors, candidate, "()V");
@@ -1346,11 +1496,11 @@ public final class DexConvert {
         ctor.visitMaxs(1, 1);
         ctor.visitEnd();
         // 收集候选类及祖先全部抽象方法（去重），默认返回实现。
-        Map<String, MethodNode> abstractMethods =
-                new LinkedHashMap<String, MethodNode>();
+        Map<String, MethodSig> abstractMethods =
+                new LinkedHashMap<String, MethodSig>();
         collectAbstractMethods(candidate, hierarchy, abstractMethods,
                 new HashSet<String>());
-        for (MethodNode m : abstractMethods.values()) {
+        for (MethodSig m : abstractMethods.values()) {
             if (m == null || "<init>".equals(m.name)
                     || "<clinit>".equals(m.name)) {
                 continue;
@@ -1398,23 +1548,34 @@ public final class DexConvert {
 
     private static void collectAbstractMethods(
             String name, Hierarchy hierarchy,
-            Map<String, MethodNode> out, Set<String> seen) {
+            Map<String, MethodSig> out, Set<String> seen) {
         if (name == null || !seen.add(name)) return;
         ClassNode node = hierarchy.nodesByName.get(name);
         if (node != null) {
             for (MethodNode m : node.methods) {
                 if ((m.access & Opcodes.ACC_ABSTRACT) != 0) {
-                    // 不能用 putIfAbsent：具体实现占位值为 null，
-                    // putIfAbsent 会把 null 当缺失而覆盖。
                     if (!out.containsKey(m.name + m.desc)) {
-                        out.put(m.name + m.desc, m);
+                        out.put(m.name + m.desc, new MethodSig(m.access, m.name, m.desc));
                     }
                 } else if (!"<init>".equals(m.name)
                         && !"<clinit>".equals(m.name)) {
-                    // 已有具体（含 final）实现：合成类再写会
-                    // IncompatibleClassChangeError，必须排除。
                     out.remove(m.name + m.desc);
                     out.put(m.name + m.desc, null);
+                }
+            }
+        } else {
+            List<MethodSig> sigs = hierarchy.headerMethods.get(name);
+            if (sigs != null) {
+                for (MethodSig m : sigs) {
+                    if ((m.access & Opcodes.ACC_ABSTRACT) != 0) {
+                        if (!out.containsKey(m.name + m.desc)) {
+                            out.put(m.name + m.desc, m);
+                        }
+                    } else if (!"<init>".equals(m.name)
+                            && !"<clinit>".equals(m.name)) {
+                        out.remove(m.name + m.desc);
+                        out.put(m.name + m.desc, null);
+                    }
                 }
             }
         }
@@ -1426,6 +1587,72 @@ public final class DexConvert {
                 collectAbstractMethods(iface, hierarchy, out, seen);
             }
         }
+    }
+
+    /** 为单个按需加载类合成所有已登记的缺失构造器（并沿父类链继续登记缺失的父类构造器）。 */
+    static void synthesizeConstructorsForNode(
+            ClassNode node, Hierarchy hierarchy,
+            Map<String, Set<String>> neededCtors) {
+        if ((node.access & Opcodes.ACC_INTERFACE) != 0) return;
+        Set<String> reqs = neededCtors.get(node.name);
+        if (reqs == null || reqs.isEmpty()) return;
+        List<String> descs;
+        synchronized (reqs) {
+            descs = new ArrayList<String>(reqs);
+        }
+        Set<String> present = new HashSet<String>();
+        for (MethodNode m : node.methods) {
+            if ("<init>".equals(m.name)) present.add(m.desc);
+        }
+        String sup = node.superName == null ? "java/lang/Object" : node.superName;
+        for (String desc : descs) {
+            if (present.contains(desc)) continue;
+            present.add(desc);
+            boolean superInJar = hierarchy.isPluginClass(sup);
+            boolean superHasSame = hierarchy.existingCtors.contains(sup + " " + desc)
+                    || (neededCtors.containsKey(sup) && neededCtors.get(sup).contains(desc));
+            if (superInJar && !superHasSame && !hierarchy.existingCtors.contains(sup + " ()V")) {
+                needCtor(neededCtors, sup, "()V");
+            }
+            MethodNode ctor = buildForwardingCtor(sup, desc, superHasSame, superInJar);
+            node.methods.add(ctor);
+            hierarchy.existingCtors.add(node.name + " " + desc);
+        }
+    }
+
+    private static MethodNode buildForwardingCtor(String sup, String desc,
+                                                  boolean superHasSame, boolean superInJar) {
+        MethodNode ctor = new MethodNode(Opcodes.ACC_PUBLIC, "<init>", desc, null, null);
+        InsnList insns = new InsnList();
+        insns.add(new org.objectweb.asm.tree.VarInsnNode(Opcodes.ALOAD, 0));
+        if (superHasSame) {
+            int slot = 1;
+            for (org.objectweb.asm.Type arg : org.objectweb.asm.Type.getArgumentTypes(desc)) {
+                insns.add(new org.objectweb.asm.tree.VarInsnNode(arg.getOpcode(Opcodes.ILOAD), slot));
+                slot += arg.getSize();
+            }
+            insns.add(new MethodInsnNode(Opcodes.INVOKESPECIAL, sup, "<init>", desc, false));
+        } else if (superInJar || hostHasCtor(sup, "()V")) {
+            insns.add(new MethodInsnNode(Opcodes.INVOKESPECIAL, sup, "<init>", "()V", false));
+        } else {
+            String hostDesc = hostCtorDesc(sup);
+            for (org.objectweb.asm.Type arg : org.objectweb.asm.Type.getArgumentTypes(hostDesc)) {
+                insns.add(defaultValueInsn(arg));
+            }
+            insns.add(new MethodInsnNode(Opcodes.INVOKESPECIAL, sup, "<init>", hostDesc, false));
+        }
+        insns.add(new InsnNode(Opcodes.RETURN));
+        ctor.instructions = insns;
+        ctor.maxStack = 16;
+        ctor.maxLocals = 16;
+        return ctor;
+    }
+
+    /** 单类内递归环注入（自递归与同类互递归），O(methods) 无全包图构建开销。 */
+    static void injectStackGuardsSingleClass(ClassNode node) {
+        if (node == null || node.methods == null || node.methods.isEmpty()) return;
+        Map<String, ClassNode> single = Collections.singletonMap(node.name + ".class", node);
+        injectStackGuards(single);
     }
 
     /**

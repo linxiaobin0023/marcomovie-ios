@@ -6,10 +6,12 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.HttpURLConnection;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
+import java.net.URL;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
@@ -17,6 +19,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -39,14 +42,33 @@ public final class CspProxyServer {
     private static final long WORKER_STACK_BYTES = 4L * 1024L * 1024L;
     private static final int MAX_HEADER_BYTES = 64 * 1024;
     private static final int MAX_BODY_BYTES = 1024 * 1024;
+    /** 流式写回块大小（128KB，较 16KB 减少 8x Zero 解释器循环与 syscall）。 */
+    private static final int STREAM_COPY_BUFFER_BYTES = 128 * 1024;
+    private static final int KEEP_ALIVE_IDLE_MS = 15_000;
+    private static final int MAX_KEEP_ALIVE_REQUESTS = 64;
+
+    private static final ThreadLocal<Boolean> IN_PROXY_THREAD = new ThreadLocal<Boolean>();
 
     private static final Object LOCK = new Object();
     private static volatile ServerSocket serverSocket;
     private static volatile int boundPort = -1;
     private static volatile ExecutorService workers;
     private static final AtomicInteger WORKER_SEQ = new AtomicInteger(0);
+    private static volatile int nativeProxyPort = -1;
+    private static volatile String nativeProxySecret = "";
 
     private CspProxyServer() { }
+
+    /** 当前线程是否为 CspProxyServer 流式媒体工作线程（供 OkHttpGuard 豁免长视频 callTimeout）。 */
+    static boolean isProxyThread() {
+        return Boolean.TRUE.equals(IN_PROXY_THREAD.get());
+    }
+
+    /** 注册 Swift NativeMediaProxyServer 端口与鉴权密钥（用于将带自定义头的上游直链交棒给原生硬件 TLS）。 */
+    static void configureNativeProxy(int port, String secret) {
+        nativeProxyPort = (port > 0 && port <= 65535) ? port : -1;
+        nativeProxySecret = secret == null ? "" : secret;
+    }
 
     /** 启动本地代理（幂等），返回绑定端口（失败返回 -1）。 */
     public static int ensureStarted() {
@@ -76,7 +98,7 @@ public final class CspProxyServer {
                             return t;
                         }
                     },
-                    new ThreadPoolExecutor.CallerRunsPolicy());
+                    new ThreadPoolExecutor.AbortPolicy());
             pool.allowCoreThreadTimeOut(true);
             workers = pool;
 
@@ -132,11 +154,20 @@ public final class CspProxyServer {
                     closeQuietly(client);
                     continue;
                 }
-                pool.execute(new Runnable() {
-                    @Override public void run() {
-                        handleClient(client);
-                    }
-                });
+                try {
+                    pool.execute(new Runnable() {
+                        @Override public void run() {
+                            handleClient(client);
+                        }
+                    });
+                } catch (RejectedExecutionException overloaded) {
+                    // 绝不在 acceptThread 同步跑业务（CallerRunsPolicy 会卡死所有新连接/心跳）
+                    try {
+                        writeSimple(client.getOutputStream(), 503,
+                                "text/plain; charset=utf-8", "proxy busy", false);
+                    } catch (Exception ignored) { }
+                    closeQuietly(client);
+                }
             } catch (IOException e) {
                 if (!ss.isClosed()) {
                     System.err.println("W/CspProxyServer: accept error: " + e);
@@ -146,118 +177,126 @@ public final class CspProxyServer {
     }
 
     private static void handleClient(Socket socket) {
+        IN_PROXY_THREAD.set(Boolean.TRUE);
         try {
-            socket.setSoTimeout(30000);
             socket.setTcpNoDelay(true);
-            InputStream rawIn = new BufferedInputStream(socket.getInputStream(), 8192);
+            InputStream rawIn = new BufferedInputStream(socket.getInputStream(), 16384);
             OutputStream out = socket.getOutputStream();
 
-            String requestLine = readLine(rawIn);
-            if (requestLine == null || requestLine.isEmpty()) {
-                return;
-            }
-            String[] parts = requestLine.split(" ");
-            if (parts.length < 2) {
-                writeSimple(out, 400, "text/plain; charset=utf-8", "bad request");
-                return;
-            }
-            String method = parts[0].toUpperCase(Locale.ROOT);
-            String target = parts[1];
-
-            LinkedHashMap<String, String> reqHeaders = new LinkedHashMap<String, String>();
-            int headerBytes = requestLine.length();
-            while (true) {
-                String line = readLine(rawIn);
-                if (line == null || line.isEmpty()) break;
-                headerBytes += line.length() + 2;
-                if (headerBytes > MAX_HEADER_BYTES) {
-                    writeSimple(out, 431, "text/plain; charset=utf-8", "headers too large");
+            for (int reqCount = 0; reqCount < MAX_KEEP_ALIVE_REQUESTS; reqCount++) {
+                socket.setSoTimeout(reqCount == 0 ? 30000 : KEEP_ALIVE_IDLE_MS);
+                String requestLine = readLine(rawIn);
+                if (requestLine == null || requestLine.isEmpty()) {
                     return;
                 }
-                int colon = line.indexOf(':');
-                if (colon > 0) {
-                    String name = line.substring(0, colon).trim().toLowerCase(Locale.ROOT);
-                    String val = line.substring(colon + 1).trim();
-                    reqHeaders.put(name, val);
+                String[] parts = requestLine.split(" ");
+                if (parts.length < 2) {
+                    writeSimple(out, 400, "text/plain; charset=utf-8", "bad request", false);
+                    return;
                 }
-            }
+                String method = parts[0].toUpperCase(Locale.ROOT);
+                String target = parts[1];
+                String httpVersion = parts.length >= 3 ? parts[2] : "HTTP/1.1";
 
-            if ("OPTIONS".equals(method)) {
-                writeOptions(out);
-                return;
-            }
-
-            // 解析 path 与 query
-            String path = target;
-            String query = "";
-            int qIdx = target.indexOf('?');
-            if (qIdx >= 0) {
-                path = target.substring(0, qIdx);
-                query = target.substring(qIdx + 1);
-            }
-
-            // 心跳快速通道：零反射/零锁，直接返回 "ok"
-            LinkedHashMap<String, String> params = new LinkedHashMap<String, String>();
-            // 先塞 HTTP 请求头（小写键，对齐 CatVod / FongMi 代理契约）
-            for (Map.Entry<String, String> h : reqHeaders.entrySet()) {
-                params.put(h.getKey(), h.getValue());
-            }
-            // 再覆盖 query 参数（query 优先于请求头同名字段）
-            parseQuery(query, params);
-            if ("ck".equals(params.get("do"))) {
-                writeSimple(out, 200, "text/plain; charset=utf-8", "ok");
-                return;
-            }
-
-            // 读取可选 POST 小请求体
-            if ("POST".equals(method) || "PUT".equals(method)) {
-                int contentLen = parseIntSafe(reqHeaders.get("content-length"), 0);
-                if (contentLen > 0 && contentLen <= MAX_BODY_BYTES) {
-                    byte[] body = readExact(rawIn, contentLen);
-                    String contentType = reqHeaders.get("content-type");
-                    if (contentType != null && contentType.toLowerCase(Locale.ROOT)
-                            .contains("application/x-www-form-urlencoded")) {
-                        parseQuery(new String(body, StandardCharsets.UTF_8), params);
-                    } else if (!params.containsKey("body")) {
-                        params.put("body", new String(body, StandardCharsets.UTF_8));
+                LinkedHashMap<String, String> reqHeaders = new LinkedHashMap<String, String>();
+                int headerBytes = requestLine.length();
+                while (true) {
+                    String line = readLine(rawIn);
+                    if (line == null || line.isEmpty()) break;
+                    headerBytes += line.length() + 2;
+                    if (headerBytes > MAX_HEADER_BYTES) {
+                        writeSimple(out, 431, "text/plain; charset=utf-8", "headers too large", false);
+                        return;
+                    }
+                    int colon = line.indexOf(':');
+                    if (colon > 0) {
+                        String name = line.substring(0, colon).trim().toLowerCase(Locale.ROOT);
+                        String val = line.substring(colon + 1).trim();
+                        reqHeaders.put(name, val);
                     }
                 }
-            }
 
-            // 兼容 /proxy/<subpath> 形态
-            if (path.startsWith("/proxy/") && path.length() > 7) {
-                String sub = path.substring(7);
-                if (!params.containsKey("subpath")) {
-                    params.put("subpath", sub);
+                String connHeader = reqHeaders.get("connection");
+                boolean wantsKeepAlive = "HTTP/1.1".equalsIgnoreCase(httpVersion)
+                        ? (connHeader == null || !connHeader.toLowerCase(Locale.ROOT).contains("close"))
+                        : (connHeader != null && connHeader.toLowerCase(Locale.ROOT).contains("keep-alive"));
+
+                if ("OPTIONS".equals(method)) {
+                    writeOptions(out, wantsKeepAlive);
+                    if (!wantsKeepAlive) return;
+                    continue;
                 }
-                if (!params.containsKey("do") && !sub.isEmpty()) {
-                    int slash = sub.indexOf('/');
-                    params.put("do", slash > 0 ? sub.substring(0, slash) : sub);
+
+                String path = target;
+                String query = "";
+                int qIdx = target.indexOf('?');
+                if (qIdx >= 0) {
+                    path = target.substring(0, qIdx);
+                    query = target.substring(qIdx + 1);
                 }
-            }
 
-            if (!path.startsWith("/proxy") && !"/".equals(path)) {
-                writeSimple(out, 404, "text/plain; charset=utf-8", "not found");
-                return;
-            }
+                LinkedHashMap<String, String> params = new LinkedHashMap<String, String>();
+                for (Map.Entry<String, String> h : reqHeaders.entrySet()) {
+                    params.put(h.getKey(), h.getValue());
+                }
+                parseQuery(query, params);
+                if ("ck".equals(params.get("do"))) {
+                    writeSimple(out, 200, "text/plain; charset=utf-8", "ok", wantsKeepAlive);
+                    if (!wantsKeepAlive) return;
+                    continue;
+                }
 
-            Object[] result;
-            try {
-                result = SpiderHost.invokeProxy(params);
-            } catch (Throwable t) {
-                System.err.println("W/CspProxyServer: proxy error do="
-                        + params.get("do") + ": " + t);
-                writeSimple(out, 500, "text/plain; charset=utf-8",
-                        "proxy error: " + t.getMessage());
-                return;
-            }
+                if ("POST".equals(method) || "PUT".equals(method)) {
+                    int contentLen = parseIntSafe(reqHeaders.get("content-length"), 0);
+                    if (contentLen > 0 && contentLen <= MAX_BODY_BYTES) {
+                        byte[] body = readExact(rawIn, contentLen);
+                        String contentType = reqHeaders.get("content-type");
+                        if (contentType != null && contentType.toLowerCase(Locale.ROOT)
+                                .contains("application/x-www-form-urlencoded")) {
+                            parseQuery(new String(body, StandardCharsets.UTF_8), params);
+                        } else if (!params.containsKey("body")) {
+                            params.put("body", new String(body, StandardCharsets.UTF_8));
+                        }
+                    }
+                }
 
-            if (result == null || result.length == 0) {
-                writeSimple(out, 404, "text/plain; charset=utf-8", "proxy not handled");
-                return;
-            }
+                if (path.startsWith("/proxy/") && path.length() > 7) {
+                    String sub = path.substring(7);
+                    if (!params.containsKey("subpath")) {
+                        params.put("subpath", sub);
+                    }
+                    if (!params.containsKey("do") && !sub.isEmpty()) {
+                        int slash = sub.indexOf('/');
+                        params.put("do", slash > 0 ? sub.substring(0, slash) : sub);
+                    }
+                }
 
-            writeProxyResult(out, "HEAD".equals(method), result);
+                if (!path.startsWith("/proxy") && !"/".equals(path)) {
+                    writeSimple(out, 404, "text/plain; charset=utf-8", "not found", wantsKeepAlive);
+                    if (!wantsKeepAlive) return;
+                    continue;
+                }
+
+                Object[] result;
+                try {
+                    result = SpiderHost.invokeProxy(params);
+                } catch (Throwable t) {
+                    System.err.println("W/CspProxyServer: proxy error do="
+                            + params.get("do") + ": " + t);
+                    writeSimple(out, 500, "text/plain; charset=utf-8",
+                            "proxy error: " + t.getMessage(), false);
+                    return;
+                }
+
+                if (result == null || result.length == 0) {
+                    writeSimple(out, 404, "text/plain; charset=utf-8", "proxy not handled", wantsKeepAlive);
+                    if (!wantsKeepAlive) return;
+                    continue;
+                }
+
+                boolean keepOpen = writeProxyResult(out, "HEAD".equals(method), result, wantsKeepAlive);
+                if (!keepOpen) return;
+            }
         } catch (SocketTimeoutException ignored) {
             // 客户端超时关闭，安静退出
         } catch (IOException ignored) {
@@ -265,11 +304,14 @@ public final class CspProxyServer {
         } catch (Throwable t) {
             System.err.println("W/CspProxyServer: unexpected error: " + t);
         } finally {
+            IN_PROXY_THREAD.remove();
             closeQuietly(socket);
         }
     }
 
-    private static void writeProxyResult(OutputStream out, boolean headOnly, Object[] result)
+    /** 写回插件代理响应，返回本次连接是否可以复用 Keep-Alive。 */
+    private static boolean writeProxyResult(OutputStream out, boolean headOnly,
+                                            Object[] result, boolean allowKeepAlive)
             throws IOException {
         int status = 200;
         if (result[0] instanceof Number) {
@@ -319,11 +361,37 @@ public final class CspProxyServer {
         if (status >= 300 && status < 400 && !hasLocation) {
             if (mime.startsWith("http://") || mime.startsWith("https://")) {
                 headers.put("Location", mime);
+                hasLocation = true;
                 mime = "text/plain; charset=utf-8";
             } else if (fixedBytes != null && fixedBytes.length > 0 && fixedBytes.length < 4096) {
                 String maybeUrl = new String(fixedBytes, StandardCharsets.UTF_8).trim();
                 if (maybeUrl.startsWith("http://") || maybeUrl.startsWith("https://")) {
                     headers.put("Location", maybeUrl);
+                    hasLocation = true;
+                }
+            }
+        }
+
+        // 若插件返回 3xx 重定向且附带自定义上游请求头（User-Agent/Referer/Cookie/Origin），
+        // 自动交棒给 Swift NativeMediaProxyServer（硬件 BoringSSL + HTTP/2，避免播放器直连丢头）。
+        if (status >= 300 && status < 400 && hasLocation && nativeProxyPort > 0) {
+            String loc = null;
+            LinkedHashMap<String, String> upstreamHeaders = new LinkedHashMap<String, String>();
+            for (Map.Entry<String, String> h : headers.entrySet()) {
+                String lower = h.getKey().toLowerCase(Locale.ROOT);
+                if ("location".equals(lower)) {
+                    loc = h.getValue();
+                } else if ("user-agent".equals(lower) || "referer".equals(lower)
+                        || "cookie".equals(lower) || "origin".equals(lower)
+                        || "authorization".equals(lower)) {
+                    upstreamHeaders.put(h.getKey(), h.getValue());
+                }
+            }
+            if (loc != null && !upstreamHeaders.isEmpty()
+                    && (loc.startsWith("http://") || loc.startsWith("https://"))) {
+                String handedOff = registerWithNativeProxy(loc, upstreamHeaders);
+                if (handedOff != null) {
+                    headers.put("Location", handedOff);
                 }
             }
         }
@@ -334,14 +402,19 @@ public final class CspProxyServer {
         if (!hasContentLength) {
             if (fixedBytes != null) {
                 headers.put("Content-Length", String.valueOf(fixedBytes.length));
+                hasContentLength = true;
             } else if (stream == null) {
                 headers.put("Content-Length", "0");
+                hasContentLength = true;
             }
         }
 
+        // 仅在明确知道响应体长度（含定长流与空响应）时启用 HTTP/1.1 Keep-Alive；未知长度流保持 close。
+        boolean keepAlive = allowKeepAlive && (hasContentLength || headOnly);
+
         StringBuilder sb = new StringBuilder(256);
         sb.append("HTTP/1.1 ").append(status).append(' ').append(reasonPhrase(status)).append("\r\n");
-        sb.append("Connection: close\r\n");
+        sb.append(keepAlive ? "Connection: keep-alive\r\n" : "Connection: close\r\n");
         sb.append("Access-Control-Allow-Origin: *\r\n");
         for (Map.Entry<String, String> h : headers.entrySet()) {
             String v = h.getValue().replace("\r", "").replace("\n", "");
@@ -355,7 +428,7 @@ public final class CspProxyServer {
                 if (fixedBytes != null && fixedBytes.length > 0) {
                     out.write(fixedBytes);
                 } else if (stream != null) {
-                    byte[] buf = new byte[16384];
+                    byte[] buf = new byte[STREAM_COPY_BUFFER_BYTES];
                     int n;
                     while ((n = stream.read(buf)) != -1) {
                         out.write(buf, 0, n);
@@ -366,27 +439,69 @@ public final class CspProxyServer {
         } finally {
             closeQuietly(stream);
         }
+        return keepAlive;
     }
 
-    private static void writeOptions(OutputStream out) throws IOException {
+    private static String registerWithNativeProxy(String upstreamUrl, Map<String, String> headers) {
+        int port = nativeProxyPort;
+        if (port <= 0) return null;
+        HttpURLConnection conn = null;
+        try {
+            org.json.JSONObject body = new org.json.JSONObject();
+            body.put("url", upstreamUrl);
+            org.json.JSONObject hObj = new org.json.JSONObject();
+            for (Map.Entry<String, String> e : headers.entrySet()) {
+                hObj.put(e.getKey(), e.getValue());
+            }
+            body.put("headers", hObj);
+            byte[] payload = body.toString().getBytes(StandardCharsets.UTF_8);
+
+            URL regUrl = new URL("http://127.0.0.1:" + port + "/register");
+            conn = (HttpURLConnection) regUrl.openConnection();
+            conn.setRequestMethod("POST");
+            conn.setConnectTimeout(1500);
+            conn.setReadTimeout(1500);
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+            if (!nativeProxySecret.isEmpty()) {
+                conn.setRequestProperty("X-Proxy-Secret", nativeProxySecret);
+            }
+            OutputStream os = conn.getOutputStream();
+            os.write(payload);
+            os.close();
+            if (conn.getResponseCode() == 200) {
+                String proxied = new String(readAll(conn.getInputStream()), StandardCharsets.UTF_8).trim();
+                if (proxied.startsWith("http://127.0.0.1:")) {
+                    return proxied;
+                }
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+        return null;
+    }
+
+    private static void writeOptions(OutputStream out, boolean keepAlive) throws IOException {
         String resp = "HTTP/1.1 204 No Content\r\n"
                 + "Access-Control-Allow-Origin: *\r\n"
                 + "Access-Control-Allow-Methods: GET, POST, HEAD, OPTIONS\r\n"
                 + "Access-Control-Allow-Headers: *\r\n"
                 + "Content-Length: 0\r\n"
-                + "Connection: close\r\n\r\n";
+                + (keepAlive ? "Connection: keep-alive\r\n\r\n" : "Connection: close\r\n\r\n");
         out.write(resp.getBytes(StandardCharsets.ISO_8859_1));
         out.flush();
     }
 
-    private static void writeSimple(OutputStream out, int status, String contentType, String body)
+    private static void writeSimple(OutputStream out, int status, String contentType,
+                                    String body, boolean keepAlive)
             throws IOException {
         byte[] bytes = body == null ? new byte[0] : body.getBytes(StandardCharsets.UTF_8);
         String header = "HTTP/1.1 " + status + " " + reasonPhrase(status) + "\r\n"
                 + "Content-Type: " + contentType + "\r\n"
                 + "Content-Length: " + bytes.length + "\r\n"
                 + "Access-Control-Allow-Origin: *\r\n"
-                + "Connection: close\r\n\r\n";
+                + (keepAlive ? "Connection: keep-alive\r\n\r\n" : "Connection: close\r\n\r\n");
         out.write(header.getBytes(StandardCharsets.ISO_8859_1));
         if (bytes.length > 0) {
             out.write(bytes);
@@ -490,6 +605,7 @@ public final class CspProxyServer {
             case 404: return "Not Found";
             case 416: return "Range Not Satisfiable";
             case 500: return "Internal Server Error";
+            case 503: return "Service Unavailable";
             default: return "OK";
         }
     }

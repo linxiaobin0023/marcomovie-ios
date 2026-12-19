@@ -71,6 +71,10 @@ final class NativeJvmRuntime: JvmRuntime {
                 Self.cachedProxyPort = port
                 AppLogger.shared.log("CSP", "本地代理就绪 127.0.0.1:\(port)")
             }
+            if let nativePort = NativeMediaProxyServer.shared.ensureStarted() {
+                _ = try? rawCallHost("configureNativeProxy", String(nativePort), NativeMediaProxyServer.shared.controlSecret)
+                AppLogger.shared.log("CSP", "原生流媒体代理就绪 127.0.0.1:\(nativePort)")
+            }
             if let cookieJSON = CspCloudCookieBridge.initialPayloadJSON(
                 accounts: AppStore.shared.cloudAccounts) {
                 _ = try? rawCallHost("syncCloudCookies", cookieJSON, "")
@@ -202,15 +206,18 @@ final class NativeJvmRuntime: JvmRuntime {
     }
 
     static func invokeSpiderPayload(method: String, argsJSON: String) -> String {
-        let args: [Any]
-        if let data = argsJSON.data(using: .utf8),
-           let parsed = try? JSONSerialization.jsonObject(with: data),
-           let array = parsed as? [Any] {
-            args = array
-        } else {
-            args = []
+        // 零二次序列化快速路径：argsJSON 已经是合法 JSON 数组字符串时直接嵌入，避免 decode + re-encode。
+        let trimmed = argsJSON.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("["), trimmed.hasSuffix("]"),
+           let data = trimmed.data(using: .utf8),
+           (try? JSONSerialization.jsonObject(with: data)) is [Any],
+           let methodData = try? JSONSerialization.data(withJSONObject: [method]),
+           let methodArrayStr = String(data: methodData, encoding: .utf8),
+           methodArrayStr.count >= 2 {
+            let escapedMethod = methodArrayStr.dropFirst().dropLast()
+            return "{\"method\":\(escapedMethod),\"args\":\(trimmed)}"
         }
-        return jsonString(["method": method, "args": args])
+        return jsonString(["method": method, "args": []])
     }
 
     /// missingClassReport 返回 JSON 数组字符串
