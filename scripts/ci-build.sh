@@ -45,7 +45,7 @@ fetch_python() {
     cp -R "$VENDOR_CACHE/python-packages" Vendor/
     return 0
   fi
-  echo "::notice title=PYTHONFETCH::cache miss，执行 fetch-python.sh（产物将写入 $VENDOR_CACHE）"
+  echo "::notice title=PYTHONFETCH::cache miss，执行 fetch-python.sh（产物将写入 ${VENDOR_CACHE}）"
   if bash scripts/fetch-python.sh; then
     # 回填缓存（同机后续 run/重跑复用；跨 run 需 workflow actions/cache 持久化该目录）
     mkdir -p "$VENDOR_CACHE"
