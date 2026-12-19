@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 // MARK: - 海报图
 
@@ -13,25 +14,26 @@ struct PosterView: View {
         return URL(string: urlString)
     }
 
+    @State private var loadedImage: UIImage? = nil
+    @State private var loadFailed = false
+
     var body: some View {
-        AsyncImage(url: url) { phase in
-            switch phase {
-            case .success(let image):
-                image
+        Group {
+            if let loadedImage {
+                Image(uiImage: loadedImage)
                     .resizable()
-                    .aspectRatio(contentMode: .fill)
-            case .failure:
+                    .scaledToFill()
+            } else if loadFailed || url == nil {
                 placeholder
-            case .empty:
+            } else {
                 ZStack {
                     placeholderGradient
                     ProgressView()
                         .tint(MMDesign.textTertiary)
                 }
-            @unknown default:
-                placeholder
             }
         }
+        .task(id: urlString) { await load() }
         .aspectRatio(fillFrame ? nil : Theme.posterAspectRatio, contentMode: .fit)
         .frame(maxWidth: fillFrame ? .infinity : nil, maxHeight: fillFrame ? .infinity : nil)
         .clipped()
@@ -40,6 +42,34 @@ struct PosterView: View {
             RoundedRectangle(cornerRadius: MMDesign.Radius.poster)
                 .stroke(MMDesign.hairline, lineWidth: 0.5)
         )
+    }
+
+    /// 自定义加载：豆瓣图床防盗链需 Referer，AsyncImage 无法带头。
+    private func load() async {
+        guard let url else { return }
+        if let cached = PosterImageCache.shared.image(for: url) {
+            loadedImage = cached
+            return
+        }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 12
+        if url.host?.contains("doubanio.com") == true {
+            request.setValue("https://movie.douban.com/", forHTTPHeaderField: "Referer")
+        }
+        request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15",
+                         forHTTPHeaderField: "User-Agent")
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard (response as? HTTPURLResponse)?.statusCode == 200,
+                  let image = UIImage(data: data) else {
+                loadFailed = true
+                return
+            }
+            PosterImageCache.shared.store(image, for: url)
+            loadedImage = image
+        } catch {
+            if !Task.isCancelled { loadFailed = true }
+        }
     }
 
     private var placeholderGradient: some View {
@@ -120,6 +150,7 @@ struct MediaGrid<Destination: View>: View {
         self.destination = destination
     }
 
+    @Namespace private var zoomNamespace
     private let columns = Array(repeating: GridItem(.flexible(), spacing: MMDesign.Space.grid),
                                 count: 3)
 
@@ -128,8 +159,10 @@ struct MediaGrid<Destination: View>: View {
             ForEach(items) { item in
                 NavigationLink {
                     destination(item)
+                        .mmZoomTransition(id: item.id, namespace: zoomNamespace)
                 } label: {
                     MediaCard(item: item)
+                        .mmZoomSource(id: item.id, namespace: zoomNamespace)
                 }
                 .buttonStyle(MMPressStyle(scale: 0.97))
             }
@@ -219,4 +252,13 @@ struct SectionHeader: View {
         }
         .padding(.horizontal, MMDesign.Space.page)
     }
+}
+
+
+/// 海报内存缓存（NSCache，系统内存紧张时自动回收）。
+final class PosterImageCache {
+    static let shared = PosterImageCache()
+    private let cache = NSCache<NSURL, UIImage>()
+    func image(for url: URL) -> UIImage? { cache.object(forKey: url as NSURL) }
+    func store(_ image: UIImage, for url: URL) { cache.setObject(image, forKey: url as NSURL) }
 }

@@ -9,6 +9,12 @@
 # 转成 Frameworks/*.framework + .fwork 占位（BeeWare utils.sh 已实现，
 # 含 codesign）。运行时 PYTHONHOME=<bundle>/python（PythonRuntime.swift）。
 set -e
+# 无签名构建（CODE_SIGNING_ALLOWED=NO）时 identity 为空，BeeWare utils
+# 的 codesign 会失败；回退 ad-hoc 签名，LiveContainer 会重签名。
+if [ -z "${EXPANDED_CODE_SIGN_IDENTITY:-}" ]; then
+  EXPANDED_CODE_SIGN_IDENTITY="-"
+  export EXPANDED_CODE_SIGN_IDENTITY
+fi
 
 if [ ! -d "$PROJECT_DIR/Vendor/Python.xcframework" ]; then
   echo "error: 缺 Vendor/Python.xcframework，先跑 scripts/fetch-python.sh" >&2

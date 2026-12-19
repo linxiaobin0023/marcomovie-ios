@@ -161,7 +161,7 @@ struct PlayerView: View {
                 onSeek: { seek(to: $0) },
                 onSetRate: { setRate($0) },
                 onSwitchEngine: { switchEngine(to: otherKind) },
-                onClose: { dismiss() },
+                onClose: { OrientationManager.restorePortrait(); dismiss() },
                 bufferedTime: kind == .avPlayer ? avEngine.bufferedTime : mpvEngine.bufferedTime,
                 hasNext: effectiveHasNext,
                 onNext: { playNextEpisode() },
@@ -179,9 +179,9 @@ struct PlayerView: View {
                 onOpenEpisodes: lines.isEmpty ? nil : { showEpisodes = true },
                 onCast: { showCast = true },
                 onSearchDanmaku: { showDanmakuSearch = true },
-                onSearchSubtitle: { showSubtitleSearch = true }
+                onSearchSubtitle: { showSubtitleSearch = true },
+                hasError: errorMessage != nil
             )
-            .ignoresSafeArea()
 
             if showResumeToast {
                 VStack {
@@ -200,20 +200,9 @@ struct PlayerView: View {
                     .padding(.horizontal, 14)
                     .padding(.vertical, 8)
                     .background(.black.opacity(0.65), in: Capsule())
-                    .padding(.bottom, 84)
+                    .padding(.bottom, 168)
                 }
                 .allowsHitTesting(true)
-            }
-
-            VStack {
-                HStack {
-                    Spacer()
-                    AirPlayPicker()
-                        .frame(width: 42, height: 42)
-                        .padding(.trailing, 76)
-                        .padding(.top, 10)
-                }
-                Spacer()
             }
 
             if let toast {
@@ -223,7 +212,7 @@ struct PlayerView: View {
                         .foregroundStyle(.white)
                         .padding(.horizontal, 16).padding(.vertical, 9)
                         .mmGlass(radius: 20, dark: true)
-                        .padding(.top, 64)
+                        .padding(.top, 56)
                     Spacer()
                 }
                 .allowsHitTesting(false)
@@ -239,7 +228,7 @@ struct PlayerView: View {
                 VStack(spacing: 12) {
                     Image(systemName: "exclamationmark.triangle")
                         .font(.largeTitle)
-                        .foregroundStyle(.yellow)
+                        .foregroundStyle(.white)
                     Text("播放失败")
                         .font(.headline)
                         .foregroundStyle(.white)
@@ -270,6 +259,7 @@ struct PlayerView: View {
             }
         }
         .onAppear {
+            OrientationManager.allowLandscape()
             isViewVisible = true
             // onAppear 在 PiP/全屏返回时也会触发，只首次 load，避免进度被重置。
             guard !didLoad else { return }
@@ -292,6 +282,7 @@ struct PlayerView: View {
             }
         }
         .onDisappear {
+            OrientationManager.restorePortrait()
             isViewVisible = false
             reportProgress()
             // PiP 播放中离开页面不暂停；PiP 结束回调会负责暂停。mpv 无 PiP，直接暂停。
@@ -840,18 +831,6 @@ private struct PlayerControllerRepresentable: UIViewControllerRepresentable {
     }
 }
 
-
-/// AirPlay 投屏入口（安卓 DLNA 发送的 iOS 对应；DLNA 发送待后续）。
-private struct AirPlayPicker: UIViewRepresentable {
-    func makeUIView(context: Context) -> AVRoutePickerView {
-        let view = AVRoutePickerView()
-        view.tintColor = .white
-        view.activeTintColor = .white
-        view.backgroundColor = .clear
-        return view
-    }
-    func updateUIView(_ uiView: AVRoutePickerView, context: Context) {}
-}
 
 extension View {
     /// 毛玻璃 sheet 背景（iOS 16.4+ presentationBackground，旧系统默认）。

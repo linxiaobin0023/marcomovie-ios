@@ -7,6 +7,16 @@ struct ProfileView: View {
 
     var body: some View {
         NavigationStack {
+            VStack(spacing: 0) {
+                HStack {
+                    Text("我的")
+                        .font(MMDesign.Typography.largeTitle)
+                        .foregroundColor(MMDesign.textPrimary)
+                    Spacer()
+                }
+                .padding(.horizontal, MMDesign.Space.page)
+                .padding(.top, 8)
+                .padding(.bottom, 4)
             List {
                 Section {
                     NavigationLink {
@@ -63,7 +73,10 @@ struct ProfileView: View {
                         .foregroundColor(Theme.secondaryText)
                 }
             }
-            .navigationTitle("我的")
+            }
+            .navigationTitle("")
+            .navigationBarTitleDisplayMode(.inline)
+            .mmNavigationBar()
             .mmPageBackground()
         }
     }

@@ -10,7 +10,8 @@ struct MarcoMovieApp: App {
             RootView()
                 .environmentObject(store)
                 .tint(Theme.accent)
-                // D4 定调：浅深双色跟随系统，不强制深色。
+                // 外观：默认跟随系统，设置里可切浅色/深色（持久化）。
+                .preferredColorScheme(MMAppearanceMode(rawValue: store.settings.appearanceMode)?.colorScheme)
         }
     }
 }

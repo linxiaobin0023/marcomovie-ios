@@ -28,8 +28,18 @@ final class CspEngine: SourceEngine {
     // MARK: - SourceEngine
 
     func home(config: SourceConfig) async throws -> (categories: [MediaCategory], items: [MediaItem]) {
+        let page = try await loadHome(config: config)
+        return (page.categories, page.items)
+    }
+
+    /// 自测直接记录本次条目来源（homeContent/homeVideoContent/categoryContent），
+    /// 避免另存“最后一次结果”导致多站串号（移植 Codex 269c299 itemSource）。
+    func loadHome(config: SourceConfig) async throws -> (
+        categories: [MediaCategory], items: [MediaItem], itemSource: String?
+    ) {
         let json = try await invoke(config: config, method: "homeContent", args: [true])
         var result = try CspResultParser.parseHome(json: json)
+        var itemSource: String? = result.items.isEmpty ? nil : "homeContent"
         if result.items.isEmpty {
             // CatVod 语义：homeContent 只回分类+筛选器，推荐条目在
             // homeVideoContent（安卓 CspEngine.home/homeVideos 双方法、
@@ -38,8 +48,10 @@ final class CspEngine: SourceEngine {
             if let videoJSON = try? await invoke(
                 config: config, method: "homeVideoContent", args: []),
                !videoJSON.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-               let videoItems = try? CspResultParser.parseList(json: videoJSON) {
+               let videoItems = try? CspResultParser.parseList(json: videoJSON),
+               !videoItems.isEmpty {
                 result = (result.categories, videoItems)
+                itemSource = "homeVideoContent"
             }
         }
         if result.items.isEmpty, let first = result.categories.first {
@@ -50,16 +62,17 @@ final class CspEngine: SourceEngine {
             if let catJSON = try? await invoke(
                 config: config, method: "categoryContent",
                 args: [first.id, "1", false, [String: String]()]),
-               let catItems = try? CspResultParser.parseList(json: catJSON),
+               let catItems = try? CspResultParser.parseList(json: catJSON, mediaOnly: true),
                !catItems.isEmpty {
                 result = (result.categories, catItems)
+                itemSource = "categoryContent"
                 AppLogger.shared.log(
                     "CSP", "home 首分类兜底 源=\(config.name) 分类=\(first.name) 条目=\(catItems.count)")
             }
         }
         AppLogger.shared.log(
-            "CSP", "home 源=\(config.name) 分类=\(result.categories.count) 条目=\(result.items.count)")
-        return result
+            "CSP", "home 源=\(config.name) 分类=\(result.categories.count) 条目=\(result.items.count) 来源=\(itemSource ?? "-")")
+        return (result.categories, result.items, itemSource)
     }
 
     func category(config: SourceConfig, categoryId: String, page: Int) async throws -> [MediaItem] {
@@ -88,7 +101,18 @@ final class CspEngine: SourceEngine {
         let json = try await invoke(
             config: config, method: "playerContent",
             args: [episode.flag ?? "", episode.urlHint, [String]()])
-        return try CspResultParser.parsePlay(json: json, episode: episode)
+        do {
+            return try CspResultParser.parsePlay(json: json, episode: episode)
+        } catch let page as PlaySniffNeeded {
+            // parse=1 在 JVM 队列外嗅探（移植 Codex 269c299），弹幕地址回填不丢。
+            return try await resolvePage(page)
+        }
+    }
+
+    func resolvePage(_ page: PlaySniffNeeded) async throws -> PlayResult {
+        var result = try await WebViewEngine.sniff(url: page.url, headers: page.headers)
+        if result.danmakuURL == nil { result.danmakuURL = page.danmakuURL }
+        return result
     }
 
     // MARK: - jar 准备（下载 → 探查 → 转换，导入时与首次调用共用）

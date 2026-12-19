@@ -23,6 +23,7 @@ struct FavoritesView: View {
                 }
             }
             .navigationTitle("收藏")
+            .mmNavigationBar()
             .mmPageBackground()
             .toolbar {
                 if segment == 1 && !store.history.isEmpty {

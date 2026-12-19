@@ -20,6 +20,7 @@ enum ConfigTestRunner {
         var elapsedMs: Int?
         var itemCount: Int?
         var categoryCount: Int?
+        var itemSource: String?
         var detailLines: Int?
         var detailEpisodes: Int?
         var playURL: String?
@@ -204,14 +205,24 @@ enum ConfigTestRunner {
         let probeTimeout = site.kind == .cspJar ? cspProbeTimeoutSeconds
                                                 : perSiteTimeoutSeconds
         do {
-            let home = try await withTimeout(seconds: homeTimeout) {
-                try await engine.home(config: site)
+            var itemSource: String?
+            let home: (categories: [MediaCategory], items: [MediaItem])
+            if let csp = engine as? CspEngine {
+                let page = try await withTimeout(seconds: homeTimeout) {
+                    try await csp.loadHome(config: site)
+                }
+                home = (page.categories, page.items)
+                itemSource = page.itemSource
+            } else {
+                home = try await withTimeout(seconds: homeTimeout) {
+                    try await engine.home(config: site)
+                }
             }
             var result = SiteResult(key: site.siteKey ?? site.name, name: site.name,
                               engine: site.kind.rawValue, status: "ok", api: site.api, message: nil,
                               elapsedMs: Int(Date().timeIntervalSince(start) * 1000),
                               itemCount: home.items.count,
-                              categoryCount: home.categories.count)
+                              categoryCount: home.categories.count, itemSource: itemSource)
             // detail/play 探针：取 home 首条（无条目则取首个分类首条）验详情与播放解析。
             do {
                 var probeItem = home.items.first

@@ -457,6 +457,18 @@ public final class DexConvert {
                         }
                         super.visitLdcInsn(value);
                     }
+
+                    @Override public void visitMethodInsn(int opcode, String owner, String name,
+                                                          String descriptor, boolean isInterface) {
+                        // 算法名可能运行时拼接（Codex 269c299 CipherCompat）：
+                        // 只转发单参 Cipher.getInstance，保留指定 provider 重载。
+                        if (opcode == Opcodes.INVOKESTATIC && "javax/crypto/Cipher".equals(owner)
+                                && "getInstance".equals(name)
+                                && "(Ljava/lang/String;)Ljavax/crypto/Cipher;".equals(descriptor)) {
+                            owner = "com/marcomovie/host/CipherCompat";
+                        }
+                        super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+                    }
                 };
             }
         };
@@ -471,7 +483,31 @@ public final class DexConvert {
                     + node.name + ": " + t);
             ClassWriter fallback = new ClassWriter(
                     ClassWriter.COMPUTE_MAXS);
-            node.accept(fallback);
+            // 回退路径同样过 visitor，保留算法名/CipherCompat 改写。
+            ClassVisitor fallbackVisitor = new ClassVisitor(Opcodes.ASM9, fallback) {
+                @Override public MethodVisitor visitMethod(
+                        int access, String name, String descriptor,
+                        String signature, String[] exceptions) {
+                    MethodVisitor mv = super.visitMethod(access, name, descriptor, signature, exceptions);
+                    if (mv == null) return null;
+                    return new MethodVisitor(Opcodes.ASM9, mv) {
+                        @Override public void visitLdcInsn(Object value) {
+                            if (value instanceof String) value = rewriteAlgorithmName((String) value);
+                            super.visitLdcInsn(value);
+                        }
+                        @Override public void visitMethodInsn(int opcode, String owner, String name,
+                                                              String descriptor, boolean isInterface) {
+                            if (opcode == Opcodes.INVOKESTATIC && "javax/crypto/Cipher".equals(owner)
+                                    && "getInstance".equals(name)
+                                    && "(Ljava/lang/String;)Ljavax/crypto/Cipher;".equals(descriptor)) {
+                                owner = "com/marcomovie/host/CipherCompat";
+                            }
+                            super.visitMethodInsn(opcode, owner, name, descriptor, isInterface);
+                        }
+                    };
+                }
+            };
+            node.accept(fallbackVisitor);
             return fallback.toByteArray();
         }
     }
