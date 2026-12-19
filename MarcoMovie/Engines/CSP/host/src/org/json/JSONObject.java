@@ -149,7 +149,9 @@ public class JSONObject {
     }
 
     public String getString(String name) throws JSONException {
-        return String.valueOf(get(name));
+        Object v = get(name);
+        if (v instanceof String) return (String) v;
+        throw typeError(name, v, "String");
     }
 
     public JSONArray getJSONArray(String name) throws JSONException {
@@ -199,6 +201,10 @@ public class JSONObject {
     public String optString(String name, String fallback) {
         Object v = opt(name);
         if (v == null || v == NULL) return fallback;
+        if (v instanceof Number) {
+            try { return numberToString((Number) v); }
+            catch (JSONException e) { return String.valueOf(v); }
+        }
         return String.valueOf(v);
     }
 
@@ -250,6 +256,61 @@ public class JSONObject {
 
     public JSONObject put(String name, Map<?, ?> value) throws JSONException {
         return put(name, value == null ? null : new JSONObject(value));
+    }
+
+    /** AOSP: 值追加为数组（已有数组则 append，否则新建数组）。 */
+    public JSONObject append(String name, Object value) throws JSONException {
+        checkValue(value);
+        Object current = opt(name);
+        if (current == null) {
+            put(name, new JSONArray().put(value));
+        } else if (current instanceof JSONArray) {
+            ((JSONArray) current).put(value);
+        } else {
+            throw new JSONException("JSONObject[" + name
+                    + "] is not a JSONArray.");
+        }
+        return this;
+    }
+
+    /** AOSP: 数值自增（缺失按 0 起，Integer/Long/Double 分型）。 */
+    public JSONObject increment(String name) throws JSONException {
+        Object value = opt(name);
+        if (value == null) {
+            put(name, 1);
+        } else if (value instanceof Integer) {
+            put(name, ((Integer) value).intValue() + 1);
+        } else if (value instanceof Long) {
+            put(name, ((Long) value).longValue() + 1L);
+        } else if (value instanceof Double) {
+            put(name, ((Double) value).doubleValue() + 1d);
+        } else if (value instanceof Float) {
+            put(name, Double.valueOf(((Float) value).doubleValue() + 1d));
+        } else {
+            throw new JSONException("Unable to increment [" + name + "].");
+        }
+        return this;
+    }
+
+    /** AOSP: 键已存在且值非空时抛错。 */
+    public JSONObject putOnce(String name, Object value) throws JSONException {
+        if (name != null && value != null) {
+            if (opt(name) != null) {
+                throw new JSONException("Duplicate key \"" + name + "\"");
+            }
+            put(name, value);
+        }
+        return this;
+    }
+
+    /** AOSP: 按 names 顺序取本对象的值组成 JSONArray。 */
+    public JSONArray toJSONArray(JSONArray names) throws JSONException {
+        if (names == null || names.length() == 0) return null;
+        JSONArray result = new JSONArray();
+        for (int i = 0; i < names.length(); i++) {
+            result.put(opt(names.getString(i)));
+        }
+        return result;
     }
 
     public JSONObject putOpt(String name, Object value) throws JSONException {
@@ -376,6 +437,17 @@ public class JSONObject {
         return sb.toString();
     }
 
+    /** 桌面版 org.json: quote 写 Writer 重载。 */
+    public static Writer quote(String string, Writer writer)
+            throws JSONException {
+        try {
+            writer.write(quote(string));
+            return writer;
+        } catch (Exception e) {
+            throw new JSONException(e);
+        }
+    }
+
     public static String numberToString(Number number) throws JSONException {
         if (number == null) throw new JSONException("Number must be non-null");
         double d = number.doubleValue();
@@ -391,7 +463,7 @@ public class JSONObject {
         return number.toString();
     }
 
-    static String valueToString(Object value) throws JSONException {
+    public static String valueToString(Object value) throws JSONException {
         return valueToString(value, 0, 0);
     }
 

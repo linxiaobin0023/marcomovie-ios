@@ -54,15 +54,24 @@ public class JSONTokener {
         if ("null".equalsIgnoreCase(literal)) return JSONObject.NULL;
         if ("true".equalsIgnoreCase(literal)) return Boolean.TRUE;
         if ("false".equalsIgnoreCase(literal)) return Boolean.FALSE;
-        // 数字：整数优先 Long，其次 Double（AOSP 语义）
+        // 数字：AOSP 语义 Integer 优先、溢出 Long、再 Double
+        // （插件 (Integer) 强转依赖此分型；此前一律 Long 会 ClassCast）
         try {
             if (literal.startsWith("0x") || literal.startsWith("0X")
                     || literal.startsWith("-0x") || literal.startsWith("-0X")) {
-                return Long.valueOf(Long.parseLong(
+                long hex = Long.parseLong(
                         literal.replace("0x", "").replace("0X", ""), 16)
-                        * (literal.startsWith("-") ? -1 : 1));
+                        * (literal.startsWith("-") ? -1 : 1);
+                if (hex >= Integer.MIN_VALUE && hex <= Integer.MAX_VALUE) {
+                    return Integer.valueOf((int) hex);
+                }
+                return Long.valueOf(hex);
             }
-            return Long.valueOf(literal);
+            try {
+                return Integer.valueOf(literal);
+            } catch (NumberFormatException overflow) {
+                return Long.valueOf(literal);
+            }
         } catch (NumberFormatException ignored) { }
         try {
             Double d = Double.valueOf(literal);
@@ -150,6 +159,52 @@ public class JSONTokener {
 
     public char next() {
         return pos < in.length() ? in.charAt(pos++) : 0;
+    }
+
+    /** AOSP: 读接下来的 n 个字符。 */
+    public String next(int length) throws JSONException {
+        if (length == 0) return "";
+        int start = pos;
+        pos += length;
+        if (pos > in.length()) {
+            throw syntaxError("Substring bounds error");
+        }
+        return in.substring(start, pos);
+    }
+
+    /** AOSP: 读到 excludedChars 中任一字符为止（不消费该字符）。 */
+    public String nextTo(String excludedChars) {
+        if (excludedChars == null) return null;
+        int start = pos;
+        while (pos < in.length()
+                && excludedChars.indexOf(in.charAt(pos)) < 0) {
+            pos++;
+        }
+        return pos > start ? in.substring(start, pos).trim() : null;
+    }
+
+    /** AOSP: 读到 excludedChar 为止（不消费该字符）。 */
+    public String nextTo(char excludedChar) {
+        int start = pos;
+        while (pos < in.length() && in.charAt(pos) != excludedChar) pos++;
+        return pos > start ? in.substring(start, pos).trim() : null;
+    }
+
+    /** AOSP: 跳过 thru 及其之前全部内容；未找到跳到结尾。 */
+    public void skipPast(String thru) {
+        int index = in.indexOf(thru, pos);
+        pos = index < 0 ? in.length() : index + thru.length();
+    }
+
+    /** AOSP: 跳到 to 字符处；找到返回该字符，否则 0。 */
+    public char skipTo(char to) {
+        int index = in.indexOf(to, pos);
+        if (index < 0) {
+            pos = in.length();
+            return 0;
+        }
+        pos = index;
+        return to;
     }
 
     public void back() {

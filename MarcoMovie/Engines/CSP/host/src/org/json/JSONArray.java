@@ -110,7 +110,9 @@ public class JSONArray {
     }
 
     public String getString(int index) throws JSONException {
-        return String.valueOf(get(index));
+        Object v = get(index);
+        if (v instanceof String) return (String) v;
+        throw JSONObject.typeError(String.valueOf(index), v, "String");
     }
 
     public JSONArray getJSONArray(int index) throws JSONException {
@@ -158,6 +160,10 @@ public class JSONArray {
     public String optString(int index, String fallback) {
         Object v = opt(index);
         if (v == null || v == JSONObject.NULL) return fallback;
+        if (v instanceof Number) {
+            try { return JSONObject.numberToString((Number) v); }
+            catch (JSONException e) { return String.valueOf(v); }
+        }
         return String.valueOf(v);
     }
 
@@ -185,7 +191,9 @@ public class JSONArray {
     public JSONArray put(long value) { return put(Long.valueOf(value)); }
 
     public JSONArray put(Object value) {
-        values.add(value == null ? JSONObject.NULL : value);
+        // AOSP: put 做 wrap（Collection/Map/数组转 JSONArray/JSONObject）
+        Object wrapped = JSONObject.wrap(value);
+        values.add(wrapped == null ? value : wrapped);
         return this;
     }
 
@@ -211,7 +219,8 @@ public class JSONArray {
     public JSONArray put(int index, Object value) throws JSONException {
         if (index < 0) throw new JSONException("Index " + index + " out of range");
         while (values.size() <= index) values.add(JSONObject.NULL);
-        values.set(index, value == null ? JSONObject.NULL : value);
+        Object wrapped = JSONObject.wrap(value);
+        values.set(index, wrapped == null ? value : wrapped);
         return this;
     }
 
@@ -224,7 +233,14 @@ public class JSONArray {
         for (int i = 0; i < values.size(); i++) {
             if (i > 0) sb.append(separator);
             Object v = values.get(i);
-            sb.append(v == null || v == JSONObject.NULL ? "\"\"" : JSONObject.quote(String.valueOf(v)));
+            // AOSP: 嵌套 JSONObject/JSONArray 输出其 JSON 文本，不转义成字符串
+            if (v == null || v == JSONObject.NULL) {
+                sb.append("\"\"");
+            } else if (v instanceof JSONObject || v instanceof JSONArray) {
+                sb.append(v.toString());
+            } else {
+                sb.append(JSONObject.quote(String.valueOf(v)));
+            }
         }
         return sb.toString();
     }

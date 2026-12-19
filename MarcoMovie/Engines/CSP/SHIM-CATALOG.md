@@ -19,11 +19,30 @@
 | `com.github.catvod.utils.Notify` | toast 降级为日志（P1） |
 | `com.github.catvod.bean.*` | 部分插件自带 bean 时不需宿主提供；宿主版 Result/Vod/Class 按命中补（P1） |
 
-## B. org.json（移植 AOSP 源码，Apache-2.0，P0）
+## B. org.json（自写实现，语义对齐 AOSP，P0）
 
-`JSONObject / JSONArray / JSONTokener / JSONException / JSONStringer` 全套。
-注意安卓版 org.json 与桌面版行为差异（opt* 语义、NULL、数字解析），必须用 AOSP 版，
-不能用 org.json:json 的 Maven 版凑。
+`JSONObject / JSONArray / JSONTokener / JSONException / JSONString / JSONStringer` 全套
+（host/src/org/json 自写，非 AOSP 源码移植）。注意安卓版 org.json 与桌面版行为差异
+（opt* 语义、NULL 哨兵、Integer 优先数字解析、checked JSONException），不能用
+org.json:json 的 Maven 版凑。2026-12-19 第二轮补齐 append/increment/putOnce/
+toJSONArray、JSONTokener.nextTo/skipPast/skipTo/next(int)、JSONArray.put wrap 与
+join 嵌套、optString 数字格式化。
+
+## B2. dalvik.system（自写垫片，2026-12-19 第二轮）
+
+| 类 | 实现要点 |
+|---|---|
+| `dalvik.system.BaseDexClassLoader` | dexPath（冒号分隔）逐个经 DexConvert（dex2jar+ASM）转 class jar，md5 缓存到 optimizedDirectory/workdir/dexopt，URLClassLoader 语义加载；findLibrary 恒 null（无 .so 能力） |
+| `dalvik.system.DexClassLoader` | Android 构造签名，内部走 BaseDexClassLoader 运行时转换 |
+| `dalvik.system.PathClassLoader` | 同上 |
+| `dalvik.system.InMemoryDexClassLoader` | 内存 dex 字节落盘缓存后同一管线 |
+| `dalvik.system.DexFile` | loadDex/entries/loadClass 经转换 jar |
+
+注意：王二小类 native 守卫壳（壳 dex + assets 加密真 dex + .so 解密后 native
+构造 DexClassLoader）在 .so 不可运行（Phase 3b Unicorn）时仍全灭，本垫片解决
+纯 Java 插件运行时释放 dex 加载与 dalvik.* 引用缺类。摸鱼儿加密 ext 站
+（App88/FishHxq 等）依赖 jar 内 bridge 解密/FishGuard native，ext 原样透传，
+host 侧无法代解密，失败归类 bridge 不可用。
 
 ## C. android.*（自写垫片）
 
@@ -77,3 +96,11 @@ OkHttp 的平台探测（Platform）走 Android 分支会找 android.* 类，需
 - `android.media.*` 播放类（播放归 AVPlayer/mpv 线）
 - 任何 `System.loadLibrary` 的 .so（Phase 3b Unicorn 前明确标注 needsNative）
 - `java.desktop`/AWT（headless 未构建）
+
+## E. JDK 缺失模块 shim（iOS 镜像只有 java.base，2026-12-19）
+
+| 类 | 说明 |
+|---|---|
+| `java.util.logging.*` | 自写精简 shim（Logger/Level/LogManager/Handler 系/Formatter 系/LogRecord 等 18 类），随 host.jar 分发，JvmBridge 点火后 JNI DefineClass(NULL) 定义到 bootstrap；禁止 -Xbootclasspath/a（bootstrap zip 崩溃），app classpath 直载抛 Prohibited package name |
+| `sun.misc.Unsafe/Signal/SignalHandler` | 自写 shim 反射委托 jdk.internal.misc（方法名双时代回退）；构建 JDK 17 jmod 类与 iOS JDK 27 快照内部字段错位，不可用 |
+| `jdk.nio.zipfs.*` | 构建 JDK jmod 提取进 host.jar + META-INF/services 注册（dex2jar zipfs 依赖） |

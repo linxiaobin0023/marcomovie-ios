@@ -122,6 +122,8 @@ struct PlayerControlsOverlay: View {
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundColor(.white)
                     .lineLimit(1)
+                    .truncationMode(.tail)
+                    .layoutPriority(-1)
                     .shadow(color: .black.opacity(0.6), radius: 4, y: 1)
 
                 Spacer()
@@ -130,6 +132,8 @@ struct PlayerControlsOverlay: View {
                     Text(engineName)
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundColor(.white)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                         .frame(height: 34)
                         .padding(.horizontal, 14)
                         .mmGlass(radius: 17, dark: true)
@@ -156,6 +160,8 @@ struct PlayerControlsOverlay: View {
                     Text(rateLabel(rate))
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundColor(.white)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                         .frame(height: 34)
                         .padding(.horizontal, 14)
                         .mmGlass(radius: 17, dark: true)
@@ -201,12 +207,17 @@ struct PlayerControlsOverlay: View {
                     Text(PlayerView.formatTime(scrubTarget ?? currentTime))
                         .font(.system(size: 12).monospacedDigit())
                         .foregroundColor(.white)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
 
                     progressBar
+                        .layoutPriority(-1)
 
                     Text("-" + PlayerView.formatTime(max(duration - (scrubTarget ?? currentTime), 0)))
                         .font(.system(size: 12).monospacedDigit())
                         .foregroundColor(.white.opacity(0.75))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
 
                     if onOpenEpisodes != nil {
                         Button { onOpenEpisodes?(); poke() } label: {

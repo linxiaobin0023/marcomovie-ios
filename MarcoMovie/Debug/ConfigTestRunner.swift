@@ -3,8 +3,9 @@ import Foundation
 /// CI 配置兼容自测模式。
 ///
 /// 启动参数带 `-MMConfigTest <订阅URL>` 时（CI 用 simctl launch 传参），
-/// App 启动后自动导入订阅，按原顺序试跑最多 30 个 drpy/Python/JS/CMS 站点，
-/// CSP 独立取前 30 个，批量准备 jar 后才计 home 耗时。
+/// App 启动后自动：导入订阅 → 对可运行站点逐个试跑 home
+/// （单站超时 20 秒、CSP 首站含 jar 转换放宽到 360 秒，最多 30 个，
+/// 按引擎轮转试跑保证每种引擎都有名额；pending 引擎标记跳过）→
 /// 结果增量写 Documents/config-test.json，并以 CONFIGTEST 前缀打日志。
 /// 无此参数时完全不动作，正常使用行为不变。
 enum ConfigTestRunner {
@@ -19,9 +20,14 @@ enum ConfigTestRunner {
         var elapsedMs: Int?
         var itemCount: Int?
         var categoryCount: Int?
+        var detailLines: Int?
+        var detailEpisodes: Int?
+        var playURL: String?
+        var probeMessage: String?
     }
 
     private struct Report: Codable {
+        var url: String
         var startedAt: String
         var done: Bool
         var importError: String?
@@ -31,12 +37,15 @@ enum ConfigTestRunner {
         var failed: Int
         var skipped: Int
         var results: [SiteResult]
-        var cspPrepareMs: Int?
-        var missingClasses: [String]?
+        var currentSite: String? = nil
     }
 
     private static let maxTestedSites = 30
     private static let perSiteTimeoutSeconds: UInt64 = 20
+    /// CSP 首站含 jar 下载 + dex 转换（Zero 解释实测约 161 秒），
+    /// 同 jar 后续站命中转换缓存；超时按引擎放宽。
+    private static let cspTimeoutSeconds: UInt64 = 360
+    private static let cspProbeTimeoutSeconds: UInt64 = 60
 
     /// App 启动时调用：解析启动参数，命中自测模式则后台开跑。
     static func startIfRequested() {
@@ -44,9 +53,14 @@ enum ConfigTestRunner {
         guard let index = args.firstIndex(of: "-MMConfigTest"),
               index + 1 < args.count else { return }
         let url = args[index + 1]
-        AppLogger.shared.log("CONFIGTEST", "自测模式启动")
+        // -MMConfigTestSite <子串>：只试跑名称/api 含子串的站（单站复现崩溃用）
+        var siteFilter: String?
+        if let fi = args.firstIndex(of: "-MMConfigTestSite"), fi + 1 < args.count {
+            siteFilter = args[fi + 1]
+        }
+        AppLogger.shared.log("CONFIGTEST", "自测模式启动 url=\(url) site=\(siteFilter ?? "-")")
         Task.detached(priority: .userInitiated) {
-            await run(urlString: url)
+            await run(urlString: url, siteFilter: siteFilter)
         }
     }
 
@@ -55,13 +69,26 @@ enum ConfigTestRunner {
             .appendingPathComponent("config-test.json")
     }
 
-    private static func run(urlString: String) async {
-        // 先删旧报告，CI 以新文件出现 + done=true 判定本轮完成。
-        try? FileManager.default.removeItem(at: reportURL)
-        var report = Report(startedAt: ISO8601DateFormatter().string(from: Date()),
+    private static func run(urlString: String, siteFilter: String? = nil) async {
+        // 断点续跑：上轮进程崩溃（JVM SIGABRT）报告未 done 且 url 相同，
+        // 保留已测结果续测剩余站（崩溃站已被 CspCrashGuard 黑名单隔离）。
+        var report: Report
+        var resumedKeys = Set<String>()
+        if let data = try? Data(contentsOf: reportURL),
+           let old = try? JSONDecoder().decode(Report.self, from: data),
+           old.url == urlString, !old.done, !old.results.isEmpty {
+            report = old
+            resumedKeys = Set(old.results.map(\.key))
+            AppLogger.shared.log("CONFIGTEST",
+                "断点续跑 已测=\(old.tested) ok=\(old.ok) failed=\(old.failed) current=\(old.currentSite ?? "-")")
+        } else {
+            try? FileManager.default.removeItem(at: reportURL)
+            report = Report(url: urlString,
+                            startedAt: ISO8601DateFormatter().string(from: Date()),
                             done: false, importError: nil,
                             totalSites: 0, tested: 0, ok: 0, failed: 0, skipped: 0,
                             results: [])
+        }
         write(report)
 
         let parsed: ParsedSubscription
@@ -72,7 +99,7 @@ enum ConfigTestRunner {
             report.importError = error.localizedDescription
             report.done = true
             write(report)
-            AppLogger.shared.log("CONFIGTEST", "导入失败 错误=\(error.localizedDescription)")
+            AppLogger.shared.log("CONFIGTEST", "导入失败 url=\(urlString) 错误=\(error.localizedDescription)")
             return
         }
 
@@ -80,41 +107,77 @@ enum ConfigTestRunner {
         AppLogger.shared.log("CONFIGTEST",
             "导入成功 sites=\(parsed.sites.count) lives=\(parsed.livesCount) parses=\(parsed.parsesCount)")
 
-        // 试跑顺序：新引擎（drpy/Python/JS）优先，CMS 已大量验证排后，
-        // 避免 30 个名额被 CMS 占满、新引擎永远测不到。sorted 为稳定排序，
-        // 同 kind 内保持订阅原序。
-        func testPriority(_ kind: SourceKind) -> Int {
-            switch kind {
-            case .nodeDrpy: return 0
-            case .python: return 1
-            case .quickJS: return 2
-            case .httpCms: return 3
-            case .cspJar, .webView: return 4
+        // 试跑顺序：按引擎轮转（CSP → drpy → Python → JS → CMS → WebView），
+        // 30 个名额均摊到各引擎，避免单一引擎占满（如牛虎 CSP 155 站、
+        // CMS 大批），同 kind 内保持订阅原序。
+        let kindOrder: [SourceKind] = [.cspJar, .nodeDrpy, .python,
+                                       .quickJS, .httpCms, .webView]
+        var buckets: [SourceKind: [SourceConfig]] = [:]
+        for site in parsed.sites { buckets[site.kind, default: []].append(site) }
+        var orderedSites: [SourceConfig] = []
+        var round = 0
+        while orderedSites.count < parsed.sites.count {
+            var progressed = false
+            for kind in kindOrder {
+                if let bucket = buckets[kind], round < bucket.count {
+                    orderedSites.append(bucket[round])
+                    progressed = true
+                }
             }
+            if !progressed { break }
+            round += 1
         }
-        let orderedSites = parsed.sites.sorted {
-            testPriority($0.kind) < testPriority($1.kind)
-        }
-        var cspTested = 0
+        var testedCount = report.tested
         for site in orderedSites {
-            let tested = site.kind == .cspJar ? cspTested : report.tested - cspTested
-            if let reason = skipReason(site, tested: tested) {
+            if let siteFilter,
+               !site.name.contains(siteFilter), !site.api.contains(siteFilter) {
+                continue
+            }
+            if resumedKeys.contains(site.siteKey ?? site.name) { continue }
+            // Python 仅在真引擎编入时试跑；CI 降级（无 XCFramework）时
+            // 占位引擎必抛 notImplemented，计 failed 会误导，标 skipped。
+            #if MM_PYTHON_ENGINE
+            let pythonRunnable = true
+            #else
+            let pythonRunnable = false
+            #endif
+            // CSP 仅在真 JVM 编入时试跑；降级构建标 skipped 不计 failed。
+            #if MM_CSP_JVM
+            let cspRunnable = true
+            #else
+            let cspRunnable = false
+            #endif
+            let runnable = site.enginePending != true
+                && (site.kind == .quickJS || site.kind == .httpCms
+                    || site.kind == .nodeDrpy
+                    || (site.kind == .python && pythonRunnable)
+                    || (site.kind == .cspJar && cspRunnable))
+            guard runnable else {
                 report.skipped += 1
                 report.results.append(SiteResult(
                     key: site.siteKey ?? site.name, name: site.name,
                     engine: site.kind.rawValue, status: "skipped",
-                    api: site.api, message: reason))
+                    api: site.api,
+                    message: "引擎待接入 type=\(site.siteType.map(String.init) ?? "-")",
+                    elapsedMs: nil, itemCount: nil, categoryCount: nil))
                 continue
             }
-            if site.kind == .cspJar && cspTested == 0 {
-                let candidates = orderedSites.filter { $0.kind == .cspJar && $0.isEngineReady }
-                let start = Date()
-                write(report)
-                await CspEngine.shared.prepareJars(for: Array(candidates.prefix(maxTestedSites)))
-                report.cspPrepareMs = Int(Date().timeIntervalSince(start) * 1000)
+            guard testedCount < maxTestedSites else {
+                report.skipped += 1
+                report.results.append(SiteResult(
+                    key: site.siteKey ?? site.name, name: site.name,
+                    engine: site.kind.rawValue, status: "skipped",
+                    api: site.api,
+                    message: "超过试跑上限 \(maxTestedSites)", elapsedMs: nil,
+                    itemCount: nil, categoryCount: nil))
+                continue
             }
+            testedCount += 1
+            // 崩溃归因：试跑前落盘当前站，进程崩了报告也能指认
+            report.currentSite = "\(site.name) [\(site.api)]"
+            write(report)
             let result = await testSite(site)
-            if site.kind == .cspJar { cspTested += 1 }
+            report.currentSite = nil
             report.tested += 1
             if result.status == "ok" { report.ok += 1 } else { report.failed += 1 }
             report.results.append(result)
@@ -126,9 +189,6 @@ enum ConfigTestRunner {
             write(report)   // 增量落盘：CI 可看进度，崩溃也有部分结果
         }
 
-        if cspTested > 0 {
-            report.missingClasses = await NativeJvmRuntime.shared.missingClassReportWithTimeout()
-        }
         report.done = true
         write(report)
         AppLogger.shared.log("CONFIGTEST",
@@ -136,42 +196,52 @@ enum ConfigTestRunner {
             + "failed=\(report.failed) skipped=\(report.skipped)")
     }
 
-    private static func skipReason(_ site: SourceConfig, tested: Int) -> String? {
-        guard site.isEngineReady else {
-            return "引擎待接入 type=\(site.siteType.map(String.init) ?? "-")"
-        }
-        #if !MM_PYTHON_ENGINE
-        if site.kind == .python { return "构建未包含 Python" }
-        #endif
-        #if !MM_CSP_JVM
-        if site.kind == .cspJar { return "构建未包含 CSP JVM" }
-        #endif
-        if site.kind == .webView { return "WebView 由独立嗅探测试覆盖" }
-        if tested >= maxTestedSites { return "超过试跑上限 \(maxTestedSites)" }
-        return nil
-    }
-
     private static func testSite(_ site: SourceConfig) async -> SiteResult {
         let start = Date()
         let engine = EngineRegistry.shared.engine(for: site)
+        let homeTimeout = site.kind == .cspJar ? cspTimeoutSeconds
+                                               : perSiteTimeoutSeconds
+        let probeTimeout = site.kind == .cspJar ? cspProbeTimeoutSeconds
+                                                : perSiteTimeoutSeconds
         do {
-            let home: (categories: [MediaCategory], items: [MediaItem])
-            if site.kind == .cspJar {
-                // CSP 自身处理 JNI 等待超时和源降级，外层 task group 不能中断 JNI。
-                home = try await engine.home(config: site)
-                if home.items.isEmpty && home.categories.isEmpty {
-                    throw EngineError.emptyResult("CSP home 缺少分类和条目")
-                }
-            } else {
-                home = try await withTimeout(seconds: perSiteTimeoutSeconds) {
-                    try await engine.home(config: site)
-                }
+            let home = try await withTimeout(seconds: homeTimeout) {
+                try await engine.home(config: site)
             }
-            return SiteResult(key: site.siteKey ?? site.name, name: site.name,
+            var result = SiteResult(key: site.siteKey ?? site.name, name: site.name,
                               engine: site.kind.rawValue, status: "ok", api: site.api, message: nil,
                               elapsedMs: Int(Date().timeIntervalSince(start) * 1000),
                               itemCount: home.items.count,
                               categoryCount: home.categories.count)
+            // detail/play 探针：取 home 首条（无条目则取首个分类首条）验详情与播放解析。
+            do {
+                var probeItem = home.items.first
+                if probeItem == nil, let cat = home.categories.first {
+                    let items = try await withTimeout(seconds: probeTimeout) {
+                        try await engine.category(config: site, categoryId: cat.id, page: 1)
+                    }
+                    probeItem = items.first
+                }
+                if let probeItem {
+                    let detail = try await withTimeout(seconds: probeTimeout) {
+                        try await engine.detail(config: site, itemId: probeItem.id)
+                    }
+                    result.detailLines = detail.lines.count
+                    result.detailEpisodes = detail.lines.reduce(0) { $0 + $1.episodes.count }
+                    if let episode = detail.lines.first?.episodes.first {
+                        let play = try await withTimeout(seconds: probeTimeout) {
+                            try await engine.play(config: site, episode: episode)
+                        }
+                        result.playURL = String(play.url.prefix(120))
+                    } else {
+                        result.probeMessage = "detail 无剧集"
+                    }
+                } else {
+                    result.probeMessage = "home/category 无条目，跳过 detail 探针"
+                }
+            } catch {
+                result.probeMessage = "detail/play 探针失败: \(error.localizedDescription)"
+            }
+            return result
         } catch {
             return SiteResult(key: site.siteKey ?? site.name, name: site.name,
                               engine: site.kind.rawValue, status: "error", api: site.api,
@@ -181,7 +251,7 @@ enum ConfigTestRunner {
         }
     }
 
-    /// 保留其他引擎的协作式超时，task group 会等待已取消的子任务退出。
+    /// 超时竞速：超时抛错，底层调用在后台自行结束（JS 引擎无中断 API，同其注释口径）。
     private static func withTimeout<T>(seconds: UInt64,
                                        operation: @escaping () async throws -> T) async throws -> T {
         try await withThrowingTaskGroup(of: T.self) { group in

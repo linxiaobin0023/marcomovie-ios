@@ -49,6 +49,11 @@ struct RootView: View {
         .safeAreaInset(edge: .bottom, spacing: 0) {
             dock
         }
+        .fullScreenCover(isPresented: .constant(ScreenshotMode.requested != nil)) {
+            if let mode = ScreenshotMode.requested {
+                ScreenshotModeView(mode: mode).environmentObject(store)
+            }
+        }
         .fullScreenCover(isPresented: Binding(
             get: { showOnboarding },
             set: { if !$0 { onboardingDismissed = true } })) {

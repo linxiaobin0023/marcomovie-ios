@@ -16,5 +16,16 @@ public class Paint {
     public void setStyle(Style s) { }
     public void setStrokeWidth(float w) { }
     public void setAlpha(int a) { }
+    public Shader setShader(Shader shader) { return shader; }
+    public ColorFilter setColorFilter(ColorFilter filter) { return filter; }
+    public MaskFilter setMaskFilter(MaskFilter filter) { return filter; }
+    public PathEffect setPathEffect(PathEffect effect) { return effect; }
+    public Xfermode setXfermode(Xfermode xfermode) { return xfermode; }
+    public void setStrokeCap(Cap cap) { }
+    public void setStrokeJoin(Join join) { }
+    public void setDither(boolean dither) { }
+    public void setFilterBitmap(boolean filter) { }
+    public enum Cap { BUTT, ROUND, SQUARE }
+    public enum Join { MITER, ROUND, BEVEL }
     public float measureText(String text) { return text == null ? 0 : text.length() * textSize * 0.6f; }
 }

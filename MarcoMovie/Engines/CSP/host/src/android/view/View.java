@@ -6,6 +6,16 @@ import android.util.AttributeSet;
 public class View {
     public static final int VISIBLE = 0, INVISIBLE = 4, GONE = 8;
     public interface OnClickListener { void onClick(View v); }
+    public interface OnKeyListener {
+        boolean onKey(View v, int keyCode, android.view.KeyEvent event);
+    }
+    public interface OnTouchListener {
+        boolean onTouch(View v, android.view.MotionEvent event);
+    }
+    public interface OnLongClickListener { boolean onLongClick(View v); }
+    public interface OnFocusChangeListener {
+        void onFocusChange(View v, boolean hasFocus);
+    }
     public static class LayoutParams {
         public static final int MATCH_PARENT = -1, WRAP_CONTENT = -2, FILL_PARENT = -1;
         public int width, height;

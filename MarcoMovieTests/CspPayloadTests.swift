@@ -60,4 +60,12 @@ final class CspPayloadTests: XCTestCase {
         XCTAssertEqual(CspEngine.spiderClassName(api: "com.example.Foo"),
                        "com.example.Foo")
     }
+
+    func testHighRiskApiPrecheck() {
+        XCTAssertTrue(CspEngine.isHighRiskApi("csp_AiNewHuaJuanGuard"))
+        XCTAssertTrue(CspEngine.isHighRiskApi("csp_AiNewWogg"))
+        XCTAssertFalse(CspEngine.isHighRiskApi("csp_Douban"))
+        XCTAssertTrue(CspEngine.isHighRiskApi("csp_AiPan1MeGuard"))
+        XCTAssertTrue(CspEngine.isHighRiskApi("csp_AiQwMkvGuard"))
+    }
 }

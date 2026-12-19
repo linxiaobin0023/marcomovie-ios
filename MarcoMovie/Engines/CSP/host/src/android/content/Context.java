@@ -152,6 +152,9 @@ public abstract class Context {
         if (CONNECTIVITY_SERVICE.equals(name)) {
             return new android.net.ConnectivityManager();
         }
+        if (WIFI_SERVICE.equals(name)) {
+            return new android.net.wifi.WifiManager();
+        }
         return null;
     }
 
@@ -159,6 +162,9 @@ public abstract class Context {
     public <T> T getSystemService(Class<T> serviceClass) {
         if (serviceClass == android.net.ConnectivityManager.class) {
             return (T) new android.net.ConnectivityManager();
+        }
+        if (serviceClass == android.net.wifi.WifiManager.class) {
+            return (T) new android.net.wifi.WifiManager();
         }
         return null;
     }

@@ -1,93 +1,80 @@
+import Combine
 import Foundation
 
-/// 导入阶段准备插件，浏览阶段只读取导入结果并调用 Spider。
+/// CSP jar 源引擎（线 C 骨架，设计见同目录 DESIGN.md）。
+///
+/// 已实现：jar 下载与 md5 缓存、清单探查（dex/.so/assets）、
+/// 转换状态机、Spider 类名推导、CatVod JSON 结果解析（CspResultParser）。
+/// JVM 已接线：默认 runtime 为 NativeJvmRuntime（OpenJDK Zero + host.jar，
+/// MM_CSP_JVM 未开启的降级构建里它明确抛 notImplemented）。
+///
+/// 配置语义：`config.api` = "csp_<类名后缀>"（如 csp_XPath），
+/// `config.jar` = jar 地址（site.jar 或订阅顶层 spider），`config.ext` = 扩展参数。
 final class CspEngine: SourceEngine {
-    static let shared = CspEngine(runtime: NativeJvmRuntime.shared)
     let kind: SourceKind = .cspJar
 
     private let runtime: JvmRuntime
-    private let jars: CspJarStore
-    private let callTimeout: TimeInterval
+    /// 源 id → Spider 实例句柄（runtime 侧注册表 id）。
+    private var handles: [UUID: String] = [:]
+    /// jar md5 → 转换状态（UI 徽标数据源，合并时接 Features 层）。
+    private(set) var conversionStates: [String: CspConversionState] = [:]
     private let lock = NSLock()
-    private var degraded = Set<UUID>()
 
-    /// 仅从 CspWorker 队列访问。刷新订阅可复用 id，但 jar、类名和 ext 都可能变更。
-    private struct Spider {
-        let convertedJar: URL
-        let api: String
-        let ext: String?
-        let handle: String
-    }
-    private var spiders: [UUID: Spider] = [:]
-
-    init(runtime: JvmRuntime, callTimeout: TimeInterval = 20) {
+    init(runtime: JvmRuntime = NativeJvmRuntime()) {
         self.runtime = runtime
-        self.jars = CspJarStore(runtime: runtime)
-        self.callTimeout = callTimeout
-    }
-
-    // MARK: - 导入与恢复
-
-    /// 在发布新源时同步登记任务，下载和转换在后台执行。重新启动仅补缺失的缓存。
-    @discardableResult
-    func scheduleImports(for sites: [SourceConfig], restore: Bool = false) -> [CspJarStore.ImportTask] {
-        var seen = Set<CspJarReference>()
-        var tasks: [CspJarStore.ImportTask] = []
-        for site in sites where site.kind == .cspJar && site.enabled {
-            guard let ref = CspJarReference(site), seen.insert(ref).inserted else { continue }
-            tasks.append(jars.schedule(ref, restore: restore))
-        }
-        return tasks
-    }
-
-    func prepareJars(for sites: [SourceConfig]) async {
-        for task in scheduleImports(for: sites) {
-            // 单个插件失败由其关联源逐站返回，其他插件仍可完成导入。
-            _ = await task.result
-        }
-    }
-
-    func prepareJar(config: SourceConfig, data: Data? = nil) async throws -> DexConversionPipeline.PreparedJar {
-        guard let ref = CspJarReference(config) else {
-            throw EngineError.invalidConfig("CSP 源缺少 jar 地址")
-        }
-        return try await jars.schedule(ref, restore: false, data: data).value
-    }
-
-    func release(sourceID: UUID) {
-        CspWorker.enqueue { self.destroy(sourceID) }
+        CspCrashGuard.checkOnLaunch()
     }
 
     // MARK: - SourceEngine
 
     func home(config: SourceConfig) async throws -> (categories: [MediaCategory], items: [MediaItem]) {
-        try await withSpider(config, method: "homeContent") { [runtime] handle in
-            let json = try runtime.invokeSpider(handle: handle, method: "homeContent", argsJSON: "[true]")
-            var home = try CspResultParser.parseHome(json: json)
-            // CatVod 允许分类与首页推荐分开返回；未实现 homeVideoContent 的基类返回空串。
-            if home.items.isEmpty {
-                try self.checkAvailability(config)
-                let video = try runtime.invokeSpider(handle: handle, method: "homeVideoContent", argsJSON: "[]")
-                if !video.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    home.items = try CspResultParser.parseList(json: video)
-                }
+        let json = try await invoke(config: config, method: "homeContent", args: [true])
+        var result = try CspResultParser.parseHome(json: json)
+        if result.items.isEmpty {
+            // CatVod 语义：homeContent 只回分类+筛选器，推荐条目在
+            // homeVideoContent（安卓 CspEngine.home/homeVideos 双方法、
+            // 本工程 Python bootstrap 同招）。失败静默降级，不把
+            // 「分类有、条目空」的可用源打成 error。
+            if let videoJSON = try? await invoke(
+                config: config, method: "homeVideoContent", args: []),
+               !videoJSON.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               let videoItems = try? CspResultParser.parseList(json: videoJSON) {
+                result = (result.categories, videoItems)
             }
-            if home.categories.isEmpty && home.items.isEmpty {
-                throw EngineError.emptyResult("CSP 源「\(config.name)」首页没有返回分类和条目")
-            }
-            return home
         }
+        if result.items.isEmpty, let first = result.categories.first {
+            // 二级兜底：APP 类 spider 的 homeVideoContent 常回空，
+            // 条目只在 categoryContent 出（2026-12-19 五配置复测
+            // items=0 的 ok 站大头）。取首分类第一页填充推荐区，
+            // 失败静默（配置中心类分类可能不可调）。
+            if let catJSON = try? await invoke(
+                config: config, method: "categoryContent",
+                args: [first.id, "1", false, [String: String]()]),
+               let catItems = try? CspResultParser.parseList(json: catJSON),
+               !catItems.isEmpty {
+                result = (result.categories, catItems)
+                AppLogger.shared.log(
+                    "CSP", "home 首分类兜底 源=\(config.name) 分类=\(first.name) 条目=\(catItems.count)")
+            }
+        }
+        AppLogger.shared.log(
+            "CSP", "home 源=\(config.name) 分类=\(result.categories.count) 条目=\(result.items.count)")
+        return result
     }
 
     func category(config: SourceConfig, categoryId: String, page: Int) async throws -> [MediaItem] {
-        let json = try await invoke(config: config, method: "categoryContent",
-                                    args: [categoryId, String(page), false, [String: String]()])
+        // Spider.categoryContent(tid, pg, filter, extend)
+        let json = try await invoke(
+            config: config, method: "categoryContent",
+            args: [categoryId, String(page), false, [String: String]()])
         return try CspResultParser.parseList(json: json)
     }
 
     func search(config: SourceConfig, keyword: String, page: Int) async throws -> [MediaItem] {
-        let json = try await invoke(config: config, method: "searchContent",
-                                    args: [keyword, false, String(page)])
+        // Spider.searchContent(key, quick, pg)
+        let json = try await invoke(
+            config: config, method: "searchContent",
+            args: [keyword, false, String(page)])
         return try CspResultParser.parseList(json: json)
     }
 
@@ -96,18 +83,93 @@ final class CspEngine: SourceEngine {
         return try CspResultParser.parseDetail(json: json, fallbackId: itemId)
     }
 
-    func playerContent(config: SourceConfig, episode: PlayEpisode) async throws -> String {
-        try await invoke(config: config, method: "playerContent",
-                         args: [episode.flag ?? "", episode.urlHint, [String]()])
-    }
-
     func play(config: SourceConfig, episode: PlayEpisode) async throws -> PlayResult {
-        let json = try await playerContent(config: config, episode: episode)
+        // Spider.playerContent(flag, id, vipFlags)
+        let json = try await invoke(
+            config: config, method: "playerContent",
+            args: [episode.flag ?? "", episode.urlHint, [String]()])
         return try CspResultParser.parsePlay(json: json, episode: episode)
     }
 
-    // MARK: - 串行 Spider 调用
+    // MARK: - jar 准备（下载 → 探查 → 转换，导入时与首次调用共用）
 
+    /// 确保 jar 已下载并转换，返回 converted.jar 路径与清单。
+    /// 转换在调用方队列执行（耗时十几秒量级，导入流程应后台调并报进度）。
+    func prepareJar(config: SourceConfig) async throws -> (convertedJar: URL, manifest: CspJarManifest) {
+        guard let jarURLString = config.jar, let jarURL = URL(string: jarURLString) else {
+            throw EngineError.invalidConfig("CSP 源缺少 jar 地址（config.jar 为空）")
+        }
+        CspConversionCenter.shared.update(md5: jarURLString, state: .downloading)
+        let data: Data
+        do {
+            let (downloaded, response) = try await URLSession.shared.data(from: jarURL)
+            if let http = response as? HTTPURLResponse, http.statusCode != 200 {
+                throw EngineError.network("jar 下载 HTTP \(http.statusCode)：\(jarURLString)")
+            }
+            data = downloaded
+        } catch let error as EngineError {
+            throw error
+        } catch {
+            throw EngineError.network("jar 下载失败：\(error.localizedDescription)")
+        }
+
+        let md5 = DexConversionPipeline.md5Hex(of: data)
+        CspConversionCenter.shared.update(md5: jarURLString, state: .notStarted)
+        var manifest = try DexConversionPipeline.probeManifest(jarData: data)
+        var jarData = data
+        // DexNative 守卫壳（王二小）：S-box 解密 assets/*.guard 得真 jar
+        // 再走 dex2jar 管线；解密失败在此明确报错，不拿壳 dex 硬跑。
+        if let unwrapped = try GuardDecryptor.unwrapGuardJar(
+            jarData: data, manifest: manifest) {
+            jarData = unwrapped
+            manifest = try DexConversionPipeline.probeManifest(jarData: unwrapped)
+            manifest.wasGuardUnwrapped = true
+            AppLogger.shared.log(
+                "CSP", "守卫壳解壳成功 md5=\(md5) 真jar=\(unwrapped.count)字节 "
+                    + "dex=\(manifest.dexEntries.count)")
+        }
+        let dir = try DexConversionPipeline.jarDirectory(md5: md5)
+        let jarFile = dir.appendingPathComponent("spider.jar")
+        let convertedJar = dir.appendingPathComponent("converted.jar")
+
+        // spider.jar 落盘解壳后的真 jar（非壳时即原始 jar）；
+        // converterVersion 已 bump，旧壳转换产物自动失效重转。
+        try jarData.write(to: jarFile, options: .atomic)
+        if DexConversionPipeline.isConverted(md5: md5) {
+            setState(.ready(needsNative: manifest.needsNative), md5: md5)
+            return (convertedJar, manifest)
+        }
+
+        setState(.converting, md5: md5)
+        let started = Date()
+        do {
+            try runtime.convertDex(
+                jarFile: jarFile, dexEntries: manifest.dexEntries, outputJar: convertedJar)
+        } catch {
+            setState(.failed(String(describing: error)), md5: md5)
+            throw error
+        }
+        let meta = CspJarMeta(
+            md5: md5, sourceURL: jarURLString,
+            dexEntries: manifest.dexEntries,
+            nativeLibraries: manifest.nativeLibraries,
+            hasAssets: manifest.hasAssets,
+            converterVersion: DexConversionPipeline.converterVersion,
+            convertedAt: Date(),
+            conversionSeconds: Date().timeIntervalSince(started))
+        if let encoded = try? JSONEncoder().encode(meta) {
+            try? encoded.write(to: dir.appendingPathComponent("meta.json"), options: .atomic)
+        }
+        setState(.ready(needsNative: manifest.needsNative), md5: md5)
+        AppLogger.shared.log(
+            "CSP", "jar 转换完成 md5=\(md5) dex=\(manifest.dexEntries.count) "
+                + "needsNative=\(manifest.needsNative)")
+        return (convertedJar, manifest)
+    }
+
+    // MARK: - 内部
+
+    /// csp_XPath → com.github.catvod.spider.XPath；已是完整类名则原样用。
     static func spiderClassName(api: String) -> String {
         if api.hasPrefix("csp_") {
             return "com.github.catvod.spider." + String(api.dropFirst(4))
@@ -115,61 +177,127 @@ final class CspEngine: SourceEngine {
         return api
     }
 
+    /// 高危类形态预检隔离（AiNew 家族）：.ips 原生栈实锤其
+    /// homeContent 虚调用解析（merge.y3.m.c bci138）在 Zero
+    /// CompilationPolicy::compile_if_required 内 PAC 解引用崩溃，
+    /// -Xint/-UseCompiler/CompileThreshold/CompileOnly/大栈/
+    /// StackGuard 均无法阻止（崩溃在编译判定内部，非栈深）。
+    /// 同 jar 其余站正常，故按 spider 类族预检：invoke 前直接
+    /// 报错跳过，不再让 App 崩一次才进哨兵黑名单。
+    static func isHighRiskApi(_ api: String) -> Bool {
+        let name = api.hasPrefix("csp_") ? String(api.dropFirst(4)) : api
+        // AiNew/AiPan/AiQw 同族（共用 AiPan1Me 基类与 merge.y3
+        // 解析路径，王二小试跑 16 站全崩实测）。
+        return name.hasPrefix("AiNew") || name.hasPrefix("AiPan")
+            || name.hasPrefix("AiQw")
+            || name.contains(".AiNew") || name.contains(".AiPan")
+    }
+
     private func invoke(config: SourceConfig, method: String, args: [Any]) async throws -> String {
-        let argsJSON = String(decoding: try JSONSerialization.data(withJSONObject: args), as: UTF8.self)
-        return try await withSpider(config, method: method) { [runtime] handle in
-            try runtime.invokeSpider(handle: handle, method: method, argsJSON: argsJSON)
+        if Self.isHighRiskApi(config.api) {
+            throw EngineError.network(
+                "该源为 AiNew 类高危形态（Zero 虚调用解析崩溃），已预检隔离跳过（\(config.api)）")
         }
-    }
-
-    private func checkAvailability(_ config: SourceConfig) throws {
-        guard !lock.withLock({ degraded.contains(config.id) }) else {
-            throw EngineError.network("CSP 源「\(config.name)」上次调用超时，暂时不可用")
+        if CspCrashGuard.isBlacklisted(api: config.api) {
+            throw EngineError.network("该源上次导致 JVM 崩溃，已隔离跳过（\(config.api)）")
         }
-    }
-
-    private func withSpider<T>(_ config: SourceConfig, method: String,
-                               call: @escaping (String) throws -> T) async throws -> T {
-        let jar = try jars.prepared(for: config).convertedJar
-        try checkAvailability(config)
-        let seconds = method == "searchContent" ? min(15, callTimeout) : callTimeout
+        let handle = try await spiderHandle(config: config)
+        let argsData = try JSONSerialization.data(withJSONObject: args)
+        let argsJSON = String(decoding: argsData, as: UTF8.self)
         do {
-            return try await CspWorker.run(timeout: seconds, stage: "「\(config.name)」\(method)") {
-                let handle = try self.spiderHandle(config: config, convertedJar: jar)
-                // createSpider 本身也可能在插件 init 中耗时，迟到的结果不继续发请求。
-                try self.checkAvailability(config)
-                return try call(handle)
+            // Codex aef0369 合并：JNI 串行队列+超时唤醒，避免 Zero 卡死拖住调用方。
+            return try await CspWorker.run(timeout: 90, stage: "「\(config.name)」\(method)") { [runtime] in
+                CspCrashGuard.begin(api: config.api, name: config.name, method: method)
+                defer { CspCrashGuard.end() }
+                return try runtime.invokeSpider(handle: handle, method: method, argsJSON: argsJSON)
             }
         } catch let timeout as CspWorker.Timeout {
-            if timeout.started {
-                // 无法中断正在运行的插件；队列恢复后释放迟到的句柄，再允许重试。
-                _ = lock.withLock { degraded.insert(config.id) }
-                CspWorker.enqueue {
-                    self.destroy(config.id)
-                    _ = self.lock.withLock { self.degraded.remove(config.id) }
-                }
-            }
+            // 超时实例回收：排队等当前 JNI 结束后销毁，下次调用重建。
+            lock.lock(); handles[config.id] = nil; lock.unlock()
+            CspWorker.enqueue { [runtime] in runtime.destroySpider(handle: handle) }
             throw EngineError.network(timeout.localizedDescription)
         }
     }
 
-    private func spiderHandle(config: SourceConfig, convertedJar: URL) throws -> String {
-        if let existing = spiders[config.id] {
-            if existing.convertedJar == convertedJar, existing.api == config.api, existing.ext == config.ext {
-                return existing.handle
-            }
-            destroy(config.id)
+    private func spiderHandle(config: SourceConfig) async throws -> String {
+        lock.lock()
+        let cached = handles[config.id]
+        lock.unlock()
+        if let cached { return cached }
+
+        let (convertedJar, manifest) = try await prepareJar(config: config)
+        if manifest.needsNative {
+            AppLogger.shared.log(
+                "CSP", "jar 含 .so \(manifest.nativeLibraries)，纯 Java 路径先行，"
+                    + "命中 native 方法将明确报错（Phase 3b Unicorn）")
         }
-        let handle = try runtime.createSpider(convertedJar: convertedJar,
-                                              className: Self.spiderClassName(api: config.api),
-                                              ext: config.ext)
-        spiders[config.id] = Spider(convertedJar: convertedJar, api: config.api, ext: config.ext, handle: handle)
+        // 守卫壳配置 api 带 *Guard 后缀（壳桩类名），真 jar 里类名无后缀
+        // （王二小 97 站全量核对：剥 Guard 后全部命中）。
+        var api = config.api
+        if manifest.wasGuardUnwrapped, api.hasSuffix("Guard") {
+            api = String(api.dropLast("Guard".count))
+        }
+        CspCrashGuard.begin(api: config.api, name: config.name, method: "createSpider")
+        let handle: String
+        do {
+            handle = try runtime.createSpider(
+                convertedJar: convertedJar,
+                className: Self.spiderClassName(api: api),
+                ext: config.ext)
+        } catch {
+            CspCrashGuard.end()
+            throw error
+        }
+        CspCrashGuard.end()
+        lock.lock()
+        handles[config.id] = handle
+        lock.unlock()
         return handle
     }
 
-    private func destroy(_ id: UUID) {
-        if let spider = spiders.removeValue(forKey: id) {
-            runtime.destroySpider(handle: spider.handle)
+    private func setState(_ state: CspConversionState, md5: String) {
+        lock.lock()
+        conversionStates[md5] = state
+        lock.unlock()
+        CspConversionCenter.shared.update(md5: md5, state: state)
+    }
+
+    /// 导入后后台预热：对订阅内唯一 jar 提前下载+转换（首次约 161 秒，
+    /// Zero 解释），避免用户点开第一个 CSP 源时干等；进度经
+    /// CspConversionCenter 供 UI 横幅展示。已转换的 jar 命中缓存秒过。
+    static func prewarm(sources: [SourceConfig]) {
+        var seen = Set<String>()
+        let targets = sources.filter {
+            $0.kind == .cspJar && ($0.jar.map { seen.insert($0).inserted } ?? false)
         }
+        guard !targets.isEmpty else { return }
+        Task.detached(priority: .utility) {
+            let engine = EngineRegistry.shared.engine(for: .cspJar) as? CspEngine
+            for target in targets {
+                do {
+                    _ = try await engine?.prepareJar(config: target)
+                } catch {
+                    AppLogger.shared.log(
+                        "CSP", "预热失败 jar=\(target.jar ?? "-") 错误=\(error.localizedDescription)")
+                }
+            }
+        }
+    }
+}
+
+/// CSP jar 转换进度中心（UI 观察）：md5 → 状态。
+/// 转换耗时量级分钟级，导入后后台跑、源管理页横幅提示，不阻塞使用。
+final class CspConversionCenter: ObservableObject {
+    static let shared = CspConversionCenter()
+    @Published private(set) var states: [String: CspConversionState] = [:]
+
+    private init() {}
+
+    var isConverting: Bool {
+        states.values.contains { $0 == .converting || $0 == .downloading }
+    }
+
+    func update(md5: String, state: CspConversionState) {
+        DispatchQueue.main.async { self.states[md5] = state }
     }
 }

@@ -56,6 +56,76 @@ int mprotect(void *addr, size_t len, int prot) {
 // 必须在 JNI_CreateJavaVM 之前调用（scripts/openjdk-接入说明.md）。
 extern void loadfunctions(void);
 
+// ---- name-bound JNI native 保活 ----
+// libnet 等静态库里一批 native 方法不走 RegisterNatives，而是
+// HotSpot 首次调用时按 Java_<类>_<方法> 符号名在主二进制里
+// dlsym 绑定；symbol_keeper 的 loadfunctions 只保住注册型符号，
+// 这批对象文件没人引用就被链接器丢弃，调用时抛
+// UnsatisfiedLinkError（2026-12-19 模拟器 homeContent 实测：
+// Inet6AddressImpl.lookupAllHostAddr，DNS 解析第一步）。
+// 下表为 libsim.a 与 App 二进制符号差集的全部 26 个 name-bound
+// native（Inet4/6AddressImpl、NetworkInterface、sun.net、
+// Console）；取地址引用强制拉入对应对象文件。换 OpenJDK 快照时
+// 须重算差集（strings libsim.a | grep _Java_ 与 nm App 对比）。
+#define MM_KEEP_JNI_SYMBOL(name) extern char name; 
+MM_KEEP_JNI_SYMBOL(Java_java_io_Console_ttyStatus)
+MM_KEEP_JNI_SYMBOL(Java_java_net_Inet4AddressImpl_getHostByAddr)
+MM_KEEP_JNI_SYMBOL(Java_java_net_Inet4AddressImpl_getLocalHostName)
+MM_KEEP_JNI_SYMBOL(Java_java_net_Inet4AddressImpl_isReachable0)
+MM_KEEP_JNI_SYMBOL(Java_java_net_Inet4AddressImpl_lookupAllHostAddr)
+MM_KEEP_JNI_SYMBOL(Java_java_net_Inet6AddressImpl_getHostByAddr)
+MM_KEEP_JNI_SYMBOL(Java_java_net_Inet6AddressImpl_getLocalHostName)
+MM_KEEP_JNI_SYMBOL(Java_java_net_Inet6AddressImpl_isReachable0)
+MM_KEEP_JNI_SYMBOL(Java_java_net_Inet6AddressImpl_lookupAllHostAddr)
+MM_KEEP_JNI_SYMBOL(Java_java_net_NetworkInterface_boundInetAddress0)
+MM_KEEP_JNI_SYMBOL(Java_java_net_NetworkInterface_getAll)
+MM_KEEP_JNI_SYMBOL(Java_java_net_NetworkInterface_getByIndex0)
+MM_KEEP_JNI_SYMBOL(Java_java_net_NetworkInterface_getByInetAddress0)
+MM_KEEP_JNI_SYMBOL(Java_java_net_NetworkInterface_getByName0)
+MM_KEEP_JNI_SYMBOL(Java_java_net_NetworkInterface_getMTU0)
+MM_KEEP_JNI_SYMBOL(Java_java_net_NetworkInterface_getMacAddr0)
+MM_KEEP_JNI_SYMBOL(Java_java_net_NetworkInterface_init)
+MM_KEEP_JNI_SYMBOL(Java_java_net_NetworkInterface_isLoopback0)
+MM_KEEP_JNI_SYMBOL(Java_java_net_NetworkInterface_isP2P0)
+MM_KEEP_JNI_SYMBOL(Java_java_net_NetworkInterface_isUp0)
+MM_KEEP_JNI_SYMBOL(Java_java_net_NetworkInterface_supportsMulticast0)
+MM_KEEP_JNI_SYMBOL(Java_sun_net_PortConfig_getLower0)
+MM_KEEP_JNI_SYMBOL(Java_sun_net_PortConfig_getUpper0)
+MM_KEEP_JNI_SYMBOL(Java_sun_net_dns_ResolverConfigurationImpl_fallbackDomain0)
+MM_KEEP_JNI_SYMBOL(Java_sun_net_spi_DefaultProxySelector_getSystemProxies)
+MM_KEEP_JNI_SYMBOL(Java_sun_net_spi_DefaultProxySelector_init)
+#undef MM_KEEP_JNI_SYMBOL
+// used + 外部链接：static const 表会被编译器整表优化掉
+// （2026-12-19 实测，符号仍未拉入）。
+__attribute__((used)) void *const g_jni_keepalive[] = {
+    &Java_java_io_Console_ttyStatus,
+    &Java_java_net_Inet4AddressImpl_getHostByAddr,
+    &Java_java_net_Inet4AddressImpl_getLocalHostName,
+    &Java_java_net_Inet4AddressImpl_isReachable0,
+    &Java_java_net_Inet4AddressImpl_lookupAllHostAddr,
+    &Java_java_net_Inet6AddressImpl_getHostByAddr,
+    &Java_java_net_Inet6AddressImpl_getLocalHostName,
+    &Java_java_net_Inet6AddressImpl_isReachable0,
+    &Java_java_net_Inet6AddressImpl_lookupAllHostAddr,
+    &Java_java_net_NetworkInterface_boundInetAddress0,
+    &Java_java_net_NetworkInterface_getAll,
+    &Java_java_net_NetworkInterface_getByIndex0,
+    &Java_java_net_NetworkInterface_getByInetAddress0,
+    &Java_java_net_NetworkInterface_getByName0,
+    &Java_java_net_NetworkInterface_getMTU0,
+    &Java_java_net_NetworkInterface_getMacAddr0,
+    &Java_java_net_NetworkInterface_init,
+    &Java_java_net_NetworkInterface_isLoopback0,
+    &Java_java_net_NetworkInterface_isP2P0,
+    &Java_java_net_NetworkInterface_isUp0,
+    &Java_java_net_NetworkInterface_supportsMulticast0,
+    &Java_sun_net_PortConfig_getLower0,
+    &Java_sun_net_PortConfig_getUpper0,
+    &Java_sun_net_dns_ResolverConfigurationImpl_fallbackDomain0,
+    &Java_sun_net_spi_DefaultProxySelector_getSystemProxies,
+    &Java_sun_net_spi_DefaultProxySelector_init,
+};
+
 static JavaVM *g_vm = NULL;
 static jclass g_hostClass = NULL;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -200,38 +270,140 @@ static char *exception_to_string(JNIEnv *env) {
     return out;
 }
 
-bool mm_jvm_is_started(void) { return g_vm != NULL && g_hostClass != NULL; }
+bool mm_jvm_is_started(void) { return g_vm != NULL; }
+
+// ---- java.util.logging shim 安装（bootstrap 定义）----
+// iOS 镜像只有 java.base，无 java.logging 模块：OkHttp TaskRunner
+// 静态初始化取 java/util/logging/Logger，缺失时 homeContent 抛
+// NoClassDefFoundError（2026-12-19 模拟器实测）。shim 源码在
+// host/src/java/util/logging，随 host.jar 分发（app classpath 仅作
+// 载体）：java.* 包不能由 app classloader 定义（SecurityException:
+// Prohibited package name），-Xbootclasspath/a:logging.jar 又让
+// HotSpot 打开 bootstrap zip 崩溃（禁止再用）。正解：点火后从
+// host.jar 取 shim 类字节（LoggingShimInstall 供给），以 JNI
+// DefineClass(NULL loader) 定义到 bootstrap，OkHttp/插件经父委派
+// 命中。镜像将来若自带 java.logging，FindClass 命中即跳过。
+static bool install_logging_shim(JNIEnv *env, char *errBuf, int errBufLen) {
+    jclass existing = (*env)->FindClass(env, "java/util/logging/Logger");
+    if (existing) {
+        (*env)->DeleteLocalRef(env, existing);
+        fprintf(stderr, "CSP java.util.logging 已存在，跳过 shim 安装\n");
+        return true;
+    }
+    (*env)->ExceptionClear(env);
+    jclass installer = (*env)->FindClass(
+        env, "com/marcomovie/host/LoggingShimInstall");
+    if (!installer) {
+        char *e = exception_to_string(env);
+        set_err(errBuf, errBufLen,
+                e ? e : "LoggingShimInstall class not found");
+        free(e);
+        return false;
+    }
+    jmethodID classNames = (*env)->GetStaticMethodID(
+        env, installer, "classNames", "()[Ljava/lang/String;");
+    jmethodID classBytes = (*env)->GetStaticMethodID(
+        env, installer, "classBytes", "(Ljava/lang/String;)[B");
+    if (!classNames || !classBytes) {
+        char *e = exception_to_string(env);
+        set_err(errBuf, errBufLen,
+                e ? e : "LoggingShimInstall method not found");
+        free(e);
+        return false;
+    }
+    jobjectArray names = (jobjectArray)(*env)->CallStaticObjectMethod(
+        env, installer, classNames);
+    if ((*env)->ExceptionCheck(env) || !names) {
+        char *e = exception_to_string(env);
+        set_err(errBuf, errBufLen,
+                e ? e : "LoggingShimInstall.classNames failed");
+        free(e);
+        return false;
+    }
+    jsize count = (*env)->GetArrayLength(env, names);
+    for (jsize i = 0; i < count; i++) {
+        jstring name = (jstring)(*env)->GetObjectArrayElement(env, names, i);
+        char *internal = name ? jstring_to_utf8(env, name) : NULL;
+        jbyteArray bytes = (jbyteArray)(*env)->CallStaticObjectMethod(
+            env, installer, classBytes, name);
+        if ((*env)->ExceptionCheck(env) || !bytes || !internal) {
+            char *e = exception_to_string(env);
+            char msg[1024];
+            snprintf(msg, sizeof(msg), "logging shim 字节读取失败 %s: %s",
+                     internal ? internal : "?", e ? e : "?");
+            set_err(errBuf, errBufLen, msg);
+            free(e);
+            free(internal);
+            return false;
+        }
+        jsize len = (*env)->GetArrayLength(env, bytes);
+        jbyte *buf = (*env)->GetByteArrayElements(env, bytes, NULL);
+        jclass defined = buf ? (*env)->DefineClass(env, internal, NULL,
+                                                    buf, len)
+                             : NULL;
+        if (buf) (*env)->ReleaseByteArrayElements(env, bytes, buf, JNI_ABORT);
+        if ((*env)->ExceptionCheck(env) || !defined) {
+            char *e = exception_to_string(env);
+            char msg[1024];
+            snprintf(msg, sizeof(msg), "logging shim DefineClass 失败 %s: %s",
+                     internal, e ? e : "?");
+            set_err(errBuf, errBufLen, msg);
+            free(e);
+            free(internal);
+            return false;
+        }
+        (*env)->DeleteLocalRef(env, defined);
+        (*env)->DeleteLocalRef(env, bytes);
+        (*env)->DeleteLocalRef(env, name);
+        free(internal);
+    }
+    fprintf(stderr, "CSP java.util.logging shim 已定义 %d 类 (bootstrap)\n",
+            (int)count);
+    return true;
+}
 
 bool mm_jvm_start(const char *javaHome, const char *hostJar, const char *workDir,
                   char *errBuf, int errBufLen) {
     pthread_mutex_lock(&g_lock);
-    if (g_vm) {
-        bool ready = g_hostClass != NULL;
-        if (!ready) set_err(errBuf, errBufLen, "SpiderHost 加载失败，请检查 host.jar 后重启应用");
-        pthread_mutex_unlock(&g_lock);
-        return ready;
-    }
+    if (g_vm) { pthread_mutex_unlock(&g_lock); return true; }
     char optHome[1024], optClasspath[1024], optUserHome[1024], optTmp[1024];
-    char optModules[1024];
     snprintf(optHome, sizeof(optHome), "-Djava.home=%s", javaHome);
     snprintf(optClasspath, sizeof(optClasspath), "-Djava.class.path=%s", hostJar);
-    // logging 和 Unsafe 使用 java.base 内部 API，需由 bootstrap 加载。
-    // 使用展开目录避免 ios-tools 在 bootstrap 阶段打开额外 ZIP 时崩溃。
-    snprintf(optModules, sizeof(optModules),
-             "--patch-module=java.base=%s/lib/csp-modules", javaHome);
+    // java.logging 不在镜像内：shim 随 host.jar 分发，点火后由
+    // install_logging_shim 以 DefineClass(NULL) 定义到 bootstrap。
+    // 禁止 -Xbootclasspath/a:logging.jar（HotSpot 打开 bootstrap
+    // zip 崩溃，2026-12-19 模拟器实测）。
     snprintf(optUserHome, sizeof(optUserHome), "-Duser.home=%s", workDir);
     snprintf(optTmp, sizeof(optTmp), "-Djava.io.tmpdir=%s/tmp", workDir);
     JavaVMOption options[] = {
-        {optHome, NULL}, {optClasspath, NULL}, {optModules, NULL},
-        {"--add-exports=java.base/java.util.logging=ALL-UNNAMED", NULL},
-        {"--add-opens=java.base/sun.misc=ALL-UNNAMED", NULL},
-        {"--add-opens=java.base/sun.reflect=ALL-UNNAMED", NULL},
+        {optHome, NULL}, {optClasspath, NULL},
         {optUserHome, NULL}, {optTmp, NULL},
         {"-Xms32m", NULL}, {"-Xmx256m", NULL}, {"-Xss2m", NULL},
         // Zero 纯解释：关分层编译。CodeCache 大小与点火无关
         // （160K 默认值与 32m 同样在 commit RWX 时被拒，修复见文件头
         // mprotect 降级）；显式给足免得 dex 转换期频繁扩容 commit。
         {"-Xint", NULL}, {"-XX:-TieredCompilation", NULL},
+        // 花卷站 SIGABRT(2026-12-19 模拟器): -Xint 下热方法仍进
+        // CompilationPolicy::compile_if_required 并在 PAC 指针上崩。
+        // 显式关编译器/后台编译/分层上限, 彻底不走 compile 路径。
+        {"-XX:-UseCompiler", NULL}, {"-XX:-BackgroundCompilation", NULL},
+        {"-XX:TieredStopAtLevel=0", NULL},
+        // compile_if_required 仍被热计数触发(Zero 内部路径, -Xint/
+        // -UseCompiler 都拦不住, hs_err os_bsd_zero ShouldNotCall):
+        // 阈值拉满让计数永不溢出触发编译判定。
+        {"-XX:CompileThreshold=100000000", NULL},
+        // AiNew/花卷实锤（2026-12-19 .ips 原生栈）：LinkResolver
+        // 虚调用解析 -> CompilationPolicy::compile_if_required 内
+        // PAC 指针解引用崩溃，信号处理再撞 ucontext_get_pc
+        // ShouldNotCall 叠加 abort。-Xint/-UseCompiler 下
+        // must_be_compiled 本应早退，但崩溃就发生在该判定内部
+        // （can_be_compiled/CompilerOracle 匹配路径）。
+        // CompileOnly 限定到不存在的方法 + CompileCommand 全排除，
+        // 让 can_be_compiled 对一切方法最短路径返回 false，
+        // compile_if_required 不再触碰问题方法表。
+        {"-XX:CompileOnly=com/marcomovie/host/NeverCompile.never", NULL},
+        {"-XX:CompileCommand=exclude,*.*", NULL},
+        {"-XX:-ProfileInterpreter", NULL},
         {"-XX:ReservedCodeCacheSize=32m", NULL},
         {"-XX:InitialCodeCacheSize=32m", NULL},
         {"-XX:NonNMethodCodeHeapSize=16m", NULL},
@@ -247,6 +419,21 @@ bool mm_jvm_start(const char *javaHome, const char *hostJar, const char *workDir
         {"-XX:+UnlockDiagnosticVMOptions", NULL},
         {"-XX:-BytecodeVerificationLocal", NULL},
         {"-XX:-BytecodeVerificationRemote", NULL},
+        // jdk.unsupported 类（sun.misc.Unsafe 等）合并进 host.jar 后
+        // 落在 unnamed module，java.base 对 jdk.unsupported 的限定
+        // exports 不覆盖 unnamed：Unsafe 静态初始化访问
+        // jdk.internal.reflect.Reflection 抛 IllegalAccessError
+        // （2026-12-19 模拟器 homeContent 实测，DNS 修复后暴露）。
+        // 插件/Gson/Kotlin 反射面一并放开常用包。
+        {"--add-exports=java.base/jdk.internal.reflect=ALL-UNNAMED", NULL},
+        {"--add-exports=java.base/jdk.internal.misc=ALL-UNNAMED", NULL},
+        {"--add-opens=java.base/java.lang=ALL-UNNAMED", NULL},
+        {"--add-opens=java.base/java.util=ALL-UNNAMED", NULL},
+        {"--add-opens=java.base/java.io=ALL-UNNAMED", NULL},
+        {"--add-opens=java.base/java.nio=ALL-UNNAMED", NULL},
+        {"--add-opens=java.base/sun.nio.ch=ALL-UNNAMED", NULL},
+        {"--add-opens=java.base/jdk.internal.misc=ALL-UNNAMED", NULL},
+        {"--add-opens=java.base/jdk.internal.reflect=ALL-UNNAMED", NULL},
         {"-Dfile.encoding=UTF-8", NULL},
         {"-Duser.language=zh", NULL}, {"-Duser.country=CN", NULL},
         {"-Djava.awt.headless=true", NULL},
@@ -257,6 +444,12 @@ bool mm_jvm_start(const char *javaHome, const char *hostJar, const char *workDir
     args.options = options;
     args.ignoreUnrecognized = JNI_FALSE;
     loadfunctions();
+    // 保活表防 dead-strip（见文件头 name-bound JNI native 说明）
+    if (!g_jni_keepalive[0]) {
+        set_err(errBuf, errBufLen, "JNI keepalive table empty");
+        pthread_mutex_unlock(&g_lock);
+        return false;
+    }
     JNIEnv *env = NULL;
     jint rc = JNI_CreateJavaVM(&g_vm, (void **)&env, &args);
     if (rc != JNI_OK || !g_vm) {
@@ -269,18 +462,19 @@ bool mm_jvm_start(const char *javaHome, const char *hostJar, const char *workDir
         pthread_mutex_unlock(&g_lock);
         return false;
     }
-    jclass cls = (*env)->FindClass(env, "com/marcomovie/host/SpiderHost");
-    if (cls) {
-        g_hostClass = (jclass)(*env)->NewGlobalRef(env, cls);
-        (*env)->DeleteLocalRef(env, cls);
+    if (!install_logging_shim(env, errBuf, errBufLen)) {
+        pthread_mutex_unlock(&g_lock);
+        return false;
     }
-    if (!g_hostClass) {
+    jclass cls = (*env)->FindClass(env, "com/marcomovie/host/SpiderHost");
+    if (!cls) {
         char *e = exception_to_string(env);
         set_err(errBuf, errBufLen, e ? e : "SpiderHost class not found");
         free(e);
         pthread_mutex_unlock(&g_lock);
         return false;
     }
+    g_hostClass = (jclass)(*env)->NewGlobalRef(env, cls);
     pthread_mutex_unlock(&g_lock);
     return true;
 }
@@ -297,9 +491,6 @@ char *mm_jvm_call_host(const char *method, const char *arg1, const char *arg2,
             return NULL;
         }
         attached = true;
-    } else if (rc != JNI_OK || !env) {
-        set_err(errBuf, errBufLen, "GetEnv failed");
-        return NULL;
     }
     char *result = NULL;
     // 本地引用帧：单次调用内创建的 jstring/异常对象统一释放，
@@ -318,14 +509,12 @@ char *mm_jvm_call_host(const char *method, const char *arg1, const char *arg2,
             free(e);
         } else {
             jstring j1 = utf8_to_jstring(env, arg1 ? arg1 : "");
-            jstring j2 = j1 ? utf8_to_jstring(env, arg2 ? arg2 : "") : NULL;
-            jstring jr = j2 ? (jstring)(*env)->CallStaticObjectMethod(env, g_hostClass, mid, j1, j2) : NULL;
+            jstring j2 = utf8_to_jstring(env, arg2 ? arg2 : "");
+            jstring jr = (jstring)(*env)->CallStaticObjectMethod(env, g_hostClass, mid, j1, j2);
             if ((*env)->ExceptionCheck(env)) {
                 char *e = exception_to_string(env);
                 set_err(errBuf, errBufLen, e ? e : "Java exception");
                 free(e);
-            } else if (!j2) {
-                set_err(errBuf, errBufLen, "JNI 参数内存不足");
             } else {
                 result = jr ? jstring_to_utf8(env, jr) : strdup("");
             }

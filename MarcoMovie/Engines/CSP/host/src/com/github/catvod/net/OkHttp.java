@@ -30,16 +30,21 @@ public class OkHttp {
                     .connectTimeout(TIMEOUT, TimeUnit.SECONDS)
                     .readTimeout(TIMEOUT, TimeUnit.SECONDS)
                     .writeTimeout(TIMEOUT, TimeUnit.SECONDS)
+                    // 硬上限：慢滴水响应下 readTimeout 永不触发，
+                    // 无 callTimeout 单站 invoke 可无限卡死串行队列。
+                    .callTimeout(30, TimeUnit.SECONDS)
                     .build();
         }
         return client;
     }
 
     public static OkHttpClient client(long timeoutSeconds) {
+        long callSeconds = Math.min(60, Math.max(30, timeoutSeconds * 2));
         return client().newBuilder()
                 .connectTimeout(timeoutSeconds, TimeUnit.SECONDS)
                 .readTimeout(timeoutSeconds, TimeUnit.SECONDS)
                 .writeTimeout(timeoutSeconds, TimeUnit.SECONDS)
+                .callTimeout(callSeconds, TimeUnit.SECONDS)
                 .build();
     }
 

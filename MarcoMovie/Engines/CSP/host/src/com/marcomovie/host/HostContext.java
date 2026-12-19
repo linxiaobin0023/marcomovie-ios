@@ -43,6 +43,9 @@ public class HostContext extends Context {
         if (CONNECTIVITY_SERVICE.equals(name)) {
             return new android.net.ConnectivityManager();
         }
+        if (WIFI_SERVICE.equals(name)) {
+            return new android.net.wifi.WifiManager();
+        }
         return null;
     }
 }

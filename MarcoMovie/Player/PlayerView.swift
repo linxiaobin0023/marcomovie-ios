@@ -248,15 +248,20 @@ struct PlayerView: View {
                         .foregroundStyle(.white.opacity(0.8))
                         .multilineTextAlignment(.center)
                     HStack(spacing: 12) {
-                        Button("重试") {
+                        Button {
                             loadCurrent(startAt: currentTime)
                             playCurrent()
+                        } label: {
+                            Text("重试")
+                                .foregroundStyle(.black)
                         }
                         .buttonStyle(.borderedProminent)
+                        .tint(.white)
                         Button("切换 \(otherKind.displayName)") {
                             switchEngine(to: otherKind)
                         }
                         .buttonStyle(.bordered)
+                        .tint(.white)
                     }
                 }
                 .padding(24)
@@ -635,7 +640,6 @@ struct PlayerView: View {
             .navigationBarTitleDisplayMode(.inline)
         }
         .presentationDetents([.medium, .large])
-        .presentationBackground(.ultraThinMaterial)
     }
 
     // MARK: - 在线弹幕搜索（弹弹Play）
@@ -651,7 +655,6 @@ struct PlayerView: View {
             showDanmakuImporter = true
         }
         .presentationDetents([.medium, .large])
-        .presentationBackground(.ultraThinMaterial)
     }
 
     // MARK: - 在线字幕搜索（assrt / OpenSubtitles）
@@ -666,7 +669,6 @@ struct PlayerView: View {
             showSubtitleImporter = true
         }
         .presentationDetents([.medium, .large])
-        .presentationBackground(.ultraThinMaterial)
     }
 
     // MARK: - DLNA 投屏
@@ -741,7 +743,6 @@ struct PlayerView: View {
             .navigationBarTitleDisplayMode(.inline)
         }
         .presentationDetents([.medium, .large])
-        .presentationBackground(.ultraThinMaterial)
         .onAppear { if caster.renderers.isEmpty { caster.scan() } }
     }
 
@@ -826,4 +827,16 @@ private struct AirPlayPicker: UIViewRepresentable {
         return view
     }
     func updateUIView(_ uiView: AVRoutePickerView, context: Context) {}
+}
+
+extension View {
+    /// 毛玻璃 sheet 背景（iOS 16.4+ presentationBackground，旧系统默认）。
+    @ViewBuilder
+    func mmSheetGlass() -> some View {
+        if #available(iOS 16.4, *) {
+            self.presentationBackground(.ultraThinMaterial)
+        } else {
+            self
+        }
+    }
 }
