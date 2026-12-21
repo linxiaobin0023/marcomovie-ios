@@ -164,12 +164,15 @@ targets:
           ENABLE_TESTABILITY: YES
         Release:
           ENABLE_TESTABILITY: NO
+          ENABLE_CODE_COVERAGE: NO
           CLANG_ENABLE_CODE_COVERAGE: NO
+          CLANG_COVERAGE_MAPPING: NO
           DEPLOYMENT_POSTPROCESSING: YES
           STRIP_INSTALLED_PRODUCT: YES
           # non-global (strip -x)：剥离 23 万+ 本地符号（立减 ~19MB），同时保留 OpenJDK Zero 必需的 480 个全局 Java_* JNI 符号
           STRIP_STYLE: non-global
           STRIP_SWIFT_SYMBOLS: YES
+          SWIFT_COMPILATION_MODE: wholemodule
           SWIFT_OPTIMIZATION_LEVEL: "-Osize"
           GCC_OPTIMIZATION_LEVEL: "z"
           DEBUG_INFORMATION_FORMAT: dwarf-with-dsym
@@ -214,11 +217,14 @@ targets:
           ENABLE_TESTABILITY: NO
         Release:
           ENABLE_TESTABILITY: NO
+          ENABLE_CODE_COVERAGE: NO
           CLANG_ENABLE_CODE_COVERAGE: NO
+          CLANG_COVERAGE_MAPPING: NO
           DEPLOYMENT_POSTPROCESSING: YES
           STRIP_INSTALLED_PRODUCT: YES
           STRIP_STYLE: non-global
           STRIP_SWIFT_SYMBOLS: YES
+          SWIFT_COMPILATION_MODE: wholemodule
           SWIFT_OPTIMIZATION_LEVEL: "-Osize"
           GCC_OPTIMIZATION_LEVEL: "z"
           DEBUG_INFORMATION_FORMAT: dwarf-with-dsym
@@ -262,11 +268,14 @@ targets:
           ENABLE_TESTABILITY: NO
         Release:
           ENABLE_TESTABILITY: NO
+          ENABLE_CODE_COVERAGE: NO
           CLANG_ENABLE_CODE_COVERAGE: NO
+          CLANG_COVERAGE_MAPPING: NO
           DEPLOYMENT_POSTPROCESSING: YES
           STRIP_INSTALLED_PRODUCT: YES
           STRIP_STYLE: non-global
           STRIP_SWIFT_SYMBOLS: YES
+          SWIFT_COMPILATION_MODE: wholemodule
           SWIFT_OPTIMIZATION_LEVEL: "-Osize"
           GCC_OPTIMIZATION_LEVEL: "z"
           DEBUG_INFORMATION_FORMAT: dwarf-with-dsym

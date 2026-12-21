@@ -153,10 +153,14 @@ enum DanmakuParser {
     }
 }
 
-/// 弹幕渲染层：滚动弹幕按轨道错峰，顶部/底部居中；纯 SwiftUI，无第三方库。
+/// 弹幕渲染层（60–120fps Canvas 单 Pass 插值绘制）：
+/// 使用 TimelineView(.animation) 结合播放锚点时间平滑推演滚动坐标，
+/// 彻底消除旧版 2–4fps 跳帧与 64 个独立带阴影 SwiftUI Text 带来的布局/合成开销。
 struct DanmakuOverlay: View {
     let items: [DanmakuItem]
-    let currentTime: Double
+    @ObservedObject var timeline: PlaybackTimeline
+    let isPlaying: Bool
+    var rate: Float = 1.0
     var opacity: Double = 0.9
     var fontSize: CGFloat = 16
 
@@ -164,41 +168,54 @@ struct DanmakuOverlay: View {
     private let scrollDuration: Double = 8
 
     var body: some View {
-        GeometryReader { geo in
-            ZStack(alignment: .topLeading) {
-                ForEach(visibleItems, id: \.offset) { entry in
+        TimelineView(.animation(paused: !isPlaying)) { _ in
+            Canvas { context, size in
+                let nowTime = timeline.interpolatedTime(isPlaying: isPlaying, rate: rate)
+                let active = Self.visibleItems(in: items, at: nowTime, scrollDuration: scrollDuration)
+                guard !active.isEmpty else { return }
+                let font = Font.system(size: fontSize, weight: .semibold)
+                let shadowColor = Color.black.opacity(0.85)
+                var topTrack = 0
+                var bottomTrack = 0
+                for entry in active {
                     let item = entry.element
-                    if item.mode == 5 || item.mode == 4 {
-                        Text(item.text)
-                            .font(.system(size: fontSize, weight: .semibold))
-                            .foregroundColor(color(item.color))
-                            .shadow(color: .black.opacity(0.8), radius: 2, y: 1)
-                            .frame(width: geo.size.width)
-                            .offset(y: item.mode == 5 ? 12 : geo.size.height - 90)
+                    let fill = Self.color(item.color)
+                    let shadowText = Text(item.text).font(font).foregroundColor(shadowColor)
+                    let mainText = Text(item.text).font(font).foregroundColor(fill)
+                    if item.mode == 5 {
+                        let y = 14 + CGFloat(topTrack % 4) * (fontSize + 10)
+                        topTrack += 1
+                        let pt = CGPoint(x: size.width * 0.5, y: y)
+                        context.draw(shadowText, at: CGPoint(x: pt.x + 1, y: pt.y + 1), anchor: .top)
+                        context.draw(mainText, at: pt, anchor: .top)
+                    } else if item.mode == 4 {
+                        let y = size.height - 90 - CGFloat(bottomTrack % 3) * (fontSize + 10)
+                        bottomTrack += 1
+                        let pt = CGPoint(x: size.width * 0.5, y: y)
+                        context.draw(shadowText, at: CGPoint(x: pt.x + 1, y: pt.y + 1), anchor: .top)
+                        context.draw(mainText, at: pt, anchor: .top)
                     } else {
-                        let progress = (currentTime - item.time) / scrollDuration
+                        let progress = (nowTime - item.time) / scrollDuration
                         let track = entry.offset % trackCount
-                        Text(item.text)
-                            .font(.system(size: fontSize, weight: .semibold))
-                            .foregroundColor(color(item.color))
-                            .shadow(color: .black.opacity(0.8), radius: 2, y: 1)
-                            .fixedSize()
-                            .offset(x: geo.size.width * (1 - progress) - 40,
-                                    y: 12 + CGFloat(track) * (fontSize + 10))
+                        let resolved = context.resolve(mainText)
+                        let textWidth = resolved.measure(in: CGSize(width: CGFloat.greatestFiniteMagnitude, height: fontSize * 2)).width
+                        let totalTravel = size.width + textWidth + 24
+                        let x = size.width - CGFloat(progress) * totalTravel
+                        let y = 12 + CGFloat(track) * (fontSize + 10)
+                        context.draw(shadowText, at: CGPoint(x: x + 1, y: y + 1), anchor: .topLeading)
+                        context.draw(resolved, at: CGPoint(x: x, y: y), anchor: .topLeading)
                     }
                 }
             }
             .opacity(opacity)
-            .clipped()
         }
         .allowsHitTesting(false)
     }
 
     /// 二分定位时间窗口 [currentTime - scrollDuration, currentTime]，从 O(N) 降为 O(log N + K)。
-    private var visibleItems: [(offset: Int, element: DanmakuItem)] {
+    private static func visibleItems(in items: [DanmakuItem], at currentTime: Double, scrollDuration: Double) -> [(offset: Int, element: DanmakuItem)] {
         guard !items.isEmpty else { return [] }
         let windowStart = currentTime - scrollDuration
-        // 二分找首个 time >= windowStart 的位置
         var lo = 0
         var hi = items.count
         while lo < hi {
@@ -219,14 +236,14 @@ struct DanmakuOverlay: View {
             let active = (item.mode == 4 || item.mode == 5) ? (dt >= 0 && dt < 4) : (dt >= 0 && dt < scrollDuration)
             if active {
                 result.append((i, item))
-                if result.count >= 64 { break } // 弹幕风暴上限保护，防止主线程掉帧
+                if result.count >= 64 { break }
             }
             i += 1
         }
         return result
     }
 
-    private func color(_ value: UInt32) -> Color {
+    private static func color(_ value: UInt32) -> Color {
         Color(red: Double((value >> 16) & 0xFF) / 255,
               green: Double((value >> 8) & 0xFF) / 255,
               blue: Double(value & 0xFF) / 255)
@@ -237,14 +254,14 @@ struct DanmakuOverlay: View {
 
 struct SubtitleOverlay: View {
     let cues: [SubtitleCue]
-    let currentTime: Double
+    @ObservedObject var timeline: PlaybackTimeline
     var offset: Double = 0
     var fontSize: CGFloat = 17
 
     var body: some View {
         VStack {
             Spacer()
-            if let cue = SubtitleParser.cue(at: currentTime + offset, in: cues) {
+            if let cue = SubtitleParser.cue(at: timeline.currentTime + offset, in: cues) {
                 Text(cue.text)
                     .font(.system(size: fontSize, weight: .medium))
                     .foregroundColor(.white)

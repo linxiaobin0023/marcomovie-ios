@@ -4,7 +4,8 @@ import SwiftUI
 /// dockSurface/dockStroke 观感），隐藏系统 TabBar。
 /// 各 Tab 内部自带 NavigationStack，互不干扰导航状态。
 struct RootView: View {
-    @EnvironmentObject private var store: AppStore
+    /// 仅订阅根壳低频状态，不再直接订阅整个 AppStore（播放进度/下载/收藏变动零触发 RootView.body 重算）。
+    @ObservedObject private var shell = AppStore.shared.shell
     @State private var selection: Int = {
         // 截图验证：-MMTab <0-4> 直达指定 Tab，正常启动无影响。
         let args = ProcessInfo.processInfo.arguments
@@ -17,21 +18,16 @@ struct RootView: View {
     @State private var favoritesSegment = 0
     /// iOS 16–25 悬浮 dock 显隐状态（二级 Push 页自动隐藏）。
     @StateObject private var legacyDock = LegacyDockState()
-    /// 底栏拖动中的玻璃块位移（pt），松手吸附到最近 Tab。
-    @State private var dockDragOffset: CGFloat = 0
-    @State private var dockDragging = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private static let hasTabArg: Bool = ProcessInfo.processInfo.arguments.contains("-MMTab")
 
     /// 首次启动且无源时展示引导；已有源的老用户不打扰。
     private var showOnboarding: Bool {
-        // 截图验证直达 Tab 时不弹引导。
-        if ProcessInfo.processInfo.arguments.contains("-MMTab") { return false }
-        return ScreenshotMode.requested == nil && !onboardingDismissed
-            && !store.settings.hasCompletedOnboarding && store.sources.isEmpty
-            && store.history.isEmpty && store.favorites.isEmpty
+        if Self.hasTabArg { return false }
+        return ScreenshotMode.requested == nil && !onboardingDismissed && shell.needsOnboarding
     }
 
-    private struct TabSpec {
+    fileprivate struct TabSpec {
         let title: String
         let icon: String
         let selectedIcon: String
@@ -49,11 +45,11 @@ struct RootView: View {
         Group {
             if let mode = ScreenshotMode.requested {
                 // 截图验证直达根视图（cover 呈现会下沉/与引导 cover 竞争）。
-                ScreenshotModeView(mode: mode).environmentObject(store)
+                ScreenshotModeView(mode: mode).environmentObject(AppStore.shared)
             } else if showOnboarding {
                 // 首次启动直接渲染引导页，不再在底层同步构建 TabView + HomeView 双套视图树。
                 OnboardingView { onboardingDismissed = true }
-                    .environmentObject(store)
+                    .environmentObject(AppStore.shared)
             } else if #available(iOS 26.0, *) {
                 officialTabView
                     .environment(\.mmOpenHistory, openHistoryTab)
@@ -112,7 +108,7 @@ struct RootView: View {
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if !legacyDock.isHidden {
-                dock
+                LegacyFloatingDockView(tabs: tabs, selection: $selection)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
@@ -128,33 +124,33 @@ struct RootView: View {
             .tag(index)
             .toolbar(.hidden, for: .tabBar)
     }
+}
 
-    /// Muse 形态底栏：选中态是大玻璃胶囊，高度超过底栏本身、
-    /// 上下溢出，全圆角+折射边缘高光，图标在胶囊内放大；
-    /// 拖动时整块胶囊（含图标）跟随手指，松手弹性吸附。
-    /// 未选中图标普通大小、无文字（对齐 Muse）。
-    private var dock: some View {
+/// 独立悬浮底栏（iOS 16–25）：将 120Hz 拖拽状态隔离在底栏自身，避免拖动玻璃块时重绘整棵 RootView。
+private struct LegacyFloatingDockView: View {
+    let tabs: [RootView.TabSpec]
+    @Binding var selection: Int
+    @State private var dockDragOffset: CGFloat = 0
+    @State private var dockDragging = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
         GeometryReader { geo in
             let itemWidth = geo.size.width / CGFloat(tabs.count)
             let barHeight: CGFloat = 58
             let capsuleHeight: CGFloat = 82
             let capsuleWidth = min(itemWidth * 1.42, 106)
-            // 胶囊中心：平时停在选中项中心，拖动跟随手指（钳制首尾中心，
-            // 两端允许胶囊溢出底栏左右边缘，与 Muse 一致）。
             let centerX = min(max((CGFloat(selection) + 0.5) * itemWidth + dockDragOffset,
                                   itemWidth / 2),
                               geo.size.width - itemWidth / 2)
-            // 拖动中高亮离胶囊中心最近的 Tab。
             let highlighted = dockDragging
                 ? min(max(Int((centerX / itemWidth).rounded(.down)), 0), tabs.count - 1)
                 : selection
             ZStack {
-                // 底栏本体
                 Capsule()
                     .fill(Color.clear)
                     .frame(height: barHeight)
                     .mmGlass(radius: barHeight / 2)
-                // 未选中图标（普通大小）；高亮项隐藏，由胶囊内大图标替代。
                 HStack(spacing: 0) {
                     ForEach(Array(tabs.enumerated()), id: \.offset) { index, tab in
                         Button {
@@ -174,14 +170,12 @@ struct RootView: View {
                         .accessibilityLabel(tab.title)
                     }
                 }
-                // 大玻璃胶囊：高过底栏、上下溢出，整块跟随 centerX。
                 ZStack {
                     Capsule()
                         .fill(Color.clear)
                         .frame(width: capsuleWidth, height: capsuleHeight)
                         .mmGlass(radius: capsuleHeight / 2)
                         .overlay(
-                            // 折射边缘高光：左上强光、右下弱光的渐变描边。
                             Capsule()
                                 .stroke(LinearGradient(
                                     colors: [.white.opacity(0.95), .white.opacity(0.25),
@@ -190,13 +184,7 @@ struct RootView: View {
                                         lineWidth: 1)
                                 .frame(width: capsuleWidth, height: capsuleHeight)
                         )
-                        .overlay(
-                            Capsule()
-                                .stroke(.white.opacity(0.35), lineWidth: 2)
-                                .blur(radius: 2)
-                                .frame(width: capsuleWidth - 3, height: capsuleHeight - 3)
-                        )
-                        .shadow(color: .black.opacity(0.18), radius: 14, x: 0, y: 6)
+                        .shadow(color: .black.opacity(0.16), radius: 12, x: 0, y: 5)
                     Image(systemName: tabs[highlighted].selectedIcon)
                         .font(.system(size: 31, weight: .semibold))
                         .foregroundColor(MMDesign.textPrimary)
@@ -206,8 +194,6 @@ struct RootView: View {
                 .allowsHitTesting(false)
             }
             .frame(height: barHeight)
-            // simultaneousGesture：普通 gesture 会被内部 Button 抢走，
-            // 手指按在图标上滑动时胶囊不动。
             .simultaneousGesture(
                 DragGesture(minimumDistance: 2)
                     .onChanged { value in
@@ -219,7 +205,6 @@ struct RootView: View {
                         }
                     }
                     .onEnded { value in
-                        // 按位移吸附到最近 Tab（带速度预测，轻甩也能跨格）。
                         let predicted = value.predictedEndTranslation.width
                         let delta = Int((predicted / itemWidth).rounded())
                         let target = min(max(selection + delta, 0), tabs.count - 1)

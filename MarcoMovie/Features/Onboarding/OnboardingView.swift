@@ -444,8 +444,6 @@ struct HomeRecommendationsView: View {
                 .padding(18)
             }
             .clipShape(RoundedRectangle(cornerRadius: MMDesign.Radius.card))
-            .mmShine(cornerRadius: MMDesign.Radius.card)
-            .mmTiltGlare()
             .padding(.horizontal, MMDesign.Space.page)
         }
         .buttonStyle(MMPressStyle(scale: 0.98))

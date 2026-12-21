@@ -43,15 +43,27 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
     /// actionAtItemEnd = .pause 保持原播放结束语义，同时支持末尾 35s 排队预缓冲下一集实现近 0ms 无缝连播。
     let player = AVQueuePlayer()
 
+    /// 高频时间轴独立发布对象（进度条/弹幕/字幕专用订阅，不触发 PlayerView 整树重绘）。
+    let timeline = PlaybackTimeline()
+
     @Published private(set) var isPlaying = false
-    @Published private(set) var currentTime: Double = 0
-    @Published private(set) var duration: Double = 0
+    /// 高频字段转发到独立 timeline：读接口 100% 兼容，不再触发 AVPlayerEngine.objectWillChange。
+    private(set) var currentTime: Double {
+        get { timeline.currentTime }
+        set { timeline.updateCurrentTime(newValue) }
+    }
+    @Published private(set) var duration: Double = 0 {
+        didSet { timeline.updateDuration(duration) }
+    }
     @Published private(set) var isBuffering = false
     @Published private(set) var errorMessage: String?
     @Published private(set) var state: PlayerState = .idle
     /// 倍速（0.5~2.0），play 时生效；系统控件暂停/恢复后由 play() 重新应用。
     @Published private(set) var rate: Float = 1.0
-    @Published private(set) var bufferedTime: Double = 0
+    private(set) var bufferedTime: Double {
+        get { timeline.bufferedTime }
+        set { timeline.updateBufferedTime(newValue) }
+    }
     @Published private(set) var tracks: [PlayerTrack] = []
     /// 影片分辨率（presentationSize，已含旋转变换）；未知为 .zero。
     /// 全屏方向按宽高比决定：宽>高横屏，否则竖屏。
@@ -79,8 +91,11 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
             || (videoSize.width > 0 && videoSize.height > 0)
     }
 
-    /// 下载速度（字节/秒，accessLog 累计字节差分平滑）；未知为 0。
-    @Published private(set) var downloadSpeed: Double = 0
+    /// 下载速度（字节/秒，accessLog 累计字节差分平滑）；转发到 timeline 不触发整树重绘。
+    private(set) var downloadSpeed: Double {
+        get { timeline.downloadSpeed }
+        set { timeline.updateDownloadSpeed(newValue) }
+    }
     private var lastBytesTransferred: Int64 = 0
     private var lastBytesAt: Date?
 
@@ -197,7 +212,9 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
                     self.lastBytesAt = now
                 }
             }
-            if let itemDuration = self.player.currentItem?.duration.seconds, itemDuration.isFinite {
+            if let itemDuration = self.player.currentItem?.duration.seconds,
+               itemDuration.isFinite, itemDuration > 0,
+               abs(itemDuration - self.duration) >= 0.5 {
                 self.duration = itemDuration
             }
             if let ranges = self.player.currentItem?.loadedTimeRanges, !ranges.isEmpty {
@@ -924,7 +941,7 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
                     guard let self, self.player.currentItem === item, keepUp else { return }
                     // 首帧前不清除加载态：likelyToKeepUp 可先于出画到达，
                     // 提前清除会让加载转圈消失、黑屏无状态（用户反馈）。
-                    if self.hasFirstFrame { self.isBuffering = false }
+                    if self.hasFirstFrame && self.isBuffering { self.isBuffering = false }
                     if self.firstFrameLogged {
                         // 缓冲已健康，提前恢复系统默认前向缓冲。
                         item.preferredForwardBufferDuration = 0

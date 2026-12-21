@@ -51,7 +51,7 @@ struct DownloadsView: View {
                 } else {
                     ScrollView {
                         VStack(spacing: 16) {
-                            VStack(spacing: 0) {
+                            LazyVStack(spacing: 0) {
                                 ForEach(Array(store.downloads.enumerated()), id: \.element.id) { index, record in
                                     if index > 0 { MMFormDivider() }
                                     downloadRow(record)
@@ -71,6 +71,11 @@ struct DownloadsView: View {
             .mmAnimation(MMDesign.Motion.spring, value: store.downloads.isEmpty)
             .navigationBarHidden(true)
             .mmPageBackground()
+            .onAppear {
+                if store.downloads.contains(where: { !$0.isTorrent && ($0.state == "downloading" || $0.state == "pending") }) {
+                    manager.reconnectBackgroundSessionIfNeeded()
+                }
+            }
             .sheet(isPresented: $showAddSheet) {
                 addSheet
             }
@@ -249,9 +254,9 @@ struct DownloadsView: View {
         switch record.state {
         case "downloading", "pending":
             if record.isTorrent {
-                let streamURL = torrents.streamingURL(for: record)
+                let canStream = torrents.canStream(record)
                 Button {
-                    if let url = streamURL {
+                    if let url = torrents.streamingURL(for: record) {
                         presentation = LocalPresentation(
                             title: record.title,
                             result: PlayResult(url: url.absoluteString))
@@ -261,11 +266,11 @@ struct DownloadsView: View {
                 } label: {
                     Image(systemName: "play.circle.fill")
                         .font(.system(size: 20))
-                        .foregroundColor(streamURL != nil ? Theme.accent : MMDesign.textTertiary)
+                        .foregroundColor(canStream ? Theme.accent : MMDesign.textTertiary)
                         .frame(width: 34, height: 34)
                         .contentShape(Rectangle())
                 }
-                .accessibilityLabel(streamURL != nil ? "边下边播" : "等待元数据")
+                .accessibilityLabel(canStream ? "边下边播" : "等待元数据")
             }
             Button {
                 manager.pause(record)
@@ -287,11 +292,15 @@ struct DownloadsView: View {
             }
             .accessibilityLabel("继续")
         case "completed":
-            if let fileURL = manager.localFileURL(for: record) {
+            if record.fileName != nil {
                 Button {
-                    presentation = LocalPresentation(
-                        title: record.title,
-                        result: PlayResult(url: fileURL.absoluteString))
+                    if let fileURL = manager.localFileURL(for: record) {
+                        presentation = LocalPresentation(
+                            title: record.title,
+                            result: PlayResult(url: fileURL.absoluteString))
+                    } else {
+                        noticeMessage = "本地下载文件不存在或已被移除。"
+                    }
                 } label: {
                     Image(systemName: "play.circle.fill")
                         .font(.system(size: 20))

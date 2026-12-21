@@ -223,15 +223,26 @@ final class MPVRuntimeAPI {
 /// `metalView` 由引擎终身持有（layer 指针在 mpv_initialize 时绑定，
 /// SwiftUI 重建 representable 时复用同一 view，避免 wid 失效）。
 final class MPVPlayerEngine: ObservableObject, PlayerEngine {
+    /// 高频时间轴独立发布对象（进度条/弹幕/字幕专用订阅，不触发 PlayerView 整树重绘）。
+    let timeline = PlaybackTimeline()
+
     @Published private(set) var isPlaying = false
-    @Published private(set) var currentTime: Double = 0
-    @Published private(set) var duration: Double = 0
+    private(set) var currentTime: Double {
+        get { timeline.currentTime }
+        set { timeline.updateCurrentTime(newValue) }
+    }
+    @Published private(set) var duration: Double = 0 {
+        didSet { timeline.updateDuration(duration) }
+    }
     @Published private(set) var isBuffering = false
     @Published private(set) var errorMessage: String?
     @Published private(set) var state: PlayerState = .idle
     /// 倍速（0.5~2.0，与 AVPlayerEngine 对齐）。
     @Published private(set) var rate: Float = 1.0
-    @Published private(set) var bufferedTime: Double = 0
+    private(set) var bufferedTime: Double {
+        get { timeline.bufferedTime }
+        set { timeline.updateBufferedTime(newValue) }
+    }
     @Published private(set) var tracks: [PlayerTrack] = []
     /// 影片分辨率（dwidth/dheight）；未知为 .zero。全屏方向按宽高比决定。
     @Published private(set) var videoSize: CGSize = .zero
@@ -809,7 +820,9 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
                 let value = doubleVal
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.loadGeneration == generation else { return }
-                    if value.isFinite, value > 0 { self.duration = value }
+                    if value.isFinite, value > 0, abs(value - self.duration) >= 0.5 {
+                        self.duration = value
+                    }
                 }
             case 4: // paused-for-cache
                 guard formatKind == 1 else { return }
@@ -963,20 +976,24 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
         }
     }
 
-    /// 主线程：由 isPaused/pausedForCache/fileLoaded 派生展示状态。
+    /// 主线程：由 isPaused/pausedForCache/fileLoaded 派生展示状态（值变化才发布，零冗余广播）。
     private func refreshState() {
-        isBuffering = fileLoaded ? pausedForCache : (state == .loading)
-        isPlaying = fileLoaded && !isPaused && !pausedForCache
+        let nextBuffering = fileLoaded ? pausedForCache : (state == .loading)
+        if isBuffering != nextBuffering { isBuffering = nextBuffering }
+        let nextPlaying = fileLoaded && !isPaused && !pausedForCache
+        if isPlaying != nextPlaying { isPlaying = nextPlaying }
         // hasFirstFrame 只由 PLAYBACK_RESTART + 表面 ready 决定（见上），
         // isPlaying 为真但表面未挂载时画面仍是黑的，不能假报出画。
         guard fileLoaded, errorMessage == nil else { return }
+        let nextState: PlayerState
         if pausedForCache && wantsToPlay {
-            state = .buffering
+            nextState = .buffering
         } else if isPaused {
-            state = .paused
+            nextState = .paused
         } else {
-            state = .playing
+            nextState = .playing
         }
+        if state != nextState { state = nextState }
     }
 
     private func failOnMain(_ message: String, generation: Int? = nil) {
@@ -1139,14 +1156,23 @@ final class MPVMetalView: UIView {
 /// `load` 记日志并置错误状态，不崩溃；UI 据此提示并可回退 AVPlayer。
 /// 公开 API 与真实现完全一致，PlayerView 无需条件编译。
 final class MPVPlayerEngine: ObservableObject, PlayerEngine {
+    let timeline = PlaybackTimeline()
     @Published private(set) var isPlaying = false
-    @Published private(set) var currentTime: Double = 0
-    @Published private(set) var duration: Double = 0
+    private(set) var currentTime: Double {
+        get { timeline.currentTime }
+        set { timeline.updateCurrentTime(newValue) }
+    }
+    @Published private(set) var duration: Double = 0 {
+        didSet { timeline.updateDuration(duration) }
+    }
     @Published private(set) var isBuffering = false
     @Published private(set) var errorMessage: String?
     @Published private(set) var state: PlayerState = .idle
     @Published private(set) var rate: Float = 1.0
-    @Published private(set) var bufferedTime: Double = 0
+    private(set) var bufferedTime: Double {
+        get { timeline.bufferedTime }
+        set { timeline.updateBufferedTime(newValue) }
+    }
     @Published private(set) var tracks: [PlayerTrack] = []
     @Published private(set) var videoSize: CGSize = .zero
     @Published private(set) var hasFirstFrame = false

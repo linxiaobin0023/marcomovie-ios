@@ -6,22 +6,32 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
     func application(_ application: UIApplication,
                      didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         AppLogger.shared.log("APP", "BingTV 启动")
-        configureAppearance()
+        // 根 5 Tab 均隐藏系统导航栏，UIAppearance 配置延后到首帧之后执行。
+        DispatchQueue.main.async {
+            self.configureAppearance()
+        }
         // CI 配置兼容自测：仅启动参数带 -MMConfigTest 时动作，正常启动无影响。
         ConfigTestRunner.startIfRequested()
         // CSP JVM 自测：仅启动参数带 -MMCspTest 时动作。
         CspTestRunner.startIfRequested()
-        // 仅当存在历史 BT 任务时才在首帧后初始化 libtorrent Session；无 BT 任务冷启零触碰。
-        if AppStore.shared.downloads.contains(where: \.isTorrent) {
+        // 仅当存在历史 BT / 活跃 HTTP 下载任务时才在首帧后重连会话；无下载任务冷启零触碰 XPC。
+        let downloads = AppStore.shared.downloads
+        if downloads.contains(where: \.isTorrent) {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
                 TorrentManager.shared.restoreOnLaunch()
             }
         }
-        // 启动 3s 后低优先级后台清一次过期临时目录（zero-lazy-* / mm-shot-*），零冷启开销。
+        if downloads.contains(where: { !$0.isTorrent && ($0.state == "downloading" || $0.state == "pending") }) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                DownloadManager.shared.reconnectBackgroundSessionIfNeeded()
+            }
+        }
+        // 启动 3s 后低优先级后台清一次过期临时目录（zero-lazy-* / mm-shot-* / 过期容器 UUID pycache），零冷启开销。
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 3.0) {
             let removed = TempStorageCleaner.cleanStaleTempItems()
-            if removed > 0 {
-                AppLogger.shared.log("APP", "后台清理过期临时项 \(removed) 个")
+            let pyRemoved = TempStorageCleaner.cleanStalePythonBytecodeCache()
+            if removed + pyRemoved > 0 {
+                AppLogger.shared.log("APP", "后台清理过期临时项 \(removed) 个 / 失效 pycache \(pyRemoved) 个")
             }
         }
         return true
@@ -46,7 +56,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
                      completionHandler: @escaping () -> Void) {
         AppLogger.shared.log("APP", "后台 URLSession 事件: \(identifier)")
         if identifier == DownloadManager.sessionIdentifier {
-            DownloadManager.shared.backgroundCompletionHandler = completionHandler
+            DownloadManager.shared.attachBackgroundHandler(completionHandler)
         } else {
             DebugDownloadManager.shared.backgroundCompletionHandler = completionHandler
         }
@@ -193,6 +203,50 @@ enum TempStorageCleaner {
                 if (try? fm.removeItem(at: url)) != nil {
                     removed += 1
                 }
+            }
+        }
+        return removed
+    }
+
+    /// 清理 Library/Caches/BingTVPyCache 下属于旧安装容器 UUID 的残留 .pyc 子目录，
+    /// 避免每次覆盖安装或 LiveContainer 切换容器后磁盘缓存无限膨胀。
+    @discardableResult
+    static func cleanStalePythonBytecodeCache() -> Int {
+        let fm = FileManager.default
+        guard let caches = fm.urls(for: .cachesDirectory, in: .userDomainMask).first else { return 0 }
+        let pyRoot = caches.appendingPathComponent("BingTVPyCache", isDirectory: true)
+        guard fm.fileExists(atPath: pyRoot.path) else { return 0 }
+        let currentBundlePath = Bundle.main.bundlePath
+        let currentDataPath = caches.deletingLastPathComponent().deletingLastPathComponent().path
+        var removed = 0
+        // 常见镜像层级：<pyRoot>/.../Containers/<Bundle|Data>/Application/<UUID>
+        let targets = [
+            "Bundle/Application",
+            "Data/Application",
+        ]
+        guard let enumerator = fm.enumerator(at: pyRoot, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) else {
+            return 0
+        }
+        var staleUUIDDirs: [URL] = []
+        for case let url as URL in enumerator {
+            let path = url.path
+            for marker in targets {
+                if path.hasSuffix("/\(marker)") {
+                    if let children = try? fm.contentsOfDirectory(at: url, includingPropertiesForKeys: nil) {
+                        for child in children {
+                            let uuid = child.lastPathComponent
+                            if !currentBundlePath.contains(uuid) && !currentDataPath.contains(uuid) {
+                                staleUUIDDirs.append(child)
+                            }
+                        }
+                    }
+                    enumerator.skipDescendants()
+                }
+            }
+        }
+        for dir in staleUUIDDirs {
+            if (try? fm.removeItem(at: dir)) != nil {
+                removed += 1
             }
         }
         return removed

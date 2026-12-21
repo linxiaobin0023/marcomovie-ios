@@ -54,29 +54,20 @@ struct SearchView: View {
     /// 上拉令牌：旧上拉结束时不误清新上拉的 isLoadingMore。
     @State private var loadMoreToken = 0
 
-    /// 可搜索源集合指纹（id + 配置指纹，顺序无关）：集合或任一源配置
-    /// 变化即变化，聚合缓存键与聚合戳共用。
+    /// 可搜索源集合指纹（直接读 AppStore 预计算缓存，搜索打字每键 O(1)，零全源排序哈希）。
     private var searchableSetFingerprint: String {
-        let parts = searchableSources
-            .map { "\($0.id.uuidString)#\($0.configFingerprint)" }
-            .sorted()
-        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
-        for byte in parts.joined(separator: "|").utf8 {
-            hash ^= UInt64(byte)
-            hash &*= 0x0000_0100_0000_01b3
-        }
-        return String(hash, radix: 16)
+        store.searchableSetFingerprint
     }
 
     private var currentSourceIdentity: String {
         guard let source = store.currentSource else { return "none" }
-        return "\(source.id.uuidString)#\(source.configFingerprint)"
+        return "\(source.id.uuidString)#\(store.fingerprint(for: source))"
     }
 
     private func singleStampIsCurrent(_ stamp: SingleStamp?) -> Bool {
-        guard let stamp else { return false }
-        return stamp.sourceId == store.currentSource?.id
-            && stamp.fingerprint == store.currentSource?.configFingerprint
+        guard let stamp, let current = store.currentSource else { return false }
+        return stamp.sourceId == current.id
+            && stamp.fingerprint == store.fingerprint(for: current)
     }
 
     /// 只展示戳与当前源一致的单源结果；详情用戳源而非可能已切换的当前源。
@@ -94,12 +85,13 @@ struct SearchView: View {
             guard let current = store.source(byId: group.source.id),
                   current.enabled, current.isEngineReady, current.searchable != false
             else { return false }
-            return current.configFingerprint == group.source.configFingerprint
+            return store.fingerprint(for: current) == group.sourceFingerprint
         }
     }
 
     private struct SearchGroup: Identifiable {
         let source: SourceConfig
+        let sourceFingerprint: String
         var items: [MediaItem]
         var id: UUID { source.id }
     }
@@ -305,7 +297,7 @@ struct SearchView: View {
                            systemImage: "film")
         } else if let source = resultsSource {
             ScrollView {
-                VStack(spacing: Theme.spacingM) {
+                LazyVStack(spacing: Theme.spacingM) {
                     MediaGrid(items: visibleResults) { item in
                         DetailView(item: item, source: source)
                     }
@@ -324,7 +316,8 @@ struct SearchView: View {
 
     @ViewBuilder
     private var aggregateContent: some View {
-        if let aggregateFailure, visibleGroups.isEmpty, !isLoading {
+        let activeGroups = visibleGroups
+        if let aggregateFailure, activeGroups.isEmpty, !isLoading {
             EmptyStateView(title: "搜索失败",
                            message: aggregateFailure,
                            systemImage: "wifi.exclamationmark",
@@ -332,7 +325,7 @@ struct SearchView: View {
                 triggerSearch(forceRefresh: true)
             }
             .transition(.mmStateSwap)
-        } else if visibleGroups.isEmpty && !isLoading {
+        } else if activeGroups.isEmpty && !isLoading {
             EmptyStateView(title: "没有找到结果",
                            message: failedSourceCount > 0
                                ? "\(failedSourceCount) 个源搜索失败或超时，换个关键词再试。"
@@ -344,7 +337,7 @@ struct SearchView: View {
                     if isLoading {
                         HStack(spacing: Theme.spacingS) {
                             ProgressView()
-                            Text("正在搜索 \(searchableSources.count) 个源…已出 \(visibleGroups.count) 个")
+                            Text("正在搜索 \(searchableSources.count) 个源…已出 \(activeGroups.count) 个")
                                 .font(Theme.captionFont)
                                 .foregroundColor(Theme.secondaryText)
                         }
@@ -355,7 +348,7 @@ struct SearchView: View {
                             .foregroundColor(Theme.secondaryText)
                             .padding(.horizontal, Theme.spacingL)
                     }
-                    ForEach(visibleGroups) { group in
+                    ForEach(activeGroups) { group in
                         VStack(alignment: .leading, spacing: Theme.spacingS) {
                             SectionHeader(title: group.source.name,
                                           subtitle: "\(group.items.count) 条")
@@ -648,18 +641,18 @@ struct SearchView: View {
             isLoading = false
             return
         }
-        // 按历史响应速度 + 引擎类型分层排序，确保最快出首批结果。
-        let ordered = rawSources.enumerated().sorted { a, b in
-            SourceHealthTracker.shared.searchPriorityScore(for: a.element)
-                < SourceHealthTracker.shared.searchPriorityScore(for: b.element)
-        }
+        // 一次性预取排序分，避免比较器内 O(S log S) 次反复加锁计算。
+        let ordered = rawSources.enumerated()
+            .map { ($0.offset, $0.element, SourceHealthTracker.shared.searchPriorityScore(for: $0.element)) }
+            .sorted { $0.2 < $1.2 }
+            .map { ($0.0, $0.1) }
 
         let cacheKey = "agg#\(trimmed.lowercased())#\(stamp.setFingerprint)"
         if !forceRefresh,
            case .fresh(let cached) = LocalCache.shared.lookup(namespace: "search", key: cacheKey, as: [CachedSearchGroup].self, readDisk: false) {
             let restored = cached.compactMap { entry -> SearchGroup? in
                 guard let src = store.source(byId: entry.sourceId), !entry.items.isEmpty else { return nil }
-                return SearchGroup(source: src, items: entry.items)
+                return SearchGroup(source: src, sourceFingerprint: store.fingerprint(for: src), items: entry.items)
             }
             if !restored.isEmpty {
                 groups = restored
@@ -692,6 +685,7 @@ struct SearchView: View {
                 while nextIdx < ordered.count {
                     let (origIndex, source) = ordered[nextIdx]
                     nextIdx += 1
+                    let fp = store.fingerprint(for: source)
                     group.addTask {
                         if Task.isCancelled { return (origIndex, nil, false) }
                         let t0 = CFAbsoluteTimeGetCurrent()
@@ -700,7 +694,7 @@ struct SearchView: View {
                             let elapsed = (CFAbsoluteTimeGetCurrent() - t0) * 1000
                             let deduped = Self.dedupe(items)
                             SourceHealthTracker.shared.record(sourceId: source.id, elapsedMs: elapsed, succeeded: !deduped.isEmpty)
-                            return (origIndex, deduped.isEmpty ? nil : SearchGroup(source: source, items: deduped), false)
+                            return (origIndex, deduped.isEmpty ? nil : SearchGroup(source: source, sourceFingerprint: fp, items: deduped), false)
                         } catch {
                             let elapsed = (CFAbsoluteTimeGetCurrent() - t0) * 1000
                             SourceHealthTracker.shared.record(sourceId: source.id, elapsedMs: elapsed, succeeded: false)
@@ -920,6 +914,9 @@ struct SearchView: View {
         let current = visibleGroups
         var anyFresh = false
         var anyError = false
+        var workingGroups = groups
+        var pendingBatch = false
+        var lastFlush = CFAbsoluteTimeGetCurrent()
         await withTaskGroup(of: (UUID, [MediaItem], Bool).self) { group in
             var idx = 0
             let limit = 6
@@ -944,18 +941,28 @@ struct SearchView: View {
                 }
                 enqueue()
                 if failed { anyError = true; continue }
-                guard let idx = groups.firstIndex(where: { $0.source.id == sourceId }),
-                      store.source(byId: sourceId)?.configFingerprint
-                        == groups[idx].source.configFingerprint else { continue }
-                let existing = Set(groups[idx].items.map { $0.id })
+                guard let idx = workingGroups.firstIndex(where: { $0.source.id == sourceId }),
+                      let currentSrc = store.source(byId: sourceId),
+                      store.fingerprint(for: currentSrc) == workingGroups[idx].sourceFingerprint else { continue }
+                let existing = Set(workingGroups[idx].items.map { $0.id })
                 let fresh = Self.dedupe(fetched).filter { !existing.contains($0.id) }
                 if !fresh.isEmpty {
-                    groups[idx].items.append(contentsOf: fresh)
+                    workingGroups[idx].items.append(contentsOf: fresh)
                     anyFresh = true
+                    pendingBatch = true
+                }
+                let now = CFAbsoluteTimeGetCurrent()
+                if pendingBatch && now - lastFlush >= 0.18 {
+                    groups = workingGroups
+                    lastFlush = now
+                    pendingBatch = false
                 }
             }
         }
         guard stillCurrent() else { return }
+        if pendingBatch {
+            groups = workingGroups
+        }
         aggregatePage = nextPage
         if anyFresh {
             AppLogger.shared.log("SEARCH", "聚合搜索第 \(nextPage) 页有新增")

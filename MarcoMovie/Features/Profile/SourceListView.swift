@@ -52,18 +52,33 @@ struct SourceListView: View {
                         }
                     }
                     if !store.subscriptions.isEmpty {
+                        let countsBySub = Dictionary(grouping: store.sources.compactMap(\.subscriptionId), by: { $0 })
+                            .mapValues(\.count)
                         MMFormSection(title: "订阅") {
                             ForEach(Array(store.subscriptions.enumerated()), id: \.element.id) { index, subscription in
                                 if index > 0 { MMFormDivider() }
-                                subscriptionRow(subscription)
+                                subscriptionRow(subscription, sourceCount: countsBySub[subscription.id] ?? 0)
                             }
                         }
                     }
-                    MMFormSection(title: "内容源（\(store.sources.count)）") {
-                        ForEach(Array(store.sources.enumerated()), id: \.element.id) { index, source in
-                            if index > 0 { MMFormDivider() }
-                            sourceRow(source)
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("内容源（\(store.sources.count)）")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(MMDesign.textSecondary)
+                            .padding(.leading, 4)
+                        // 百源列表改 LazyVStack 分块渲染，避免进源管理页一次性构建 100–300 个带 Menu/contextMenu 的行导致主线程掉帧。
+                        LazyVStack(spacing: 0) {
+                            ForEach(Array(store.sources.enumerated()), id: \.element.id) { index, source in
+                                if index > 0 { MMFormDivider() }
+                                sourceRow(source)
+                            }
                         }
+                        .clipShape(RoundedRectangle(cornerRadius: MMDesign.Radius.card, style: .continuous))
+                        .background(
+                            RoundedRectangle(cornerRadius: MMDesign.Radius.card, style: .continuous)
+                                .fill(MMDesign.bgCard)
+                                .shadow(color: .black.opacity(0.05), radius: 10, x: 0, y: 5)
+                        )
                     }
                 }
             }
@@ -125,8 +140,7 @@ struct SourceListView: View {
 
     // MARK: - 订阅行
 
-    private func subscriptionRow(_ subscription: SubscriptionRecord) -> some View {
-        let count = store.sources(ofSubscription: subscription.id).count
+    private func subscriptionRow(_ subscription: SubscriptionRecord, sourceCount count: Int) -> some View {
         let isRefreshing = refreshingIds.contains(subscription.id)
         return HStack(spacing: 12) {
             Image(systemName: "antenna.radiowaves.left.and.right")
@@ -210,10 +224,14 @@ struct SourceListView: View {
         }
     }
 
-    private static func dateText(_ date: Date) -> String {
+    private static let dateFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.dateFormat = "MM-dd HH:mm"
-        return formatter.string(from: date)
+        return formatter
+    }()
+
+    private static func dateText(_ date: Date) -> String {
+        dateFormatter.string(from: date)
     }
 
     // MARK: - 源行

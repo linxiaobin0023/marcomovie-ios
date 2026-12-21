@@ -51,6 +51,12 @@ final class HomeDataCache {
                                  as: [MediaItem].self)
     }
 
+    func lookupCategoryAsync(source: SourceConfig, categoryId: String) async -> CacheLookup<[MediaItem]> {
+        await LocalCache.shared.lookupAsync(namespace: "category",
+                                            key: "\(homeKey(source))#\(categoryId)",
+                                            as: [MediaItem].self)
+    }
+
     func storeCategory(source: SourceConfig, categoryId: String, items: [MediaItem]) {
         LocalCache.shared.store(
             items,
@@ -67,10 +73,6 @@ struct HomeView: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.mmOpenHistory) private var openHistory
 
-    private final class PauseDeadlineBox {
-        var until: Date? = nil
-    }
-
     @State private var categories: [MediaCategory]
     @State private var homeItems: [MediaItem]
     @State private var items: [MediaItem]
@@ -83,11 +85,10 @@ struct HomeView: View {
     @State private var isImportingClipboard = false
     @State private var showAIRecommend = false
     @State private var showSourceSwitcher = false
-    @State private var heroIndex = 0
-    /// Hero 自动轮播暂停截止时刻（放非响应式盒子里，不触发整页 body 重算）。
-    @State private var heroPauseBox = PauseDeadlineBox()
-    @State private var heroVisible = false
-    @State private var heroAutoAdvancing = false
+    /// 记录 init() 同步命中缓存结果，供首轮 .task 跳过重复盘查与重复覆写 11 个 @State。
+    @State private var initialSeedSourceIdentity: String?
+    @State private var initialSeedFresh: Bool
+    @State private var initialSeedStale: Bool
     @State private var categoryPage = 1
     @State private var categoryHasMore = false
     @State private var isLoadingMore = false
@@ -117,22 +118,34 @@ struct HomeView: View {
     /// 冷启动首帧同步命中二级缓存：避免第 0 帧先画问候头、第 1 帧再切 Hero 造成整页跳变/重叠。
     init() {
         let cache = HomeDataCache.shared
-        if let source = AppStore.shared.currentSource {
+        let appStore = AppStore.shared
+        if let source = appStore.currentSource {
+            let fp = appStore.fingerprint(for: source)
+            let identity = "\(source.id.uuidString)#\(fp)"
             let stampValue = ContentStamp(sourceId: source.id,
-                                          fingerprint: source.configFingerprint,
+                                          fingerprint: fp,
                                           categoryId: nil)
             if cache.matches(source), !cache.items.isEmpty {
+                let lookup = cache.lookupHome(source: source)
+                let isFresh: Bool
+                if case .fresh = lookup { isFresh = true } else { isFresh = false }
                 _categories = State(initialValue: cache.categories)
                 _homeItems = State(initialValue: cache.items)
                 _items = State(initialValue: cache.items)
                 _homeStamp = State(initialValue: stampValue)
                 _itemsStamp = State(initialValue: stampValue)
                 _hasLoaded = State(initialValue: true)
+                _initialSeedSourceIdentity = State(initialValue: identity)
+                _initialSeedFresh = State(initialValue: isFresh)
+                _initialSeedStale = State(initialValue: !isFresh)
                 return
             }
-            if let snap = cache.lookupHome(source: source).value, !snap.items.isEmpty {
+            let lookup = cache.lookupHome(source: source)
+            if let snap = lookup.value, !snap.items.isEmpty {
+                let isFresh: Bool
+                if case .fresh = lookup { isFresh = true } else { isFresh = false }
                 cache.sourceId = source.id
-                cache.fingerprint = source.configFingerprint
+                cache.fingerprint = fp
                 cache.categories = snap.categories
                 cache.items = snap.items
                 _categories = State(initialValue: snap.categories)
@@ -141,20 +154,36 @@ struct HomeView: View {
                 _homeStamp = State(initialValue: stampValue)
                 _itemsStamp = State(initialValue: stampValue)
                 _hasLoaded = State(initialValue: true)
+                _initialSeedSourceIdentity = State(initialValue: identity)
+                _initialSeedFresh = State(initialValue: isFresh)
+                _initialSeedStale = State(initialValue: !isFresh)
                 return
             }
+            _categories = State(initialValue: [])
+            _homeItems = State(initialValue: [])
+            _items = State(initialValue: [])
+            _homeStamp = State(initialValue: nil)
+            _itemsStamp = State(initialValue: nil)
+            _hasLoaded = State(initialValue: false)
+            _initialSeedSourceIdentity = State(initialValue: identity)
+            _initialSeedFresh = State(initialValue: false)
+            _initialSeedStale = State(initialValue: false)
+            return
         }
         _categories = State(initialValue: [])
         _homeItems = State(initialValue: [])
         _items = State(initialValue: [])
         _homeStamp = State(initialValue: nil)
         _itemsStamp = State(initialValue: nil)
-        _hasLoaded = State(initialValue: AppStore.shared.currentSource == nil)
+        _hasLoaded = State(initialValue: true)
+        _initialSeedSourceIdentity = State(initialValue: nil)
+        _initialSeedFresh = State(initialValue: false)
+        _initialSeedStale = State(initialValue: false)
     }
 
     private func stamp(for source: SourceConfig, categoryId: String?) -> ContentStamp {
         ContentStamp(sourceId: source.id,
-                     fingerprint: source.configFingerprint,
+                     fingerprint: store.fingerprint(for: source),
                      categoryId: categoryId)
     }
 
@@ -193,13 +222,13 @@ struct HomeView: View {
     /// 源身份（id + 配置指纹）：切源或改配都触发 restore+reload。
     private var sourceIdentity: String {
         guard let source = store.currentSource else { return "none" }
-        return "\(source.id.uuidString)#\(source.configFingerprint)"
+        return "\(source.id.uuidString)#\(store.fingerprint(for: source))"
     }
 
     private func isStillCurrent(_ source: SourceConfig) -> Bool {
         guard let current = store.currentSource else { return false }
         return current.id == source.id
-            && current.configFingerprint == source.configFingerprint
+            && store.fingerprint(for: current) == store.fingerprint(for: source)
     }
 
     /// 切上下文（切源/改配/切分类/刷新）重置上拉态：旧上拉在飞时
@@ -220,7 +249,6 @@ struct HomeView: View {
         homeStamp = nil
         itemsStamp = nil
         selectedCategoryId = nil
-        heroIndex = 0
         categoryPage = 1
         categoryHasMore = false
         recommendPage = 0
@@ -229,24 +257,31 @@ struct HomeView: View {
     }
 
     var body: some View {
-        NavigationStack {
+        // 单次 body 内只计算一次派生切片，避免重复 O(N) 过滤和多次 URL 归一化。
+        let currentHeroItems = heroItems
+        let showHero = store.currentSource != nil && !currentHeroItems.isEmpty
+        let historyEntries = validHistory
+        let activeItems = visibleItems
+        return NavigationStack {
             ScrollView(showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 0) {
-                    if hasHero {
-                        heroCarousel
+                // LazyVStack：滚过 Hero 时自动触发 HeroCarouselView.onDisappear 停表，
+                // 底部 MMLoadMoreFooter 仅在接近底部时实例化（彻底消除每帧 GeometryReader）。
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    if showHero {
+                        HeroCarouselView(items: currentHeroItems, source: homeSource)
                     } else {
                         greetingHeader
                     }
                     if AIService.isEnabled {
                         aiEntry
                     }
-                    if !validHistory.isEmpty {
+                    if !historyEntries.isEmpty {
                         SectionHeader(title: "历史观看",
                                       subtitle: openHistory != nil ? "全部" : nil,
                                       action: openHistory)
                             .padding(.top, 30)
                             .padding(.bottom, 14)
-                        continueRow
+                        continueRow(entries: historyEntries)
                     }
                     if store.currentSource == nil {
                         // 无源空状态对齐安卓：文案 + 导入入口 + 推荐榜单
@@ -290,9 +325,9 @@ struct HomeView: View {
                             .padding(.bottom, 14)
                         categoryBar
                         Group {
-                            if (isLoading || !hasLoaded) && visibleItems.isEmpty {
+                            if (isLoading || !hasLoaded) && activeItems.isEmpty {
                                 MMSkeletonGrid().padding(.top, 18)
-                            } else if visibleItems.isEmpty, let loadFailure {
+                            } else if activeItems.isEmpty, let loadFailure {
                                 EmptyStateView(title: "加载失败",
                                                message: loadFailure,
                                                systemImage: "wifi.exclamationmark",
@@ -300,13 +335,13 @@ struct HomeView: View {
                                     Task { await retryLoad() }
                                 }
                                 .frame(minHeight: 300)
-                            } else if visibleItems.isEmpty {
+                            } else if activeItems.isEmpty {
                                 EmptyStateView(title: "暂无内容",
                                                message: "当前源没有返回条目，下拉刷新重试。",
                                                systemImage: "film")
                                     .frame(minHeight: 300)
                             } else if let source = itemsSource {
-                                MediaGrid(items: visibleItems) { item in
+                                MediaGrid(items: activeItems) { item in
                                     DetailView(item: item, source: source)
                                 }
                                 .padding(.top, 18)
@@ -323,7 +358,7 @@ struct HomeView: View {
             // Hero 沉浸到屏幕顶端：忽略顶部安全区，海报从状态栏
             // 之下延伸（状态栏叠加在海报上）；无 Hero 时保留安全区，
             // 问候头不被状态栏压住。
-            .ignoresSafeArea(edges: hasHero ? .top : [])
+            .ignoresSafeArea(edges: showHero ? .top : [])
             .navigationBarHidden(true)
             .mmPageBackground()
             .alert("出错了", isPresented: errorBinding) {
@@ -332,10 +367,29 @@ struct HomeView: View {
                 Text(errorMessage ?? "")
             }
             .task(id: sourceIdentity) {
-                restoreCache()
-                await reload()
+                if initialSeedSourceIdentity == sourceIdentity {
+                    let wasFresh = initialSeedFresh
+                    let wasStale = initialSeedStale
+                    initialSeedSourceIdentity = nil
+                    initialSeedFresh = false
+                    initialSeedStale = false
+                    if wasFresh {
+                        // init() 已同步命中 fresh 缓存：零重复写 @State、零网络请求。
+                        return
+                    }
+                    // stale 或 miss 都跳过二次同步盘查，直接走网络（stale 走 0.8s 延后静默刷新）。
+                    await reload(force: false, seedState: wasStale ? .staleDisplayed : .knownMiss)
+                } else {
+                    restoreCache()
+                    await reload()
+                }
             }
             .onAppear {
+                // 延后在后台预热已落盘豆瓣评分表，确保首次滚动快速命中内存快查表。
+                Task.detached(priority: .utility) {
+                    try? await Task.sleep(nanoseconds: 800_000_000)
+                    await DoubanRatingService.shared.prewarmFromDisk()
+                }
                 // 仅无源时才需要剪贴板导入横幅，且延后到首帧之后再读系统剪贴板 IPC。
                 guard store.currentSource == nil else { return }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
@@ -445,10 +499,10 @@ struct HomeView: View {
         }
     }
 
-    private var continueRow: some View {
+    private func continueRow(entries: [(record: HistoryRecord, source: SourceConfig)]) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 12) {
-                ForEach(Array(validHistory.prefix(6)), id: \.record.id) { entry in
+                ForEach(Array(entries.prefix(6)), id: \.record.id) { entry in
                     NavigationLink {
                         DetailView(item: entry.record.item, source: entry.source)
                     } label: {
@@ -516,122 +570,18 @@ struct HomeView: View {
         .mmCard()
     }
 
-    private var hasHero: Bool {
-        store.currentSource != nil && !heroItems.isEmpty
-    }
-
-    // MARK: - 沉浸 Hero（全屏海报轮播）
+    // MARK: - 沉浸 Hero（抽离独立子视图 HeroCarouselView 隔离 4s 轮播状态）
 
     private var heroItems: [MediaItem] {
-        Array(visibleHomeItems.filter { PosterView.normalizedURL($0.posterURL) != nil }.prefix(6))
-    }
-
-    private var heroCarousel: some View {
-        ZStack(alignment: .bottom) {
-            TabView(selection: $heroIndex) {
-                ForEach(Array(heroItems.enumerated()), id: \.element.id) { index, item in
-                    NavigationLink {
-                        if let source = homeSource {
-                            DetailView(item: item, source: source)
-                        }
-                    } label: {
-                        ZStack(alignment: .bottomLeading) {
-                            PosterView(urlString: item.posterURL, fillFrame: true, cornerRadius: 0)
-                                .frame(maxWidth: .infinity)
-                                .frame(height: 540)
-                                .clipped()
-                            // 顶部压轻暗渐变衬托状态栏，底部文字区压深黑渐变确保白字高对比度，最底一段融回画布色。
-                            LinearGradient(stops: [
-                                .init(color: .black.opacity(0.35), location: 0),
-                                .init(color: .clear, location: 0.32),
-                                .init(color: .black.opacity(0.55), location: 0.62),
-                                .init(color: .black.opacity(0.88), location: 0.9),
-                                .init(color: MMDesign.bgCanvas, location: 1),
-                            ], startPoint: .top, endPoint: .bottom)
-                                .frame(height: 540)
-                            VStack(alignment: .leading, spacing: 0) {
-                                HeroRatingBadge(item: item)
-                                Text(item.title)
-                                    .font(.system(size: 38, weight: .bold)).tracking(-0.7)
-                                    .foregroundColor(.white).lineLimit(2)
-                                    .shadow(color: .black.opacity(0.75), radius: 10, y: 2)
-                                    .padding(.top, 10)
-                                let meta = [item.year, item.area, item.typeName]
-                                    .compactMap { $0 }.filter { !$0.isEmpty }
-                                if !meta.isEmpty {
-                                    Text(meta.joined(separator: " · "))
-                                        .font(.system(size: 13.5, weight: .medium))
-                                        .foregroundColor(.white.opacity(0.92))
-                                        .shadow(color: .black.opacity(0.7), radius: 6, y: 1)
-                                        .padding(.top, 7)
-                                }
-                                if let description = item.description, !description.isEmpty {
-                                    Text(description)
-                                        .font(.system(size: 13.5)).lineSpacing(4)
-                                        .foregroundColor(.white.opacity(0.88))
-                                        .shadow(color: .black.opacity(0.7), radius: 6, y: 1)
-                                        .lineLimit(2).padding(.top, 8)
-                                }
-                            }
-                            .padding(.horizontal, MMDesign.Space.page)
-                            .padding(.bottom, 44)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                    }
-                    .buttonStyle(.plain)
-                    .tag(index)
-                    // TabView 分页内部会给页面加顶部安全区内缩，
-                    // 页级忽略才能让海报真正贴到屏幕顶端。
-                    .ignoresSafeArea(edges: .top)
-                }
-            }
-            .tabViewStyle(.page(indexDisplayMode: .never))
-            .ignoresSafeArea(edges: .top)
-            .frame(height: 540)
-            HStack(spacing: 6) {
-                ForEach(heroItems.indices, id: \.self) { index in
-                    Capsule()
-                        .fill(index == heroIndex ? Color.white : Color.white.opacity(0.35))
-                        .frame(width: index == heroIndex ? 18 : 6, height: 6)
-                }
-            }
-            .padding(.horizontal, 10).padding(.vertical, 6)
-            .background(.black.opacity(0.28), in: Capsule())
-            .padding(.bottom, 14)
-            .mmAnimation(MMDesign.Motion.spring, value: heroIndex)
-        }
-        // 不在 Hero 外层挂 DragGesture，避免与外层纵向 ScrollView 及内层横向 TabView 抢手势；
-        // 手动翻页通过下方 onChange(of: heroIndex) 自动暂停轮播 8s。
-        .onChange(of: heroIndex) { _ in
-            // 非自动推进的页码变化（手动滑/点指示）同样暂停一轮。
-            if !heroAutoAdvancing {
-                heroPauseBox.until = Date().addingTimeInterval(8)
-            }
-            heroAutoAdvancing = false
-        }
-        .onChange(of: heroItems.count) { count in
-            if heroIndex >= count { heroIndex = max(count - 1, 0) }
-        }
-        .onAppear { heroVisible = true }
-        .onDisappear { heroVisible = false }
-        // 定时自动轮播：4s 一页循环；手动暂停期/不可见/单图/
-        // Reduce Motion 时不推进。task 随 hero 数量变化重启。
-        .task(id: heroItems.count) {
-            guard heroItems.count > 1 else { return }
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 4_000_000_000)
-                guard !Task.isCancelled, heroVisible,
-                      !MMDesign.Motion.reduceMotion,
-                      heroItems.count > 1 else { continue }
-                if let pauseUntil = heroPauseBox.until, Date() < pauseUntil {
-                    continue
-                }
-                heroAutoAdvancing = true
-                withMMAnimation(MMDesign.Motion.spring) {
-                    heroIndex = (heroIndex + 1) % heroItems.count
-                }
+        var result: [MediaItem] = []
+        result.reserveCapacity(6)
+        for item in visibleHomeItems {
+            if PosterView.normalizedURL(item.posterURL) != nil {
+                result.append(item)
+                if result.count == 6 { break }
             }
         }
+        return result
     }
 
     /// 当前源名 + 上下箭头胶囊；源名过长截断，热区整胶囊可点。
@@ -908,7 +858,13 @@ struct HomeView: View {
         }
     }
 
-    private func reload(force: Bool = false) async {
+    private enum InitialSeedState {
+        case none
+        case staleDisplayed
+        case knownMiss
+    }
+
+    private func reload(force: Bool = false, seedState: InitialSeedState = .none) async {
         resetLoadMore()
         categoryTask?.cancel()
         loadGeneration += 1
@@ -920,9 +876,15 @@ struct HomeView: View {
             return
         }
         // SWR 二级缓存（键带配置指纹）：fresh 秒出零网络；stale 先秒出再静默刷新。
-        var hasDisplayedCache = false
-        if !force {
-            switch HomeDataCache.shared.lookupHome(source: source) {
+        var hasDisplayedCache = (seedState == .staleDisplayed)
+        if !force && seedState == .none {
+            let lookup = await LocalCache.shared.lookupAsync(
+                namespace: "home",
+                key: "\(source.id.uuidString)#\(store.fingerprint(for: source))",
+                as: HomeDataCache.HomeSnapshot.self
+            )
+            guard !Task.isCancelled, generation == loadGeneration, isStillCurrent(source) else { return }
+            switch lookup {
             case .fresh(let snap) where !snap.items.isEmpty:
                 applyHomeResult(source: source, categories: snap.categories, items: snap.items, persist: false)
                 isLoading = false
@@ -1026,14 +988,20 @@ struct HomeView: View {
         loadFailure = nil
 
         var hasDisplayedCache = false
-        switch HomeDataCache.shared.lookupCategory(source: source, categoryId: category.id) {
+        switch await HomeDataCache.shared.lookupCategoryAsync(source: source, categoryId: category.id) {
         case .fresh(let cached) where !cached.isEmpty:
+            guard !Task.isCancelled, generation == loadGeneration,
+                  selectedCategoryId == category.id,
+                  isStillCurrent(source) else { return }
             items = cached
             itemsStamp = categoryStamp
             categoryHasMore = true
             isLoading = false
             return
         case .stale(let cached) where !cached.isEmpty:
+            guard !Task.isCancelled, generation == loadGeneration,
+                  selectedCategoryId == category.id,
+                  isStillCurrent(source) else { return }
             items = cached
             itemsStamp = categoryStamp
             categoryHasMore = true
@@ -1181,26 +1149,151 @@ struct HomeView: View {
     }
 }
 
+// MARK: - 独立 Hero 轮播子视图（4s 自动切页与状态变化隔离，零触发整页 HomeView.body 重算）
+
+private struct HeroCarouselView: View {
+    let items: [MediaItem]
+    let source: SourceConfig?
+
+    private final class PauseDeadlineBox {
+        var until: Date? = nil
+    }
+
+    @State private var heroIndex = 0
+    @State private var heroPauseBox = PauseDeadlineBox()
+    @State private var heroVisible = false
+    @State private var heroAutoAdvancing = false
+
+    var body: some View {
+        ZStack(alignment: .bottom) {
+            TabView(selection: $heroIndex) {
+                ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                    NavigationLink {
+                        if let source {
+                            DetailView(item: item, source: source)
+                        }
+                    } label: {
+                        ZStack(alignment: .bottomLeading) {
+                            PosterView(urlString: item.posterURL, fillFrame: true, cornerRadius: 0)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 540)
+                                .clipped()
+                            LinearGradient(stops: [
+                                .init(color: .black.opacity(0.35), location: 0),
+                                .init(color: .clear, location: 0.32),
+                                .init(color: .black.opacity(0.55), location: 0.62),
+                                .init(color: .black.opacity(0.88), location: 0.9),
+                                .init(color: MMDesign.bgCanvas, location: 1),
+                            ], startPoint: .top, endPoint: .bottom)
+                                .frame(height: 540)
+                            VStack(alignment: .leading, spacing: 0) {
+                                HeroRatingBadge(item: item)
+                                Text(item.title)
+                                    .font(.system(size: 38, weight: .bold)).tracking(-0.7)
+                                    .foregroundColor(.white).lineLimit(2)
+                                    .shadow(color: .black.opacity(0.75), radius: 10, y: 2)
+                                    .padding(.top, 10)
+                                let meta = [item.year, item.area, item.typeName]
+                                    .compactMap { $0 }.filter { !$0.isEmpty }
+                                if !meta.isEmpty {
+                                    Text(meta.joined(separator: " · "))
+                                        .font(.system(size: 13.5, weight: .medium))
+                                        .foregroundColor(.white.opacity(0.92))
+                                        .shadow(color: .black.opacity(0.7), radius: 6, y: 1)
+                                        .padding(.top, 7)
+                                }
+                                if let description = item.description, !description.isEmpty {
+                                    Text(description)
+                                        .font(.system(size: 13.5)).lineSpacing(4)
+                                        .foregroundColor(.white.opacity(0.88))
+                                        .shadow(color: .black.opacity(0.7), radius: 6, y: 1)
+                                        .lineLimit(2).padding(.top, 8)
+                                }
+                            }
+                            .padding(.horizontal, MMDesign.Space.page)
+                            .padding(.bottom, 44)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .tag(index)
+                    .ignoresSafeArea(edges: .top)
+                }
+            }
+            .tabViewStyle(.page(indexDisplayMode: .never))
+            .ignoresSafeArea(edges: .top)
+            .frame(height: 540)
+            HStack(spacing: 6) {
+                ForEach(items.indices, id: \.self) { index in
+                    Capsule()
+                        .fill(index == heroIndex ? Color.white : Color.white.opacity(0.35))
+                        .frame(width: index == heroIndex ? 18 : 6, height: 6)
+                }
+            }
+            .padding(.horizontal, 10).padding(.vertical, 6)
+            .background(.black.opacity(0.28), in: Capsule())
+            .padding(.bottom, 14)
+            .mmAnimation(MMDesign.Motion.spring, value: heroIndex)
+        }
+        .onChange(of: heroIndex) { _ in
+            if !heroAutoAdvancing {
+                heroPauseBox.until = Date().addingTimeInterval(8)
+            }
+            heroAutoAdvancing = false
+        }
+        .onChange(of: items.count) { count in
+            if heroIndex >= count { heroIndex = max(count - 1, 0) }
+        }
+        .onAppear { heroVisible = true }
+        .onDisappear { heroVisible = false }
+        .task(id: items.count) {
+            guard items.count > 1 else { return }
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 4_000_000_000)
+                guard !Task.isCancelled, heroVisible,
+                      !MMDesign.Motion.reduceMotion,
+                      items.count > 1 else { continue }
+                if let pauseUntil = heroPauseBox.until, Date() < pauseUntil {
+                    continue
+                }
+                heroAutoAdvancing = true
+                withMMAnimation(MMDesign.Motion.spring) {
+                    heroIndex = (heroIndex + 1) % items.count
+                }
+            }
+        }
+    }
+}
+
 // MARK: - Hero 评分徽章（豆瓣优先，备注评分/备注文案兜底）
 
 private struct HeroRatingBadge: View {
     let item: MediaItem
+    private let cacheKey: String
+    private let parsedRemarksScore: Double?
     @State private var douban: Double? = nil
 
+    init(item: MediaItem) {
+        self.item = item
+        self.cacheKey = DoubanRatingService.cacheKey(title: item.title, year: item.year)
+        self.parsedRemarksScore = Self.remarksScore(item.remarks)
+    }
+
     var body: some View {
+        let displayedDouban = douban ?? DoubanRatingService.cachedRatingSync(forKey: cacheKey)
         // ZStack 恒在层级中，保证无备注时 .task 也触发查豆瓣分。
         ZStack(alignment: .leading) {
-            if let douban {
+            if let score = displayedDouban {
                 HStack(spacing: 5) {
                     Text("豆瓣").font(.system(size: 11.5, weight: .bold))
-                    Text(String(format: "%.1f", douban))
+                    Text(String(format: "%.1f", score))
                         .font(.system(size: 13, weight: .heavy)).monospacedDigit()
                 }
                 .foregroundColor(.white)
                 .padding(.horizontal, 10).frame(height: 25)
                 .background(Color(red: 0.0, green: 0.62, blue: 0.28).opacity(0.92),
                             in: Capsule())
-            } else if let score = Self.remarksScore(item.remarks) {
+            } else if let score = parsedRemarksScore {
                 HStack(spacing: 4) {
                     Image(systemName: "star.fill").font(.system(size: 11))
                     Text(String(format: "%.1f", score))
@@ -1216,8 +1309,15 @@ private struct HeroRatingBadge: View {
                     .background(.white.opacity(0.18), in: Capsule())
             }
         }
-        .mmAnimation(MMDesign.Motion.fade, value: douban)
-        .task(id: "\(item.title)|\(item.year ?? "")") {
+        .mmAnimation(MMDesign.Motion.fade, value: displayedDouban)
+        .task(id: cacheKey) {
+            if let hit = DoubanRatingService.cachedRatingSync(forKey: cacheKey) {
+                douban = hit
+                return
+            }
+            // 冷启首帧延后 300ms 再发起豆瓣查询，避免在首帧 50ms 内与海报加载抢网络和正则编译。
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            guard !Task.isCancelled else { return }
             douban = await DoubanRatingService.shared.rating(title: item.title, year: item.year)
         }
     }

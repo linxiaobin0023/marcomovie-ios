@@ -12,34 +12,62 @@ import UIKit
 /// 4. `CspCloudCookieBridge.sync` 异步执行不阻塞冷启动首帧；
 /// 5. O(1) 哈希索引加速 `source(byId:)` / `isFavorite` / `historyRecord`，消除渲染期 O(N) 扫描；
 /// 6. `performBatch` 支持备份恢复/多删单次落盘（351 次写 → 1 次后台写）。
+/// 根壳层极简状态：仅向 MarcoMovieApp / RootView 暴露外观与首次引导两个极低频开关，
+/// 彻底阻断播放进度/下载/历史/收藏更新引发全 App 根视图树和 HomeView.init() 反复重算。
+final class AppShellState: ObservableObject {
+    @Published var appearanceMode: String = "system"
+    @Published var needsOnboarding: Bool = false
+}
+
 final class AppStore: ObservableObject {
     static let shared = AppStore()
 
+    /// 供 MarcoMovieApp / RootView 专用订阅的根壳低频状态。
+    let shell = AppShellState()
+
     @Published private(set) var sources: [SourceConfig] = [] {
-        didSet { rebuildSourceIndex() }
+        didSet {
+            rebuildSourceIndex()
+            syncShellState()
+        }
     }
     @Published private(set) var subscriptions: [SubscriptionRecord] = []
     @Published private(set) var favorites: [FavoriteRecord] = [] {
-        didSet { rebuildFavoriteIndex() }
+        didSet {
+            rebuildFavoriteIndex()
+            syncShellState()
+        }
     }
     @Published private(set) var history: [HistoryRecord] = [] {
-        didSet { rebuildHistoryIndex() }
+        didSet {
+            if !skipHistoryRebuild {
+                rebuildHistoryIndex()
+            }
+            syncShellState()
+        }
     }
     @Published private(set) var downloads: [DownloadRecord] = []
-    @Published private(set) var settings: AppSettings = AppSettings()
+    @Published private(set) var settings: AppSettings = AppSettings() {
+        didSet { syncShellState() }
+    }
     @Published private(set) var cloudAccounts: [CloudAccount] = []
     @Published var currentSourceId: UUID? {
         didSet {
-            if oldValue != currentSourceId {
+            if !isHydrating, oldValue != currentSourceId {
                 scheduleSave(immediate: true)
             }
         }
     }
 
-    // O(1) 内存查询索引
+    // O(1) 内存查询索引与预计算配置指纹（避免渲染/输入期重复对上百个源排序并哈希）
     private var sourceById: [UUID: SourceConfig] = [:]
+    private var sourceFingerprints: [UUID: String] = [:]
+    /// 可搜索源集合指纹（仅在 sources 变更时更新一次，SearchView 按键期 O(1) 读取）。
+    private(set) var searchableSetFingerprint: String = ""
     private var favoriteKeySet: Set<String> = []
     private var historyByKey: [String: HistoryRecord] = [:]
+    private var isHydrating = false
+    private var skipHistoryRebuild = false
 
     /// 当前选中的源（currentSourceId 失效时回落到第一个可用的源）。
     /// 优先级：当前源（启用+引擎就绪）> 首个启用+就绪 > 当前源（仅启用）
@@ -165,6 +193,11 @@ final class AppStore: ObservableObject {
     }
 
     private func load() {
+        isHydrating = true
+        defer {
+            isHydrating = false
+            syncShellState()
+        }
         guard FileManager.default.fileExists(atPath: fileURL.path) else {
             AppLogger.shared.log("STORE", "首次启动，无 store.json（无内置源）")
             return
@@ -172,14 +205,14 @@ final class AppStore: ObservableObject {
         do {
             let data = try Data(contentsOf: fileURL)
             let decoder = JSONDecoder()
-            // 复用两个 ISO8601DateFormatter 实例，避免解码每条日期都重复初始化开销。
+            // 写盘固定用 .iso8601（无小数秒），优先 plainFormatter 实现 100% 首次命中，仅兼容旧数据回退小数秒。
+            let plainFormatter = ISO8601DateFormatter()
             let fractionalFormatter = ISO8601DateFormatter()
             fractionalFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-            let plainFormatter = ISO8601DateFormatter()
             decoder.dateDecodingStrategy = .custom { decoder in
                 let text = try decoder.singleValueContainer().decode(String.self)
-                if let date = fractionalFormatter.date(from: text) { return date }
                 if let date = plainFormatter.date(from: text) { return date }
+                if let date = fractionalFormatter.date(from: text) { return date }
                 throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath,
                                                        debugDescription: "bad date \(text)"))
             }
@@ -192,7 +225,9 @@ final class AppStore: ObservableObject {
             settings = file.settings
             cloudAccounts = file.cloudAccounts
             currentSourceId = file.currentSourceId
+            let beforeReconcile = currentSourceId
             reconcileCurrentSource()
+            let reconciledChanged = (beforeReconcile != currentSourceId)
             AppLogger.shared.log("STORE", "已加载 store.json v\(file.version)：源 \(sources.count) / 收藏 \(favorites.count) / 历史 \(history.count)")
 
             // v3 → v4 一次性迁移：将默认播放器从旧版 preferMPV=true 切回系统 AVPlayer 秒播
@@ -202,7 +237,7 @@ final class AppStore: ObservableObject {
                 AppLogger.shared.log("STORE", "v\(file.version)→v4 迁移：默认播放器切为系统 AVPlayer（MP4/HLS 秒播）")
             }
 
-            // 仅对 v1/v2 旧版本做一次明文凭据迁移检测，升级后冷启动零正则扫描。
+            // 仅对旧版本迁移或回落修正了失效源 ID 时才异步写盘；正常冷启动零磁盘写回。
             if file.version < Self.currentVersion {
                 let rawCopy = data
                 let oldVersion = file.version
@@ -215,6 +250,8 @@ final class AppStore: ObservableObject {
                         self.scheduleSave(immediate: true)
                     }
                 }
+            } else if reconciledChanged {
+                scheduleSave(immediate: false)
             }
         } catch {
             let stamp = Int(Date().timeIntervalSince1970)
@@ -317,11 +354,44 @@ final class AppStore: ObservableObject {
 
     // MARK: - O(1) 索引维护
 
+    private func syncShellState() {
+        let mode = settings.appearanceMode
+        if shell.appearanceMode != mode {
+            shell.appearanceMode = mode
+        }
+        let needs = !settings.hasCompletedOnboarding
+            && sources.isEmpty && history.isEmpty && favorites.isEmpty
+        if shell.needsOnboarding != needs {
+            shell.needsOnboarding = needs
+        }
+    }
+
     private func rebuildSourceIndex() {
         var map: [UUID: SourceConfig] = [:]
+        var fpMap: [UUID: String] = [:]
         map.reserveCapacity(sources.count)
-        for s in sources { map[s.id] = s }
+        fpMap.reserveCapacity(sources.count)
+        var searchableParts: [String] = []
+        for s in sources {
+            map[s.id] = s
+            let fp = s.configFingerprint
+            fpMap[s.id] = fp
+            if s.enabled && s.isEngineReady && s.searchable != false {
+                searchableParts.append("\(s.id.uuidString)#\(fp)")
+            }
+        }
         sourceById = map
+        sourceFingerprints = fpMap
+        searchableParts.sort()
+        searchableSetFingerprint = searchableParts.joined(separator: "|")
+    }
+
+    /// O(1) 取已入库源的预计算配置指纹（未入库临时源回退即时计算，零过期风险）。
+    func fingerprint(for source: SourceConfig) -> String {
+        if let cached = sourceFingerprints[source.id], sourceById[source.id] == source {
+            return cached
+        }
+        return source.configFingerprint
     }
 
     private static func compositeKey(sourceId: UUID, itemId: String) -> String {
@@ -513,7 +583,7 @@ final class AppStore: ObservableObject {
         scheduleSave(immediate: false)
     }
 
-    /// 播放中高频回写进度：后台防抖合并写盘，零主线程 I/O 阻塞。
+    /// 播放中高频回写进度：单次结构体赋值合并 3 次属性变更（3 次广播 → 1 次，且 O(1) 同步索引不重扫 200 条）。
     func updateHistoryProgress(itemId: String,
                                sourceId: UUID,
                                episodeTitle: String,
@@ -523,11 +593,23 @@ final class AppStore: ObservableObject {
               let index = history.firstIndex(where: {
                   $0.sourceId == sourceId && $0.item.id == itemId && $0.episodeTitle == episodeTitle
               }) else { return }
-        history[index].positionSeconds = positionSeconds
-        if durationSeconds.isFinite, durationSeconds > 0 {
-            history[index].durationSeconds = durationSeconds
+        var updated = history[index]
+        let newDuration = (durationSeconds.isFinite && durationSeconds > 0) ? durationSeconds : updated.durationSeconds
+        // 位置与时长无实质变化时不触发广播与写盘
+        if abs(updated.positionSeconds - positionSeconds) < 0.5,
+           abs(updated.durationSeconds - newDuration) < 0.5 {
+            return
         }
-        history[index].updatedAt = Date()
+        updated.positionSeconds = positionSeconds
+        updated.durationSeconds = newDuration
+        updated.updatedAt = Date()
+        skipHistoryRebuild = true
+        history[index] = updated
+        skipHistoryRebuild = false
+        let key = Self.compositeKey(sourceId: sourceId, itemId: itemId)
+        if historyByKey[key]?.id == updated.id || historyByKey[key] == nil {
+            historyByKey[key] = updated
+        }
         scheduleSave(immediate: false)
     }
 
@@ -637,9 +719,11 @@ extension SourceConfig {
         mix(siteKey ?? "")
         mix(siteType.map(String.init) ?? "")
         mix(searchable.map { $0 ? "1" : "0" } ?? "")
-        for key in headers.keys.sorted() {
-            mix(key)
-            mix(headers[key] ?? "")
+        if !headers.isEmpty {
+            for key in headers.keys.sorted() {
+                mix(key)
+                mix(headers[key] ?? "")
+            }
         }
         return String(hash, radix: 16)
     }

@@ -52,6 +52,62 @@ enum PlayerAudioSession {
     }
 }
 
+/// 高频播放时间轴（独立于引擎低频状态对象）：
+/// 仅由进度条、时间文本、弹幕与字幕等叶节点订阅，彻底避免播放中 4–8Hz 时间/缓冲/网速
+/// 刷新触发 2,000 行 PlayerView 与底层 InlineMiniPlayer 整棵重绘。
+final class PlaybackTimeline: ObservableObject {
+    @Published private(set) var currentTime: Double = 0
+    @Published private(set) var duration: Double = 0
+    @Published private(set) var bufferedTime: Double = 0
+    @Published private(set) var downloadSpeed: Double = 0
+
+    /// 最近一次时间推进锚点（系统单调时钟），供 60–120fps 弹幕 Canvas 平滑插值。
+    private(set) var anchorUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    private(set) var anchorTime: Double = 0
+
+    func updateCurrentTime(_ value: Double) {
+        let clamped = value.isFinite ? max(value, 0) : 0
+        let now = ProcessInfo.processInfo.systemUptime
+        anchorTime = clamped
+        anchorUptime = now
+        if clamped == 0 && currentTime == 0 { return }
+        if abs(clamped - currentTime) >= 0.05 || (clamped == 0 && currentTime != 0) {
+            currentTime = clamped
+        }
+    }
+
+    func updateDuration(_ value: Double) {
+        let clamped = value.isFinite ? max(value, 0) : 0
+        if clamped == 0 && duration == 0 { return }
+        if abs(clamped - duration) >= 0.5 || (clamped == 0 && duration != 0) {
+            duration = clamped
+        }
+    }
+
+    func updateBufferedTime(_ value: Double) {
+        let clamped = value.isFinite ? max(value, 0) : 0
+        if clamped == 0 && bufferedTime == 0 { return }
+        if abs(clamped - bufferedTime) >= 0.5 || (clamped == 0 && bufferedTime != 0) {
+            bufferedTime = clamped
+        }
+    }
+
+    func updateDownloadSpeed(_ value: Double) {
+        let clamped = value.isFinite ? max(value, 0) : 0
+        if clamped == 0 && downloadSpeed == 0 { return }
+        if abs(clamped - downloadSpeed) >= 4096 || (clamped == 0 && downloadSpeed != 0) {
+            downloadSpeed = clamped
+        }
+    }
+
+    /// 供 60–120fps 弹幕插值：两次引擎 tick 之间按倍速线性推演，最多外推 1.2s 防止停播漂移。
+    func interpolatedTime(isPlaying: Bool, rate: Float) -> Double {
+        guard isPlaying else { return currentTime }
+        let dt = max(0, min(ProcessInfo.processInfo.systemUptime - anchorUptime, 1.2))
+        return anchorTime + dt * Double(max(rate, 0.25))
+    }
+}
+
 /// 跨小窗与全屏共享的播放会话容器：小窗转全屏时只重新挂载渲染层，
 /// 不销毁引擎、不断流、不二次缓冲（实现 < 16ms 无缝衔接）。
 final class PlayerSession: ObservableObject {

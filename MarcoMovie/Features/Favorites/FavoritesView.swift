@@ -152,7 +152,7 @@ struct FavoritesView: View {
 
     private func rowContent(item: MediaItem, sourceName: String, subtitle: String?, sourceDeleted: Bool) -> some View {
         HStack(spacing: Theme.spacingM) {
-            PosterView(urlString: item.posterURL)
+            PosterView(urlString: item.posterURL, maxPixel: 180)
                 .frame(width: 52)
             VStack(alignment: .leading, spacing: Theme.spacingXS) {
                 Text(item.title)

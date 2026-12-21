@@ -304,7 +304,6 @@ struct DetailView: View {
         }
         .mmAnimation(MMDesign.Motion.spring, value: selectedLineIndex)
         .mmAnimation(MMDesign.Motion.spring, value: inline == nil)
-        .mmAnimation(MMDesign.Motion.fade, value: isLoading)
         .task {
             // 有历史将自动小窗续播：进页瞬间就显示加载浮层+按钮转圈，
             // 不等详情/解析回来才有状态（用户反馈没第一时间显示）。
@@ -614,12 +613,14 @@ struct DetailView: View {
                             inlineDidAutoFallback = didFallback
                         })
                     .background(GeometryReader { inlineGeo in
+                        let obscured = !backButtonFrame.isEmpty
+                            && inlineGeo.frame(in: .global).intersects(backButtonFrame.insetBy(dx: -4, dy: -4))
                         Color.clear
                             .onAppear {
-                                updateBackButtonObscured(inlineFrame: inlineGeo.frame(in: .global))
+                                if backButtonObscured != obscured { backButtonObscured = obscured }
                             }
-                            .onChange(of: inlineGeo.frame(in: .global)) { frame in
-                                updateBackButtonObscured(inlineFrame: frame)
+                            .onChange(of: obscured) { newObscured in
+                                if backButtonObscured != newObscured { backButtonObscured = newObscured }
                             }
                     })
                     .padding(.horizontal, MMDesign.Space.page)
@@ -901,6 +902,7 @@ struct DetailView: View {
             }
             .padding(.horizontal, MMDesign.Space.page)
             ScrollViewReader { lineProxy in
+                let recommendedIdx = Self.recommendedLineIndex(detail.lines)
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         ForEach(Array(detail.lines.enumerated()), id: \.offset) { index, line in
@@ -917,7 +919,7 @@ struct DetailView: View {
                                     if let probe = lineSpeeds[line.name] {
                                         speedBadge(probe, selected: selectedLineIndex == index)
                                     }
-                                    if index == Self.recommendedLineIndex(detail.lines) {
+                                    if index == recommendedIdx {
                                         Text("推荐")
                                             .font(.system(size: 10.5, weight: .heavy))
                                             .foregroundColor(selectedLineIndex == index
@@ -1038,10 +1040,11 @@ struct DetailView: View {
                 }
             }
             .padding(.horizontal, MMDesign.Space.page)
+            let orderedEpisodes = reversedEpisodes ? Array(line.episodes.reversed()) : line.episodes
             if episodeGrid {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 64), spacing: 10)],
                           spacing: 10) {
-                    ForEach(Array((reversedEpisodes ? Array(line.episodes.reversed()) : line.episodes).enumerated()),
+                    ForEach(Array(orderedEpisodes.enumerated()),
                             id: \.element.id) { index, episode in
                         Button {
                             beginPlay(episode, lineName: line.name)
@@ -1100,7 +1103,7 @@ struct DetailView: View {
                         }
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: 12) {
-                    ForEach(Array((reversedEpisodes ? Array(line.episodes.reversed()) : line.episodes).enumerated()),
+                    ForEach(Array(orderedEpisodes.enumerated()),
                             id: \.element.id) { index, episode in
                         Button {
                             beginPlay(episode, lineName: line.name)
@@ -1108,7 +1111,7 @@ struct DetailView: View {
                             VStack(alignment: .leading, spacing: 7) {
                                 ZStack(alignment: .bottomLeading) {
                                     PosterView(urlString: displayItem.posterURL ?? tmdb?.posterURL,
-                                               fillFrame: true)
+                                               fillFrame: true, maxPixel: 240)
                                         .frame(width: 108, height: 162)
                                         .clipShape(RoundedRectangle(cornerRadius: 12))
                                     LinearGradient(colors: [.clear, .black.opacity(0.75)],
@@ -1192,9 +1195,9 @@ struct DetailView: View {
     private func loadDetail() async {
         guard detail == nil else { return }
         detailLoadError = nil
-        let cacheKey = Self.detailCacheKey(source: source, itemId: item.id)
+        let cacheKey = "\(source.id.uuidString)::\(store.fingerprint(for: source))::\(item.id)"
         var showedCache = false
-        switch LocalCache.shared.lookup(namespace: "detail", key: cacheKey, as: MediaDetail.self) {
+        switch await LocalCache.shared.lookupAsync(namespace: "detail", key: cacheKey, as: MediaDetail.self) {
         case .fresh(let cached):
             detail = cached
             AppLogger.shared.log("DETAIL", "\(item.title) 命中详情缓存: 线路 \(cached.lines.count)")
@@ -2181,6 +2184,7 @@ private struct InlineMiniPlayer: View {
     var onAutoFallbackChange: ((Bool) -> Void)? = nil
 
     @State private var lastReported: Double = -10
+    private let progressTimer = Timer.publish(every: 5, on: .main, in: .common).autoconnect()
     @State private var techBadges: [String] = []
     /// AVPlayerLayer 首帧已上屏（isReadyForDisplay）。
     @State private var frameReady = false
@@ -2306,12 +2310,11 @@ private struct InlineMiniPlayer: View {
                 }
             } else if (isBuffering || !surfaceFrameReady)
                 && activeErrorMessage == nil && wantsToPlay {
-                // 浮层以表面出画为准：引擎 isPlaying 但表面黑屏时
-                // 必须显示加载，不假装在播。
-                PlayerLoadingOverlay(
+                // 浮层以表面出画为准：独立订阅 PlaybackTimeline 避免下载速度刷新触发整块小窗重绘。
+                LivePlayerLoadingOverlay(
                     title: fallbackNotice ?? autoLineNotice ?? (surfaceFrameReady ? "正在缓冲…" : "正在加载…"),
-                    speedBytesPerSec: activeKind == .avPlayer ? avEngine.downloadSpeed : 0,
-                    bufferedAhead: max(activeBufferedTime - currentTime, 0))
+                    timeline: activeKind == .avPlayer ? avEngine.timeline : mpvEngine.timeline,
+                    showSpeed: activeKind == .avPlayer)
             }
             VStack {
                 HStack(spacing: 8) {
@@ -2378,18 +2381,7 @@ private struct InlineMiniPlayer: View {
                             .frame(width: 34, height: 34).contentShape(Circle())
                     }
                     .accessibilityLabel(wantsToPlay ? "暂停" : "播放")
-                    Text(PlayerView.formatTime(currentTime))
-                        .font(.system(size: 12).monospacedDigit()).foregroundColor(.white)
-                    GeometryReader { geo in
-                        ZStack(alignment: .leading) {
-                            Capsule().fill(.white.opacity(0.3))
-                            Capsule().fill(.white)
-                                .frame(width: geo.size.width * progress)
-                        }
-                    }
-                    .frame(height: 4)
-                    Text(PlayerView.formatTime(duration))
-                        .font(.system(size: 12).monospacedDigit()).foregroundColor(.white.opacity(0.85))
+                    InlineTimelineBar(timeline: activeKind == .avPlayer ? avEngine.timeline : mpvEngine.timeline)
                     Button {
                         onFullscreen(currentTime, expandLandscape)
                     } label: {
@@ -2409,8 +2401,8 @@ private struct InlineMiniPlayer: View {
         }
         .aspectRatio(16 / 9, contentMode: .fit)
         .clipShape(RoundedRectangle(cornerRadius: 14))
-        .overlay(RoundedRectangle(cornerRadius: 14).stroke(.white.opacity(0.18), lineWidth: 0.7))
-        .shadow(color: .black.opacity(0.5), radius: 24, y: 10)
+        // 去掉实时视频层上的 radius: 24 动态阴影，避免 60fps 视频帧每帧触发大半径离屏合成。
+        .overlay(RoundedRectangle(cornerRadius: 14).stroke(.white.opacity(0.20), lineWidth: 0.8))
         .onAppear {
             let key = "\(playbackID.uuidString)|\(result.url)"
             if startedKey == key {
@@ -2471,7 +2463,10 @@ private struct InlineMiniPlayer: View {
             // 新集暂停。暂停归属：关闭钮/离开详情页（DetailView
             // onDisappear）/切集 beginPlay 均已显式 pauseAll。
         }
-        .onChange(of: currentTime) { time in
+        // 独立 5s 进度回写：仅小窗自身在播且未移交全屏时触发，彻底杜绝全屏期间底层小窗与 PlayerView 双重回写历史。
+        .onReceive(progressTimer) { _ in
+            guard !isHandingOff, isPlaying else { return }
+            let time = currentTime
             if abs(time - lastReported) >= 5 {
                 lastReported = time
                 onProgress(time, duration)
@@ -2677,26 +2672,58 @@ private struct InlinePlayerLayer: UIViewRepresentable {
     func updateUIView(_ view: PlayerLayerView, context: Context) {
         context.coordinator.onFrameReady = onFrameReady
         if view.playerLayer.player !== player { view.playerLayer.player = player }
-        // 每次更新主动同步一次出画状态：KVO 回调若在闭包更新前漏发，
-        // frameReady 会恒 false、已在播全屏钮仍禁用，靠这里兜底纠正。
+        // 仅当 isReadyForDisplay 状态真实变化时才派发回调，消除每次 updateUIView 的冗余主线程异步回调。
         let ready = view.playerLayer.isReadyForDisplay
-        DispatchQueue.main.async { context.coordinator.onFrameReady?(ready) }
+        if context.coordinator.lastReportedReady != ready {
+            context.coordinator.lastReportedReady = ready
+            DispatchQueue.main.async { context.coordinator.onFrameReady?(ready) }
+        }
     }
 
     final class Coordinator {
         var onFrameReady: ((Bool) -> Void)?
+        var lastReportedReady: Bool?
         private var observation: NSKeyValueObservation?
         init(onFrameReady: ((Bool) -> Void)?) { self.onFrameReady = onFrameReady }
         func observe(_ layer: AVPlayerLayer) {
             observation = layer.observe(\.isReadyForDisplay,
                                         options: [.initial, .new]) { [weak self] layer, _ in
                 let ready = layer.isReadyForDisplay
-                DispatchQueue.main.async { self?.onFrameReady?(ready) }
+                DispatchQueue.main.async {
+                    guard let self, self.lastReportedReady != ready else { return }
+                    self.lastReportedReady = ready
+                    self.onFrameReady?(ready)
+                }
             }
         }
     }
     final class PlayerLayerView: UIView {
         override class var layerClass: AnyClass { AVPlayerLayer.self }
         var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
+    }
+}
+
+/// 小窗底部独立时间进度条叶节点：仅此视图订阅 PlaybackTimeline，小窗其余区域 0Hz 重绘。
+private struct InlineTimelineBar: View {
+    @ObservedObject var timeline: PlaybackTimeline
+
+    var body: some View {
+        let current = timeline.currentTime
+        let duration = timeline.duration
+        let progress = duration > 0 ? min(max(current / duration, 0), 1) : 0
+        HStack(spacing: 12) {
+            Text(PlayerView.formatTime(current))
+                .font(.system(size: 12).monospacedDigit()).foregroundColor(.white)
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(.white.opacity(0.3))
+                    Capsule().fill(.white)
+                        .frame(width: geo.size.width * progress)
+                }
+            }
+            .frame(height: 4)
+            Text(PlayerView.formatTime(duration))
+                .font(.system(size: 12).monospacedDigit()).foregroundColor(.white.opacity(0.85))
+        }
     }
 }

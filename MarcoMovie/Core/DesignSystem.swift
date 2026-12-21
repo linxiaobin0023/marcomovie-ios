@@ -250,12 +250,15 @@ extension View {
     /// 页面底（统一 bgCanvas）。
     func mmPageBackground() -> some View { modifier(MMPageBackground()) }
 
-    /// 实心卡片（bgCard + 大圆角 + 柔影，无描边噪音）。
+    /// 实心卡片：先裁内容圆角，再把单层阴影挂在底层纯色 RoundedRectangle 上，
+    /// CoreAnimation 直接走解析式 shadowPath 快路，零整卡离屏光栅化。
     func mmCard(radius: CGFloat = MMDesign.Radius.card) -> some View {
-        background(MMDesign.bgCard)
-            .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
-            .shadow(color: .black.opacity(0.07), radius: 20, x: 0, y: 10)
-            .shadow(color: .black.opacity(0.04), radius: 4, x: 0, y: 2)
+        clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+            .background(
+                RoundedRectangle(cornerRadius: radius, style: .continuous)
+                    .fill(MMDesign.bgCard)
+                    .shadow(color: .black.opacity(0.07), radius: 12, x: 0, y: 6)
+            )
     }
 }
 
@@ -545,9 +548,16 @@ struct MMChip: View {
         let isSelected: Bool
         func body(content: Content) -> some View {
             if isSelected {
-                content.shadow(color: .black.opacity(0.18), radius: 10, x: 0, y: 5)
+                content.background(
+                    Capsule()
+                        .fill(MMDesign.ink)
+                        .shadow(color: .black.opacity(0.16), radius: 8, x: 0, y: 4)
+                )
             } else {
-                content.mmGlass(radius: 17)
+                // 横滑分类栏可能有 15–20 个 chip 并存，使用轻量半透明底 + 0.5pt 细描边替代实时玻璃采样，避免滚动 GPU 过载。
+                content
+                    .background(MMDesign.bgCard.opacity(0.88), in: Capsule())
+                    .overlay(Capsule().stroke(MMDesign.hairline, lineWidth: 0.5))
             }
         }
     }

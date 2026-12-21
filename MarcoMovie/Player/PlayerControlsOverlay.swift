@@ -21,8 +21,8 @@ struct PlayerControlsOverlay: View {
     /// 播放意图：缓冲中 isPlaying=false 但 wantsToPlay=true，
     /// 播放/暂停图标与点按语义按意图（缓冲时点按=暂停）。
     var wantsToPlay: Bool = false
-    let currentTime: Double
-    let duration: Double
+    /// 高频时间轴独立对象（由叶节点进度行订阅，控制层隐藏时整棵控制层 0Hz 重绘）。
+    let timeline: PlaybackTimeline
     let rate: Float
     let engineName: String
     let onTogglePlay: () -> Void
@@ -31,7 +31,6 @@ struct PlayerControlsOverlay: View {
     let onSwitchEngine: () -> Void
     let onClose: () -> Void
     // 安卓还原扩展（默认空，旧调用点兼容）
-    var bufferedTime: Double = 0
     var hasNext: Bool = false
     var onNext: (() -> Void)? = nil
     var aspectLabel: String = "原始比例"
@@ -69,7 +68,8 @@ struct PlayerControlsOverlay: View {
     @State private var pendingSeekReleaseTask: DispatchWorkItem?
 
     /// 进度条与时间标签统一显示值：拖动预览 > 待落点目标 > 引擎时间。
-    private var displayTime: Double { scrubTarget ?? pendingSeekTarget ?? currentTime }
+    private var displayTime: Double { scrubTarget ?? pendingSeekTarget ?? timeline.currentTime }
+    private var duration: Double { timeline.duration }
     @State private var hideTask: DispatchWorkItem?
     /// 最新在播状态镜像：scheduleHide 的 DispatchWorkItem 闭包
     /// 捕获的是调度时刻的 struct 快照，let isPlaying 不会更新；
@@ -132,12 +132,11 @@ struct PlayerControlsOverlay: View {
                 } else if controlsVisible {
                     controls(isLandscape: geo.size.width > geo.size.height)
                         .transition(.opacity)
-                    // 常驻 + offset 右滑（transition 在此层级不可靠，只剩淡入）
-                    morePanel(isLandscape: geo.size.width > geo.size.height)
-                        .offset(x: showMorePanel ? 0 : 440)
-                        .allowsHitTesting(showMorePanel)
-                        .accessibilityHidden(!showMorePanel)
-                        .mmAnimation(MMDesign.Motion.drawer, value: showMorePanel)
+                    // 仅打开时挂载播放设置面板，避免关闭态常驻屏外参与每次 diff 与玻璃渲染。
+                    if showMorePanel {
+                        morePanel(isLandscape: geo.size.width > geo.size.height)
+                            .transition(.mmDrawer)
+                    }
                 }
             }
         }
@@ -145,7 +144,6 @@ struct PlayerControlsOverlay: View {
         .mmAnimation(MMDesign.Motion.spring, value: controlsVisible)
         .mmAnimation(MMDesign.Motion.spring, value: locked)
         .onAppear { latestIsPlaying = isPlaying; scheduleHide() }
-        .onChange(of: currentTime) { _ in releasePendingSeekIfLanded() }
         // 切集/出错时旧目标作废，避免新集进度被钉在旧目标上
         .onChange(of: title) { _ in clearPendingSeek() }
         .onChange(of: hasError) { _ in clearPendingSeek() }
@@ -240,18 +238,24 @@ struct PlayerControlsOverlay: View {
 
             // 底栏：两行面板（进度行 + 控制行），避免单行挤爆/错位
             VStack(spacing: 6) {
-                HStack(spacing: 12) {
-                    Text(PlayerView.formatTime(displayTime))
-                        .font(.system(size: 12).monospacedDigit())
-                        .foregroundColor(.white).lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                    progressBar
-                    Text("-" + PlayerView.formatTime(max(duration - displayTime, 0)))
-                        .font(.system(size: 12).monospacedDigit())
-                        .foregroundColor(.white.opacity(0.75)).lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                }
-                .frame(height: 28)
+                PlayerProgressRow(
+                    timeline: timeline,
+                    scrubTarget: $scrubTarget,
+                    pendingSeekTarget: pendingSeekTarget,
+                    onScrubBegin: {
+                        clearPendingSeek()
+                        cancelHideTimer()
+                    },
+                    onScrubCommit: { target in
+                        commitSeek(to: target)
+                    },
+                    onScrubEnd: {
+                        scheduleHide()
+                    },
+                    onTimelineTick: {
+                        releasePendingSeekIfLanded()
+                    }
+                )
                 HStack(spacing: isLandscape ? 8 : 2) {
                     Button(action: { onTogglePlay(); poke() }) {
                         Image(systemName: wantsToPlay ? "pause.fill" : "play.fill")
@@ -489,66 +493,9 @@ struct PlayerControlsOverlay: View {
         .accessibilityLabel(locked ? "解锁" : "锁定")
     }
 
-    /// 自绘进度条：已播强调色、缓冲轨道白 25%、拖动放大圆点。
-    private var progressBar: some View {
-        GeometryReader { geo in
-            let fraction = duration > 0
-                ? min(max(displayTime / duration, 0), 1) : 0
-            ZStack(alignment: .leading) {
-                Capsule()
-                    .fill(.white.opacity(0.30))
-                    .frame(height: 4)
-                Capsule()
-                    .fill(.white.opacity(0.55))
-                    .frame(width: geo.size.width * (duration > 0 ? min(max(bufferedTime / duration, 0), 1) : 0), height: 4)
-                Capsule()
-                    .fill(.white)
-                    .frame(width: geo.size.width * fraction, height: 4)
-                Circle()
-                    .fill(.white)
-                    .frame(width: scrubTarget == nil ? 17 : 20,
-                           height: scrubTarget == nil ? 17 : 20)
-                    .shadow(color: .black.opacity(0.4), radius: 3, y: 1)
-                    .offset(x: geo.size.width * fraction - 8.5)
-                if let target = scrubTarget {
-                    // 拖动预览气泡：目标时间 + 相对当前 ±偏移，跟随圆点且不越界
-                    VStack(spacing: 1) {
-                        Text(PlayerView.formatTime(target))
-                            .font(.system(size: 14, weight: .semibold).monospacedDigit())
-                        Text(scrubDeltaText(target))
-                            .font(.system(size: 10.5, weight: .medium).monospacedDigit())
-                            .foregroundColor(.white.opacity(0.7))
-                    }
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 10).padding(.vertical, 6)
-                    .mmPlayerGlass(radius: 12)
-                    .fixedSize()
-                    .offset(x: min(max(geo.size.width * fraction - 38, 0),
-                                   max(geo.size.width - 76, 0)), y: -48)
-                    .allowsHitTesting(false)
-                }
-            }
-            .frame(height: 28)
-            .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { value in
-                        guard duration > 0 else { return }
-                        // 开始新拖动：作废上一次待落点目标，预览接管显示
-                        if scrubTarget == nil { clearPendingSeek() }
-                        let f = min(max(value.location.x / geo.size.width, 0), 1)
-                        scrubTarget = f * duration
-                        poke()
-                    }
-                    .onEnded { _ in
-                        // 先 commit 置 pending 再清 scrub，显示值无缝衔接不回退
-                        if let target = scrubTarget { commitSeek(to: target) }
-                        scrubTarget = nil
-                        poke()
-                    }
-            )
-        }
-        .frame(height: 28)
+    private func cancelHideTimer() {
+        hideTask?.cancel()
+        hideTask = nil
     }
 
     // MARK: - 手势
@@ -675,7 +622,7 @@ struct PlayerControlsOverlay: View {
     /// AV 精确 seek 回调前 currentTime 仍是旧值、mpv 乐观置位后
     /// time-pos 可能短暂报旧值，两者都会让进度条回退闪烁，此处统一遮蔽。
     private func commitSeek(to target: Double) {
-        pendingSeekFrom = currentTime
+        pendingSeekFrom = timeline.currentTime
         onSeek(target)
         pendingSeekTarget = target
         pendingSeekReleaseTask?.cancel()
@@ -690,10 +637,11 @@ struct PlayerControlsOverlay: View {
     /// 按 seek 方向判断：旧值在出发侧不会误触发释放。
     private func releasePendingSeekIfLanded() {
         guard let target = pendingSeekTarget, scrubTarget == nil else { return }
-        let tolerance = max(1.5, duration * 0.002)
+        let now = timeline.currentTime
+        let tolerance = max(1.5, timeline.duration * 0.002)
         let landed = pendingSeekFrom <= target
-            ? currentTime >= target - tolerance
-            : currentTime <= target + tolerance
+            ? now >= target - tolerance
+            : now <= target + tolerance
         if landed { clearPendingSeek() }
     }
 
@@ -704,14 +652,6 @@ struct PlayerControlsOverlay: View {
         pendingSeekTarget = nil
         // 待落点期间自动隐藏被推迟，释放后重新计时
         if controlsVisible && !locked && scrubTarget == nil { scheduleHide() }
-    }
-
-    /// 预览气泡第二行：相对当前播放位置的 ±偏移。
-    private func scrubDeltaText(_ target: Double) -> String {
-        let delta = Int((target - currentTime).rounded())
-        guard delta != 0 else { return "当前" }
-        let sign = delta > 0 ? "+" : "-"
-        return "\(sign)\(PlayerView.formatTime(Double(abs(delta))))"
     }
 
     private func toggleFullscreen() {
@@ -757,12 +697,130 @@ struct PlayerControlsOverlay: View {
     }
 }
 
-/// 系统音量读写（MPVolumeView 滑杆，iOS 无公开 API 的通行做法）。
+/// 独立进度条叶节点：唯一订阅 PlaybackTimeline 的控制层子视图。
+/// 控制层隐藏时不挂载；显示与拖动时仅刷新这 28pt 区域，且拖动中绝不每帧调用 poke() 动画风暴。
+private struct PlayerProgressRow: View {
+    @ObservedObject var timeline: PlaybackTimeline
+    @Binding var scrubTarget: Double?
+    let pendingSeekTarget: Double?
+    let onScrubBegin: () -> Void
+    let onScrubCommit: (Double) -> Void
+    let onScrubEnd: () -> Void
+    let onTimelineTick: () -> Void
+
+    private var displayTime: Double {
+        scrubTarget ?? pendingSeekTarget ?? timeline.currentTime
+    }
+
+    var body: some View {
+        let duration = timeline.duration
+        let buffered = timeline.bufferedTime
+        let shown = displayTime
+        HStack(spacing: 12) {
+            Text(PlayerView.formatTime(shown))
+                .font(.system(size: 12).monospacedDigit())
+                .foregroundColor(.white).lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+            GeometryReader { geo in
+                let fraction = duration > 0 ? min(max(shown / duration, 0), 1) : 0
+                let bufferFraction = duration > 0 ? min(max(buffered / duration, 0), 1) : 0
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(.white.opacity(0.30))
+                        .frame(height: 4)
+                    Capsule()
+                        .fill(.white.opacity(0.55))
+                        .frame(width: geo.size.width * bufferFraction, height: 4)
+                    Capsule()
+                        .fill(.white)
+                        .frame(width: geo.size.width * fraction, height: 4)
+                    Circle()
+                        .fill(.white)
+                        .frame(width: scrubTarget == nil ? 17 : 20,
+                               height: scrubTarget == nil ? 17 : 20)
+                        .shadow(color: .black.opacity(0.4), radius: 3, y: 1)
+                        .offset(x: geo.size.width * fraction - 8.5)
+                    if let target = scrubTarget {
+                        VStack(spacing: 1) {
+                            Text(PlayerView.formatTime(target))
+                                .font(.system(size: 14, weight: .semibold).monospacedDigit())
+                            Text(scrubDeltaText(target: target, current: timeline.currentTime))
+                                .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                                .foregroundColor(.white.opacity(0.7))
+                        }
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 10).padding(.vertical, 6)
+                        .mmPlayerGlass(radius: 12)
+                        .fixedSize()
+                        .offset(x: min(max(geo.size.width * fraction - 38, 0),
+                                       max(geo.size.width - 76, 0)), y: -48)
+                        .allowsHitTesting(false)
+                    }
+                }
+                .frame(height: 28)
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { value in
+                            guard duration > 0 else { return }
+                            if scrubTarget == nil { onScrubBegin() }
+                            let f = min(max(value.location.x / max(geo.size.width, 1), 0), 1)
+                            scrubTarget = f * duration
+                        }
+                        .onEnded { _ in
+                            if let target = scrubTarget { onScrubCommit(target) }
+                            scrubTarget = nil
+                            onScrubEnd()
+                        }
+                )
+            }
+            .frame(height: 28)
+            Text("-" + PlayerView.formatTime(max(duration - shown, 0)))
+                .font(.system(size: 12).monospacedDigit())
+                .foregroundColor(.white.opacity(0.75)).lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+        }
+        .frame(height: 28)
+        .onChange(of: timeline.currentTime) { _ in
+            if pendingSeekTarget != nil {
+                onTimelineTick()
+            }
+        }
+    }
+
+    private func scrubDeltaText(target: Double, current: Double) -> String {
+        let delta = Int((target - current).rounded())
+        guard delta != 0 else { return "当前" }
+        let sign = delta > 0 ? "+" : "-"
+        return "\(sign)\(PlayerView.formatTime(Double(abs(delta))))"
+    }
+}
+
+/// 实时缓冲速度/前向缓冲包装层：仅在缓冲/加载遮罩可见时订阅 PlaybackTimeline。
+struct LivePlayerLoadingOverlay: View {
+    let title: String
+    @ObservedObject var timeline: PlaybackTimeline
+    var showSpeed: Bool = true
+
+    var body: some View {
+        PlayerLoadingOverlay(
+            title: title,
+            speedBytesPerSec: showSpeed ? timeline.downloadSpeed : 0,
+            bufferedAhead: max(timeline.bufferedTime - timeline.currentTime, 0)
+        )
+    }
+}
+
+/// 系统音量读写（MPVolumeView 滑杆，缓存 UISlider 引用避免 120Hz 滑动反复遍历 subviews）。
 enum SystemVolume {
     private static let volumeView = MPVolumeView(frame: .zero)
+    private static weak var cachedSlider: UISlider?
 
     private static var slider: UISlider? {
-        volumeView.subviews.compactMap { $0 as? UISlider }.first
+        if let cachedSlider { return cachedSlider }
+        let found = volumeView.subviews.compactMap { $0 as? UISlider }.first
+        cachedSlider = found
+        return found
     }
 
     static var value: Float { slider?.value ?? 0.5 }

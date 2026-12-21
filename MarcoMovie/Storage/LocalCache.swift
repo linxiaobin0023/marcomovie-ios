@@ -49,18 +49,19 @@ final class LocalCache {
     private let memory = NSCache<NSString, MemoryBox>()
     private let diskQueue = DispatchQueue(label: "app.marcomovie.localcache.disk", qos: .utility)
     private let rootURL: URL
-    private let encoder = JSONEncoder()
-    private let decoder = JSONDecoder()
+    private static let hexTable: [UInt8] = Array("0123456789abcdef".utf8)
 
     private init() {
         memory.countLimit = 400
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
         rootURL = caches.appendingPathComponent("BingTVCache", isDirectory: true)
-        try? FileManager.default.createDirectory(at: rootURL, withIntermediateDirectories: true)
+        diskQueue.async { [rootURL] in
+            try? FileManager.default.createDirectory(at: rootURL, withIntermediateDirectories: true)
+        }
     }
 
-    /// 同步查询（优先 L1 内存，未命中时可选读 L2 磁盘快照；磁盘读单文件 < 1ms）。
-    func lookup<T: Codable>(namespace: String, key: String, as type: T.Type, readDisk: Bool = true) -> CacheLookup<T> {
+    /// 仅查 L1 内存缓存（纯内存零 I/O、零解码，适合主线程首帧同步探测）。
+    func lookupMemory<T: Codable>(namespace: String, key: String, as type: T.Type) -> CacheLookup<T> {
         let composite = "\(namespace)::\(key)" as NSString
         let now = Date().timeIntervalSince1970
         if let box = memory.object(forKey: composite), let typed = box.value as? T {
@@ -69,10 +70,43 @@ final class LocalCache {
             if age <= box.staleTTL { return .stale(typed) }
             memory.removeObject(forKey: composite)
         }
-        guard readDisk else { return .miss }
+        return .miss
+    }
+
+    /// 同步查询（优先 L1 内存，未命中时可选读 L2 磁盘快照；独立 JSONDecoder 杜绝跨线程数据竞争）。
+    func lookup<T: Codable>(namespace: String, key: String, as type: T.Type, readDisk: Bool = true) -> CacheLookup<T> {
+        let memHit = lookupMemory(namespace: namespace, key: key, as: type)
+        if case .miss = memHit {
+            guard readDisk else { return .miss }
+            return readDiskAndHydrate(namespace: namespace, key: key, as: type)
+        }
+        return memHit
+    }
+
+    /// 异步查询：先纳秒级查 L1 内存，未命中才切后台串行队列读 L2 磁盘快照，主线程零磁盘 I/O。
+    func lookupAsync<T: Codable>(namespace: String, key: String, as type: T.Type) async -> CacheLookup<T> {
+        let memHit = lookupMemory(namespace: namespace, key: key, as: type)
+        if case .miss = memHit {
+            return await withCheckedContinuation { continuation in
+                diskQueue.async { [weak self] in
+                    guard let self else {
+                        continuation.resume(returning: .miss)
+                        return
+                    }
+                    let result = self.readDiskAndHydrate(namespace: namespace, key: key, as: type)
+                    continuation.resume(returning: result)
+                }
+            }
+        }
+        return memHit
+    }
+
+    private func readDiskAndHydrate<T: Codable>(namespace: String, key: String, as type: T.Type) -> CacheLookup<T> {
+        let composite = "\(namespace)::\(key)" as NSString
+        let now = Date().timeIntervalSince1970
         let file = fileURL(namespace: namespace, key: key)
         guard let data = try? Data(contentsOf: file),
-              let env = try? decoder.decode(DiskEnvelope<T>.self, from: data) else {
+              let env = try? JSONDecoder().decode(DiskEnvelope<T>.self, from: data) else {
             return .miss
         }
         let age = now - env.storedAt
@@ -104,11 +138,10 @@ final class LocalCache {
         guard persistToDisk else { return }
         let env = DiskEnvelope(storedAt: now, ttl: ttl, staleTTL: effectiveStale, payload: value)
         let file = fileURL(namespace: namespace, key: key)
-        diskQueue.async { [weak self] in
-            guard let self else { return }
+        diskQueue.async {
             let dir = file.deletingLastPathComponent()
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            if let data = try? self.encoder.encode(env) {
+            if let data = try? JSONEncoder().encode(env) {
                 try? data.write(to: file, options: .atomic)
             }
         }
@@ -128,7 +161,13 @@ final class LocalCache {
 
     private func fileURL(namespace: String, key: String) -> URL {
         let digest = SHA256.hash(data: Data(key.utf8))
-        let hex = digest.map { String(format: "%02x", $0) }.joined()
+        var bytes = [UInt8]()
+        bytes.reserveCapacity(64)
+        for byte in digest {
+            bytes.append(Self.hexTable[Int(byte >> 4)])
+            bytes.append(Self.hexTable[Int(byte & 0x0f)])
+        }
+        let hex = String(decoding: bytes, as: UTF8.self)
         return rootURL
             .appendingPathComponent(namespace, isDirectory: true)
             .appendingPathComponent("\(hex).json")
@@ -162,12 +201,21 @@ final class SourceHealthTracker {
     private init() {
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
         let dir = caches.appendingPathComponent("BingTVCache", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         fileURL = dir.appendingPathComponent("source_health.json")
-        if let data = try? Data(contentsOf: fileURL),
-           let snap = try? JSONDecoder().decode(Snapshot.self, from: data) {
-            table = snap.table
-            fastestParsers = snap.fastestParsers
+        // 后台异步加载历史健康度，避免首次源请求完成时在主线程同步 mkdir + 读盘解码。
+        persistQueue.async { [weak self] in
+            guard let self else { return }
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            guard let data = try? Data(contentsOf: self.fileURL),
+                  let snap = try? JSONDecoder().decode(Snapshot.self, from: data) else { return }
+            self.lock.lock()
+            for (k, v) in snap.table where self.table[k] == nil {
+                self.table[k] = v
+            }
+            for (k, v) in snap.fastestParsers where self.fastestParsers[k] == nil {
+                self.fastestParsers[k] = v
+            }
+            self.lock.unlock()
         }
     }
 

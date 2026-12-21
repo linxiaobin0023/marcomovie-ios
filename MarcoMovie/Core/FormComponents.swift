@@ -45,10 +45,12 @@ struct MMFormSection<Content: View>: View {
             }
             if card {
                 VStack(spacing: 0) { content() }
-                    .background(MMDesign.bgCard)
-                    .clipShape(RoundedRectangle(cornerRadius: MMDesign.Radius.card))
-                    .shadow(color: .black.opacity(0.05), radius: 16, x: 0, y: 8)
-                    .shadow(color: .black.opacity(0.03), radius: 3, x: 0, y: 1)
+                    .clipShape(RoundedRectangle(cornerRadius: MMDesign.Radius.card, style: .continuous))
+                    .background(
+                        RoundedRectangle(cornerRadius: MMDesign.Radius.card, style: .continuous)
+                            .fill(MMDesign.bgCard)
+                            .shadow(color: .black.opacity(0.05), radius: 10, x: 0, y: 5)
+                    )
             } else {
                 content()
             }

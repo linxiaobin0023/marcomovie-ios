@@ -231,6 +231,8 @@ final class TorrentManager: NSObject, ObservableObject {
     private var handles: [UUID: Int64] = [:]
     #endif
     private var pollTimer: Timer?
+    private let pollQueue = DispatchQueue(label: "app.marcomovie.bt.poll", qos: .utility)
+    private var pollInFlight = false
     private var keepAliveOwnedByTorrents = false
 
     static var isEngineAvailable: Bool {
@@ -485,6 +487,11 @@ final class TorrentManager: NSObject, ObservableObject {
         #endif
     }
 
+    /// 供 DownloadsView.body 渲染期 O(1) 判断是否已拿到元数据可边下边播（零 C++ IPC、零 JSON 解码）。
+    func canStream(_ record: DownloadRecord) -> Bool {
+        liveInfo[record.id]?.hasMetadata == true
+    }
+
     /// 边下边播：元数据到达且主视频文件已选定时返回本地 Range 播放 URL。
     /// 闭包按区间实时查询 libtorrent 活跃分片位图，支持尾部 moov 原子与任意拖动。
     func streamingURL(for record: DownloadRecord) -> URL? {
@@ -632,52 +639,90 @@ final class TorrentManager: NSObject, ObservableObject {
     }
 
     private func poll() {
-        guard let runtime = api else { return }
-        var anyActive = false
-        for (id, handleId) in handles {
-            guard let record = AppStore.shared.downloads.first(where: { $0.id == id }),
-                  let snapshot = runtime.decodeCString(runtime.handleSnapshotJson(handleId), as: BTRuntimeAPI.Snapshot.self)
-            else { continue }
-            liveInfo[id] = LiveInfo(
-                downloadRate: snapshot.downloadRate,
-                uploadRate: snapshot.uploadRate,
-                peers: snapshot.peers,
-                seeds: snapshot.seeds,
-                stateText: Self.stateText(snapshot.state),
-                hasMetadata: snapshot.hasMetadata)
-            if record.state == "downloading" { anyActive = true }
-
-            let finished = snapshot.isFinished || snapshot.isSeed
-                || snapshot.state == 3 || snapshot.state == 4
-            update(id) { r in
-                if snapshot.hasMetadata, !snapshot.name.isEmpty,
-                   r.title.hasPrefix("磁力 ") {
-                    r.title = snapshot.name
-                }
-                r.progress = snapshot.progressWanted
-                r.downloadedBytes = snapshot.totalWantedDone
-                r.totalBytes = snapshot.totalWanted
-                if let file = self.mainVideoFile(in: snapshot, preferredIndex: r.fileIndex) {
-                    r.fileIndex = file.index
-                    r.fileName = file.path
-                }
-                if finished {
-                    r.state = "completed"
-                    r.progress = 1
-                } else if r.state != "paused" {
-                    r.state = "downloading"
-                }
-            }
-            if finished {
-                AppLogger.shared.log("BT", "下载完成 \(record.title)")
-            }
-        }
-        if !anyActive {
+        guard let runtime = api, !pollInFlight else { return }
+        let handleSnapshot = handles
+        guard !handleSnapshot.isEmpty else {
             pollTimer?.invalidate()
             pollTimer = nil
+            return
         }
-        TorrentStreamServer.shared.notifyDataAvailable()
-        refreshKeepAlive()
+        let recordsById = Dictionary(uniqueKeysWithValues: AppStore.shared.downloads.map { ($0.id, $0) })
+        pollInFlight = true
+        // C++ snapshot 采集与 JSON 解码全部在后台串行队列完成，主线程仅做单次差分合并更新。
+        pollQueue.async { [weak self] in
+            guard let self else { return }
+            var results: [(UUID, LiveInfo, BTRuntimeAPI.Snapshot, BTRuntimeAPI.SnapshotFile?, Bool)] = []
+            results.reserveCapacity(handleSnapshot.count)
+            for (id, handleId) in handleSnapshot {
+                guard let record = recordsById[id],
+                      let snapshot = runtime.decodeCString(runtime.handleSnapshotJson(handleId), as: BTRuntimeAPI.Snapshot.self)
+                else { continue }
+                let info = LiveInfo(
+                    downloadRate: snapshot.downloadRate,
+                    uploadRate: snapshot.uploadRate,
+                    peers: snapshot.peers,
+                    seeds: snapshot.seeds,
+                    stateText: Self.stateText(snapshot.state),
+                    hasMetadata: snapshot.hasMetadata)
+                let mainFile = self.mainVideoFile(in: snapshot, preferredIndex: record.fileIndex)
+                let finished = snapshot.isFinished || snapshot.isSeed
+                    || snapshot.state == 3 || snapshot.state == 4
+                results.append((id, info, snapshot, mainFile, finished))
+            }
+            DispatchQueue.main.async {
+                self.pollInFlight = false
+                var anyActive = false
+                var newLive = self.liveInfo
+                var liveChanged = false
+                var finishedTitles: [String] = []
+                AppStore.shared.performBatch {
+                    for (id, info, snapshot, mainFile, finished) in results {
+                        if newLive[id] != info {
+                            newLive[id] = info
+                            liveChanged = true
+                        }
+                        guard var record = AppStore.shared.downloads.first(where: { $0.id == id }) else { continue }
+                        if record.state == "downloading" { anyActive = true }
+                        let oldRecord = record
+                        if snapshot.hasMetadata, !snapshot.name.isEmpty,
+                           record.title.hasPrefix("磁力 ") {
+                            record.title = snapshot.name
+                        }
+                        record.progress = snapshot.progressWanted
+                        record.downloadedBytes = snapshot.totalWantedDone
+                        record.totalBytes = snapshot.totalWanted
+                        if let file = mainFile {
+                            record.fileIndex = file.index
+                            record.fileName = file.path
+                        }
+                        if finished {
+                            record.state = "completed"
+                            record.progress = 1
+                        } else if record.state != "paused" {
+                            record.state = "downloading"
+                        }
+                        if record != oldRecord {
+                            AppStore.shared.updateDownload(record)
+                        }
+                        if finished && oldRecord.state != "completed" {
+                            finishedTitles.append(record.title)
+                        }
+                    }
+                }
+                if liveChanged {
+                    self.liveInfo = newLive
+                }
+                for title in finishedTitles {
+                    AppLogger.shared.log("BT", "下载完成 \(title)")
+                }
+                if !anyActive {
+                    self.pollTimer?.invalidate()
+                    self.pollTimer = nil
+                }
+                TorrentStreamServer.shared.notifyDataAvailable()
+                self.refreshKeepAlive()
+            }
+        }
     }
 
     private static func stateText(_ state: Int) -> String {

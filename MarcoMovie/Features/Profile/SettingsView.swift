@@ -5,6 +5,7 @@ import UIKit
 struct SettingsView: View {
     @EnvironmentObject private var store: AppStore
     @State private var draft = AppSettings()
+    @State private var draftSaveTask: Task<Void, Never>? = nil
     @State private var aiTestState: String? = nil
     @State private var aiTesting = false
     @State private var updateChecking = false
@@ -150,16 +151,25 @@ struct SettingsView: View {
         .mmNavigationBar()
         .mmHideTabBar()
         .onAppear { draft = store.settings }
-        // 文本字段改动即落盘：WebDAV 等按钮读 store.settings，
-        // 未按回车直接点上传不能读到旧值。
+        // 文本输入防抖 350ms 落盘（避免每敲一个字符都全局广播 + 7 密钥加密重写 store.json），
+        // 离开页面、回车提交、切开关或点测试/检查按钮时立即落盘确保最新值立即可见。
         .onChange(of: draft) { newDraft in
-            if newDraft != store.settings { store.saveSettings(newDraft) }
+            draftSaveTask?.cancel()
+            guard newDraft != store.settings else { return }
+            draftSaveTask = Task {
+                try? await Task.sleep(nanoseconds: 350_000_000)
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    if draft != store.settings { store.saveSettings(draft) }
+                }
+            }
         }
         // 备份恢复等外部改动同步回草稿，退出页时旧草稿不能整包盖回去。
         .onChange(of: store.settings) { newSettings in
             if draft != newSettings { draft = newSettings }
         }
         .onDisappear {
+            draftSaveTask?.cancel()
             if draft != store.settings { store.saveSettings(draft) }
         }
     }

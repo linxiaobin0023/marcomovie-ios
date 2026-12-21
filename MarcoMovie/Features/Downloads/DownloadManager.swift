@@ -24,6 +24,7 @@ final class DownloadManager: NSObject, ObservableObject {
     private var lastProgressSave: [UUID: Date] = [:]
     private var lastBytes: [UUID: (bytes: Int64, date: Date)] = [:]
     private var keepAliveOwnedByDownloads = false
+    private var didReconnect = false
 
     private lazy var session: URLSession = {
         let config = URLSessionConfiguration.background(withIdentifier: Self.sessionIdentifier)
@@ -35,7 +36,13 @@ final class DownloadManager: NSObject, ObservableObject {
 
     private override init() {
         super.init()
-        // 触发会话创建并重连系统里仍存活的后台任务。
+        // 不在 init() 急切建后台 URLSession XPC，避免 0 下载任务时冷启动首帧阻塞在 nsurlsessiond。
+    }
+
+    /// 按需重连后台下载会话（仅存在未完成 HTTP 任务、进入下载页或系统唤起后台事件时调用）。
+    func reconnectBackgroundSessionIfNeeded() {
+        guard !didReconnect else { return }
+        didReconnect = true
         session.getAllTasks { [weak self] existing in
             guard let self else { return }
             DispatchQueue.main.async {
@@ -48,7 +55,8 @@ final class DownloadManager: NSObject, ObservableObject {
                 // 对账：记录显示下载中/等待但系统已无任务（被清理/回调丢失）
                 // 转 paused 可续传，不能永久卡在「下载中」。
                 for record in AppStore.shared.downloads
-                where (record.state == "downloading" || record.state == "pending")
+                where !record.isTorrent
+                    && (record.state == "downloading" || record.state == "pending")
                     && self.tasks[record.id] == nil {
                     self.update(record.id) { $0.state = "paused" }
                     AppLogger.shared.log("DOWNLOAD", "对账卡死记录转暂停 \(record.title)")
@@ -56,6 +64,13 @@ final class DownloadManager: NSObject, ObservableObject {
                 self.refreshKeepAlive()
             }
         }
+    }
+
+    /// 供 AppDelegate 收到系统后台会话回调时挂载 completionHandler 并确保 session 已建立。
+    func attachBackgroundHandler(_ handler: @escaping () -> Void) {
+        backgroundCompletionHandler = handler
+        _ = session
+        reconnectBackgroundSessionIfNeeded()
     }
 
     // MARK: - 目录

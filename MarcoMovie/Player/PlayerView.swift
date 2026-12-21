@@ -150,6 +150,8 @@ struct PlayerView: View {
     @State private var showEpisodes = false
     /// 当前是否横屏（GeometryReader 同步），驱动旋转布局动画。
     @State private var isLandscapeLayout = false
+    /// 退出全屏等待转回竖屏完成标志（替代固定 550ms 硬等）。
+    @State private var pendingCloseAfterPortrait = false
     /// 已按影片宽高比定向到的方向；分辨率类别变化（切集横竖版不同）
     /// 才重新定向，手动点全屏/竖屏切换不被同尺寸回调打回。
     @State private var orientedLandscape: Bool? = nil
@@ -315,12 +317,13 @@ struct PlayerView: View {
                     .ignoresSafeArea()
             }
 
+            let activeTimeline = kind == .avPlayer ? avEngine.timeline : mpvEngine.timeline
             if danmakuOn && !danmakuItems.isEmpty {
-                DanmakuOverlay(items: danmakuItems, currentTime: currentTime)
+                DanmakuOverlay(items: danmakuItems, timeline: activeTimeline, isPlaying: isPlaying, rate: rate)
                     .ignoresSafeArea(edges: .horizontal)
             }
             if !subtitleCues.isEmpty {
-                SubtitleOverlay(cues: subtitleCues, currentTime: currentTime, offset: subtitleOffset)
+                SubtitleOverlay(cues: subtitleCues, timeline: activeTimeline, offset: subtitleOffset)
                     .ignoresSafeArea()
             }
 
@@ -328,8 +331,7 @@ struct PlayerView: View {
                 title: title,
                 isPlaying: isPlaying,
                 wantsToPlay: wantsToPlayCurrent,
-                currentTime: currentTime,
-                duration: duration,
+                timeline: activeTimeline,
                 rate: rate,
                 engineName: kind.displayName,
                 // 缓冲中 isPlaying=false 但 wantsToPlay=true：按播放意图切换，缓冲时点按是暂停。
@@ -338,7 +340,6 @@ struct PlayerView: View {
                 onSetRate: { setRate($0) },
                 onSwitchEngine: { switchEngine(to: otherKind) },
                 onClose: { closePlayer() },
-                bufferedTime: kind == .avPlayer ? avEngine.bufferedTime : mpvEngine.bufferedTime,
                 hasNext: effectiveHasNext,
                 onNext: { playNextEpisode() },
                 aspectLabel: aspect.rawValue,
@@ -389,10 +390,10 @@ struct PlayerView: View {
 
             if (isBuffering || !hasFirstFrameCurrent) && errorMessage == nil
                 && timeoutMessage == nil && wantsToPlayCurrent {
-                PlayerLoadingOverlay(
+                LivePlayerLoadingOverlay(
                     title: hasFirstFrameCurrent ? "正在缓冲…" : "正在加载…",
-                    speedBytesPerSec: kind == .avPlayer ? avEngine.downloadSpeed : 0,
-                    bufferedAhead: max((kind == .avPlayer ? avEngine.bufferedTime : mpvEngine.bufferedTime) - currentTime, 0))
+                    timeline: activeTimeline,
+                    showSpeed: kind == .avPlayer)
             }
 
             if let errorMessage = timeoutMessage ?? errorMessage {
@@ -447,9 +448,10 @@ struct PlayerView: View {
                 .allowsHitTesting(!showEpisodes)
             }
 
-            // 选集右侧抽屉位于错误卡/加载浮层之上，避免底层报错透出与剧集格打架。
-            if !lines.isEmpty {
+            // 选集右侧抽屉按需挂载：关闭态不常驻参与 diff 与剧集网格布局。
+            if !lines.isEmpty && showEpisodes {
                 episodeDrawerOverlay
+                    .transition(.opacity)
             }
 
             if let toast {
@@ -477,6 +479,10 @@ struct PlayerView: View {
         .mmAnimation(MMDesign.Motion.spring, value: errorMessage)
         .onChange(of: geo.size.width > geo.size.height) { landscape in
             isLandscapeLayout = landscape
+            if pendingCloseAfterPortrait && !landscape {
+                pendingCloseAfterPortrait = false
+                dismissWithoutAnimation()
+            }
         }
         .onAppear { isLandscapeLayout = geo.size.width > geo.size.height }
         }
@@ -1100,22 +1106,34 @@ struct PlayerView: View {
     }
 
     private func importSubtitle(_ result: Result<URL, Error>) {
-        guard case .success(let url) = result,
-              url.startAccessingSecurityScopedResource() else { return }
-        defer { url.stopAccessingSecurityScopedResource() }
-        guard let data = try? Data(contentsOf: url) else { return }
-        subtitleCues = SubtitleParser.parse(data: data, fileName: url.lastPathComponent)
-        showToast(subtitleCues.isEmpty ? "字幕解析失败" : "字幕已加载 \(subtitleCues.count) 条")
+        guard case .success(let url) = result else { return }
+        let fileName = url.lastPathComponent
+        Task.detached(priority: .userInitiated) {
+            let accessed = url.startAccessingSecurityScopedResource()
+            defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+            guard let data = try? Data(contentsOf: url) else { return }
+            let parsed = SubtitleParser.parse(data: data, fileName: fileName)
+            await MainActor.run {
+                subtitleCues = parsed
+                showToast(parsed.isEmpty ? "字幕解析失败" : "字幕已加载 \(parsed.count) 条")
+            }
+        }
     }
 
     private func importDanmaku(_ result: Result<URL, Error>) {
-        guard case .success(let url) = result,
-              url.startAccessingSecurityScopedResource() else { return }
-        defer { url.stopAccessingSecurityScopedResource() }
-        guard let data = try? Data(contentsOf: url) else { return }
-        danmakuItems = DanmakuParser.parse(data: data, fileName: url.lastPathComponent)
-        danmakuOn = !danmakuItems.isEmpty
-        showToast(danmakuItems.isEmpty ? "弹幕解析失败" : "已加载弹幕 \(danmakuItems.count) 条")
+        guard case .success(let url) = result else { return }
+        let fileName = url.lastPathComponent
+        Task.detached(priority: .userInitiated) {
+            let accessed = url.startAccessingSecurityScopedResource()
+            defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+            guard let data = try? Data(contentsOf: url) else { return }
+            let parsed = DanmakuParser.parse(data: data, fileName: fileName)
+            await MainActor.run {
+                danmakuItems = parsed
+                danmakuOn = !parsed.isEmpty
+                showToast(parsed.isEmpty ? "弹幕解析失败" : "已加载弹幕 \(parsed.count) 条")
+            }
+        }
     }
 
     private func refreshTracks() {
@@ -1458,26 +1476,26 @@ struct PlayerView: View {
         closePlayer()
     }
 
-    /// 退出播放页：先旋转回竖屏（动画可见）再关闭呈现。
-    /// 此前 restorePortrait 与 dismiss 同帧执行，关闭动画盖住旋转，
-    /// 用户看不到退出旋转。横屏时等旋转完成再 dismiss；竖屏直接关。
+    /// 退出播放页：横屏先请求回竖屏，监听到竖屏落地即刻关闭（兜底上限 450ms），避免硬等 550ms 拖沓。
     private func closePlayer() {
         guard isLandscapeLayout else {
             OrientationManager.restorePortrait()
             dismiss()
             return
         }
+        pendingCloseAfterPortrait = true
         OrientationManager.restorePortrait()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) {
-            // 旋转已完成，关闭不再叠滑出动画（同进全屏的残影问题：
-            // 转完再滑一遍是双重动画）。无动画 dismiss 回到已竖屏
-            // 的详情页，小窗续播无缝衔接。
-            // 同进全屏：只关 SwiftUI 呈现动画，不全局关 UIView 动画
-            // （全局关动画会让后续系统旋转事务错位，见 DetailView）。
-            var transaction = Transaction()
-            transaction.disablesAnimations = true
-            withTransaction(transaction) { dismiss() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+            guard pendingCloseAfterPortrait else { return }
+            pendingCloseAfterPortrait = false
+            dismissWithoutAnimation()
         }
+    }
+
+    private func dismissWithoutAnimation() {
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) { dismiss() }
     }
 
     private func openEpisodes() {

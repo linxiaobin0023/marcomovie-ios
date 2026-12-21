@@ -8,6 +8,13 @@ import UIKit
 struct MPVRenderView: UIViewRepresentable {
     let engine: MPVPlayerEngine
 
+    final class Coordinator {
+        var lastBounds: CGRect = .zero
+        var lastWindowId: ObjectIdentifier?
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
     func makeUIView(context: Context) -> UIView {
         #if MM_MPV_ENGINE
         return engine.metalView
@@ -20,12 +27,17 @@ struct MPVRenderView: UIViewRepresentable {
 
     func updateUIView(_ uiView: UIView, context: Context) {
         #if MM_MPV_ENGINE
-        // 小窗↔全屏移交/旋转后 SwiftUI 改 frame 不保证触发
-        // layoutSubviews，drawableSize 停留在旧尺寸时画面只占
-        // 左上局部（复验收全屏截图实测）。强制布局同步 drawable。
-        uiView.setNeedsLayout()
-        uiView.layoutIfNeeded()
-        engine.metalView.refreshSurfaceReady()
+        // 仅当 bounds 或宿主窗口真正变化（小窗↔全屏移交/旋转）时才同步 layout，
+        // 消除常规状态刷新触发的同步 layoutIfNeeded() 主线程卡顿。
+        let currentWindowId = uiView.window.map(ObjectIdentifier.init)
+        if uiView.bounds != context.coordinator.lastBounds
+            || currentWindowId != context.coordinator.lastWindowId {
+            context.coordinator.lastBounds = uiView.bounds
+            context.coordinator.lastWindowId = currentWindowId
+            uiView.setNeedsLayout()
+            uiView.layoutIfNeeded()
+            engine.metalView.refreshSurfaceReady()
+        }
         #endif
     }
 }

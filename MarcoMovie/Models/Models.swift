@@ -348,7 +348,7 @@ struct HistoryRecord: Identifiable, Codable {
 
 /// 下载记录。state 为字符串（如 "pending" / "downloading" / "paused" / "completed" / "failed"），
 /// 由下载层定义具体取值，模型层不枚举以免跨层耦合。
-struct DownloadRecord: Identifiable, Codable {
+struct DownloadRecord: Identifiable, Codable, Equatable {
     var id: UUID
     var title: String
     var url: String

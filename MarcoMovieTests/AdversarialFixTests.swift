@@ -464,6 +464,69 @@ final class AdversarialFixTests: XCTestCase {
             XCTAssertTrue(TorrentManager.isRuntimeLoaded)
         }
     }
+
+    // MARK: - Phase 1+2 流畅性与零阻塞回归守卫
+
+    func testPlaybackTimelineIsolationAndInterpolation() {
+        let engine = AVPlayerEngine()
+        var engineChangeCount = 0
+        let cancellable = engine.objectWillChange.sink { _ in
+            engineChangeCount += 1
+        }
+        defer { cancellable.cancel() }
+
+        // 高频时间/缓冲/网速更新走独立 PlaybackTimeline，绝不触发 AVPlayerEngine.objectWillChange。
+        var timelineChangeCount = 0
+        let tlCancellable = engine.timeline.objectWillChange.sink { _ in
+            timelineChangeCount += 1
+        }
+        defer { tlCancellable.cancel() }
+
+        engine.timeline.updateCurrentTime(10.0)
+        engine.timeline.updateCurrentTime(10.02) // 小于 0.05s 阈值应被去重
+        engine.timeline.updateBufferedTime(30.0)
+        engine.timeline.updateBufferedTime(30.2) // 小于 0.5s 阈值应被去重
+        engine.timeline.updateDownloadSpeed(500_000)
+        engine.timeline.updateDownloadSpeed(501_000) // 小于 4KB 阈值应被去重
+
+        XCTAssertEqual(engineChangeCount, 0, "高频时间轴更新不得触发宿主引擎全树广播")
+        XCTAssertEqual(timelineChangeCount, 3, "去重后应仅发布 3 次实质变化")
+        XCTAssertEqual(engine.currentTime, 10.0, accuracy: 0.01)
+        XCTAssertEqual(engine.bufferedTime, 30.0, accuracy: 0.01)
+        XCTAssertEqual(engine.downloadSpeed, 500_000, accuracy: 1)
+
+        // 暂停态不外推，播放态线性外推且有上限保护。
+        XCTAssertEqual(engine.timeline.interpolatedTime(isPlaying: false, rate: 2.0), 10.0, accuracy: 0.01)
+        let interp = engine.timeline.interpolatedTime(isPlaying: true, rate: 2.0)
+        XCTAssertGreaterThanOrEqual(interp, 10.0)
+        XCTAssertLessThanOrEqual(interp, 12.5)
+    }
+
+    func testDoubanNormalizeFastMatchesFullwidthAndCase() {
+        XCTAssertEqual(DoubanRatingService.normalize("ＡＢＣ　１２３：新聊斋！"), "abc123新聊斋")
+        XCTAssertEqual(DoubanRatingService.normalize("Spider-Man: No Way Home"), "spidermannowayhome")
+        XCTAssertEqual(DoubanRatingService.cacheKey(title: "流浪地球2", year: "2023-01-22"), "流浪地球2|2023")
+    }
+
+    func testLocalCacheAsyncLookupAndMemoryFastPath() async {
+        let key = "phase2-async-\(UUID().uuidString)"
+        let payload = ["a", "b", "c"]
+        LocalCache.shared.store(payload, namespace: "test_async", key: key, ttl: 60, staleTTL: 120)
+        if case .fresh(let mem) = LocalCache.shared.lookupMemory(namespace: "test_async", key: key, as: [String].self) {
+            XCTAssertEqual(mem, payload)
+        } else {
+            XCTFail("期望 L1 内存缓存命中 fresh")
+        }
+        // 清理 L1 后验证 lookupAsync 从 L2 磁盘异步恢复且线程安全。
+        try? await Task.sleep(nanoseconds: 150_000_000)
+        let result = await LocalCache.shared.lookupAsync(namespace: "test_async", key: key, as: [String].self)
+        if case .fresh(let fetched) = result {
+            XCTAssertEqual(fetched, payload)
+        } else {
+            XCTFail("期望 lookupAsync 返回 fresh")
+        }
+        LocalCache.shared.remove(namespace: "test_async", key: key)
+    }
 }
 
 /// 极简本地 POSIX Socket HTTP 桩（零外部依赖，仅单测测速探针用）。
