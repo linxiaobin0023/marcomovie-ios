@@ -43,11 +43,15 @@ struct MMFormSection<Content: View>: View {
                     .foregroundColor(MMDesign.textSecondary)
                     .padding(.leading, 4)
             }
-            VStack(spacing: 0) { content() }
-                .background(MMDesign.bgCard)
-                .clipShape(RoundedRectangle(cornerRadius: MMDesign.Radius.card))
-                .shadow(color: .black.opacity(0.05), radius: 16, x: 0, y: 8)
-                .shadow(color: .black.opacity(0.03), radius: 3, x: 0, y: 1)
+            if card {
+                VStack(spacing: 0) { content() }
+                    .background(MMDesign.bgCard)
+                    .clipShape(RoundedRectangle(cornerRadius: MMDesign.Radius.card))
+                    .shadow(color: .black.opacity(0.05), radius: 16, x: 0, y: 8)
+                    .shadow(color: .black.opacity(0.03), radius: 3, x: 0, y: 1)
+            } else {
+                content()
+            }
             if let footer {
                 Text(footer)
                     .font(.system(size: 12.5))

@@ -24,8 +24,10 @@ struct MarcoMovieApp: App {
             RootView()
                 .environmentObject(store)
                 .tint(Theme.accent)
-                // 外观：默认跟随系统，设置里可切浅色/深色（持久化）。
-                .preferredColorScheme(MMAppearanceMode(rawValue: store.settings.appearanceMode)?.colorScheme)
+                // 通过 UIWindow.overrideUserInterfaceStyle 应用全局浅/深外观，
+                // 不在外层用 .preferredColorScheme 硬锁，确保 DetailView 等纯黑沉浸页
+                // 自身的 .preferredColorScheme(.dark) 仍能把顶部状态栏切为白字。
+                .mmWindowAppearance(store.settings.appearanceMode)
         }
     }
 }

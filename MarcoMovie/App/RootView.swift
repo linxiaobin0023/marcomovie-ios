@@ -13,6 +13,10 @@ struct RootView: View {
         return 0
     }()
     @State private var onboardingDismissed = false
+    /// 供首页「历史观看 · 全部」直达收藏 Tab 的历史分段。
+    @State private var favoritesSegment = 0
+    /// iOS 16–25 悬浮 dock 显隐状态（二级 Push 页自动隐藏）。
+    @StateObject private var legacyDock = LegacyDockState()
     /// 底栏拖动中的玻璃块位移（pt），松手吸附到最近 Tab。
     @State private var dockDragOffset: CGFloat = 0
     @State private var dockDragging = false
@@ -52,11 +56,21 @@ struct RootView: View {
                     .environmentObject(store)
             } else if #available(iOS 26.0, *) {
                 officialTabView
+                    .environment(\.mmOpenHistory, openHistoryTab)
             } else {
                 legacyTabView
+                    .environment(\.legacyDockState, legacyDock)
+                    .environment(\.mmOpenHistory, openHistoryTab)
             }
         }
         .background(MMDesign.bgCanvas.ignoresSafeArea())
+    }
+
+    private func openHistoryTab() {
+        favoritesSegment = 1
+        withMMAnimation(MMDesign.Motion.spring) {
+            selection = 2
+        }
     }
 
     /// iOS 26+ 官方 Liquid Glass TabBar：系统悬浮玻璃胶囊、选中透镜
@@ -73,7 +87,7 @@ struct RootView: View {
             Tab(value: 1) { SearchView() } label: {
                 Image(systemName: "magnifyingglass").accessibilityLabel("搜索")
             }
-            Tab(value: 2) { FavoritesView() } label: {
+            Tab(value: 2) { FavoritesView(externalSegment: $favoritesSegment) } label: {
                 Image(systemName: "heart.fill").accessibilityLabel("收藏")
             }
             Tab(value: 3) { DownloadsView() } label: {
@@ -92,13 +106,17 @@ struct RootView: View {
         TabView(selection: $selection) {
             tabPage(0) { HomeView() }
             tabPage(1) { SearchView() }
-            tabPage(2) { FavoritesView() }
+            tabPage(2) { FavoritesView(externalSegment: $favoritesSegment) }
             tabPage(3) { DownloadsView() }
             tabPage(4) { ProfileView() }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            dock
+            if !legacyDock.isHidden {
+                dock
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
         }
+        .mmAnimation(MMDesign.Motion.snappy, value: legacyDock.isHidden)
     }
 
     @ViewBuilder

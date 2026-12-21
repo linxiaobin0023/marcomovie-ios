@@ -12,8 +12,10 @@ struct DetailView: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var detail: MediaDetail? = nil
+    @State private var detailLoadError: String? = nil
     @State private var isLoading = false
     @State private var resolvingEpisodeId: String? = nil
+    @State private var downloadingEpisodeId: String? = nil
     @State private var errorMessage: String? = nil
     @State private var presentation: PlayerPresentation? = nil
     @State private var reversedEpisodes = false
@@ -130,7 +132,7 @@ struct DetailView: View {
     /// .disabled，系统把整钮（含转圈）压暗成灰白，用户看不见。
     private var isContinueLoading: Bool {
         resolvingEpisodeId != nil || pendingPlayIntent
-            || (historyRecord != nil && inline == nil && detail == nil)
+            || (historyRecord != nil && inline == nil && detail == nil && detailLoadError == nil)
     }
 
     /// 小窗内正在切换到的集/线路名（点选集或切线路同帧就有状态，不等解析回来）。
@@ -168,9 +170,17 @@ struct DetailView: View {
                                 lineSection(detail.lines[selectedLineIndex])
                             }
                         }
+                    } else if let detailLoadError {
+                        EmptyStateView(title: "详情加载失败",
+                                       message: detailLoadError,
+                                       systemImage: "wifi.exclamationmark",
+                                       actionTitle: "重试") {
+                            Task { await retryDetailAndAutoPlay(autoplay: false) }
+                        }
+                        .frame(minHeight: 220)
                     }
                 }
-                .padding(.bottom, 110)
+                .padding(.bottom, 48)
             }
             .ignoresSafeArea(edges: .top)
 
@@ -196,6 +206,8 @@ struct DetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .navigationBar)
         .navigationBarBackButtonHidden(true)
+        .mmHideTabBar()
+        .mmNavigationChrome(lightStatusBar: true, enableInteractivePop: true)
         .background { posterBackground.ignoresSafeArea() }
         .onChange(of: inline == nil) { gone in
             if gone { backButtonObscured = false }
@@ -221,6 +233,11 @@ struct DetailView: View {
                 Button("换「\(fallback.line.name)」重试") {
                     errorMessage = nil
                     failedEpisode = nil
+                    if let idx = detail?.lines.firstIndex(where: { $0.name == fallback.line.name }),
+                       idx != selectedLineIndex {
+                        suppressNextLinePreload = true
+                        selectedLineIndex = idx
+                    }
                     beginPlay(fallback.episode, lineName: fallback.line.name)
                 }
             }
@@ -682,6 +699,9 @@ struct DetailView: View {
                         guard inline != nil || !isContinueLoading else { return }
                         if let target = continueOrFirstTarget() {
                             beginPlay(target.episode, lineName: target.line.name)
+                        } else if !isLoading, detail == nil {
+                            // 详情此前加载失败：点播放时主动重拉详情并自动起播，不永久挂死。
+                            Task { await retryDetailAndAutoPlay(autoplay: true) }
                         } else {
                             // 详情还没回来：即时浮层 + 排队，详情一到自动开播。
                             pendingPlayIntent = true
@@ -721,9 +741,15 @@ struct DetailView: View {
                         let nextIndex = (selectedLineIndex + 1) % detail.lines.count
                         selectLineByUser(at: nextIndex, showNoticeIfIdle: true)
                     }
-                    smallAction("arrow.down.circle", "下载") {
+                    smallAction("arrow.down.circle",
+                                downloadingEpisodeId != nil ? "解析中…" : "下载") {
+                        guard downloadingEpisodeId == nil else { return }
                         if let episode = currentEpisode() {
                             Task { await download(episode) }
+                        } else {
+                            noticeMessage = detail == nil
+                                ? "详情还没加载完，稍后再下载。"
+                                : "当前没有可下载的剧集。"
                         }
                     }
                     smallAction(followReminder ? "bell.fill" : "bell",
@@ -874,45 +900,60 @@ struct DetailView: View {
                 }
             }
             .padding(.horizontal, MMDesign.Space.page)
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(Array(detail.lines.enumerated()), id: \.offset) { index, line in
-                        Button {
-                            selectLineByUser(at: index)
-                        } label: {
-                            HStack(spacing: 7) {
-                                if selectedLineIndex != index {
-                                    Circle().fill(Self.tierColor(line.name))
-                                        .frame(width: 6, height: 6)
+            ScrollViewReader { lineProxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(Array(detail.lines.enumerated()), id: \.offset) { index, line in
+                            Button {
+                                selectLineByUser(at: index)
+                            } label: {
+                                HStack(spacing: 7) {
+                                    if selectedLineIndex != index {
+                                        Circle().fill(Self.tierColor(line.name))
+                                            .frame(width: 6, height: 6)
+                                    }
+                                    Text(line.name)
+                                        .font(.system(size: 13, weight: .semibold))
+                                    if let probe = lineSpeeds[line.name] {
+                                        speedBadge(probe, selected: selectedLineIndex == index)
+                                    }
+                                    if index == Self.recommendedLineIndex(detail.lines) {
+                                        Text("推荐")
+                                            .font(.system(size: 10.5, weight: .heavy))
+                                            .foregroundColor(selectedLineIndex == index
+                                                             ? .white : .black)
+                                            .padding(.horizontal, 6).frame(height: 18)
+                                            .background(selectedLineIndex == index
+                                                        ? Color.black : Self.tierColor(line.name),
+                                                        in: Capsule())
+                                    }
                                 }
-                                Text(line.name)
-                                    .font(.system(size: 13, weight: .semibold))
-                                if let probe = lineSpeeds[line.name] {
-                                    speedBadge(probe, selected: selectedLineIndex == index)
-                                }
-                                if index == Self.recommendedLineIndex(detail.lines) {
-                                    Text("推荐")
-                                        .font(.system(size: 10.5, weight: .heavy))
-                                        .foregroundColor(selectedLineIndex == index
-                                                         ? .white : .black)
-                                        .padding(.horizontal, 6).frame(height: 18)
-                                        .background(selectedLineIndex == index
-                                                    ? Color.black : Self.tierColor(line.name),
-                                                    in: Capsule())
-                                }
+                                .foregroundColor(selectedLineIndex == index
+                                                 ? .black : .white.opacity(0.8))
+                                .frame(height: 38)
+                                .padding(.horizontal, 16)
+                                .background(selectedLineIndex == index ? Color.white : Color.white.opacity(0.12))
+                                .clipShape(Capsule())
+                                .modifier(LineGlass(isSelected: selectedLineIndex == index))
                             }
-                            .foregroundColor(selectedLineIndex == index
-                                             ? .black : .white.opacity(0.8))
-                            .frame(height: 38)
-                            .padding(.horizontal, 16)
-                            .background(selectedLineIndex == index ? Color.white : Color.white.opacity(0.12))
-                            .clipShape(Capsule())
-                            .modifier(LineGlass(isSelected: selectedLineIndex == index))
+                            .buttonStyle(MMPressStyle())
+                            .id(index)
                         }
-                        .buttonStyle(MMPressStyle())
+                    }
+                    .padding(.horizontal, MMDesign.Space.page)
+                }
+                .onAppear {
+                    guard detail.lines.indices.contains(selectedLineIndex) else { return }
+                    DispatchQueue.main.async {
+                        lineProxy.scrollTo(selectedLineIndex, anchor: .center)
                     }
                 }
-                .padding(.horizontal, MMDesign.Space.page)
+                .onChange(of: selectedLineIndex) { idx in
+                    guard detail.lines.indices.contains(idx) else { return }
+                    withMMAnimation(MMDesign.Motion.snappy) {
+                        lineProxy.scrollTo(idx, anchor: .center)
+                    }
+                }
             }
         }
         .padding(.top, 30)
@@ -1007,7 +1048,8 @@ struct DetailView: View {
                         } label: {
                             VStack(spacing: 3) {
                                 if resolvingEpisodeId == episode.id {
-                                    ProgressView().tint(.white)
+                                    ProgressView()
+                                        .tint(inline?.episode.id == episode.id ? .black : .white)
                                         .frame(height: 20)
                                 } else {
                                     Text("\(reversedEpisodes ? line.episodes.count - index : index + 1)")
@@ -1023,6 +1065,13 @@ struct DetailView: View {
                                         in: RoundedRectangle(cornerRadius: 14))
                         }
                         .buttonStyle(MMPressStyle(scale: 0.96))
+                        .contextMenu {
+                            Button {
+                                Task { await download(episode) }
+                            } label: {
+                                Label("下载这一集", systemImage: "arrow.down.circle")
+                            }
+                        }
                         // 解析中不禁用：连点切集由 playGeneration 接管，
                         // 此前禁用导致解析慢时点选集/播放全无反应。
                     }
@@ -1142,6 +1191,7 @@ struct DetailView: View {
 
     private func loadDetail() async {
         guard detail == nil else { return }
+        detailLoadError = nil
         let cacheKey = Self.detailCacheKey(source: source, itemId: item.id)
         var showedCache = false
         switch LocalCache.shared.lookup(namespace: "detail", key: cacheKey, as: MediaDetail.self) {
@@ -1177,8 +1227,32 @@ struct DetailView: View {
                 succeeded: false)
             AppLogger.shared.log("DETAIL", "\(item.title) 详情加载失败: \(error.localizedDescription)")
             if !showedCache {
+                detailLoadError = error.localizedDescription
                 errorMessage = error.localizedDescription
             }
+        }
+    }
+
+    /// 详情加载失败后的重试入口；若由主「播放」按钮触发则加载成功后直接起播，失败后清空挂起态。
+    private func retryDetailAndAutoPlay(autoplay: Bool) async {
+        if autoplay {
+            pendingPlayIntent = true
+            resolvingEpisodeId = "__pending__"
+            resolvingSince = Date()
+        }
+        await loadDetail()
+        if autoplay, inline == nil, let target = continueOrFirstTarget() {
+            pendingPlayIntent = false
+            await play(target.episode, lineName: target.line.name)
+            return
+        }
+        if detail != nil {
+            preloadContinueOrFirst()
+        }
+        if resolvingEpisodeId == "__pending__" {
+            resolvingEpisodeId = nil
+            resolvingSince = nil
+            pendingPlayIntent = false
         }
     }
 
@@ -1316,11 +1390,12 @@ struct DetailView: View {
         return { Task { await play(next, lineName: line.name) } }
     }
 
-    /// 长按下载：先经引擎解析直链再入队。m3u8 为播放列表而非单文件，
-    /// 明确报错不假装能下（切片下载后续 Phase）。
+    /// 长按下载：先经引擎解析直链再入队（独立于播放状态，不遮挡小窗）。
+    /// m3u8 为播放列表而非单文件，明确报错不假装能下（切片下载后续 Phase）。
     private func download(_ episode: PlayEpisode) async {
-        resolvingEpisodeId = episode.id
-        defer { resolvingEpisodeId = nil }
+        guard downloadingEpisodeId == nil else { return }
+        downloadingEpisodeId = episode.id
+        defer { downloadingEpisodeId = nil }
         do {
             let engine = EngineRegistry.shared.engine(for: source)
             let result = try await engine.play(config: source, episode: episode)
@@ -1329,11 +1404,15 @@ struct DetailView: View {
                 errorMessage = "该集为 m3u8 切片流，暂不支持下载（切片下载开发中）。"
                 return
             }
-            DownloadManager.shared.enqueue(
+            if DownloadManager.shared.enqueue(
                 title: "\(displayItem.title) \(episode.title)",
                 url: result.url,
-                headers: result.headers)
-            AppLogger.shared.log("DETAIL", "已加入下载: \(displayItem.title) \(episode.title)")
+                headers: result.headers) != nil {
+                noticeMessage = "已加入下载：\(displayItem.title) \(episode.title)"
+                AppLogger.shared.log("DETAIL", "已加入下载: \(displayItem.title) \(episode.title)")
+            } else {
+                errorMessage = "该集链接暂不支持下载。"
+            }
         } catch {
             errorMessage = "下载解析失败: \(error.localizedDescription)"
         }
@@ -1833,7 +1912,8 @@ struct DetailView: View {
             if let cachedTargetURL, sharedEngine.queuedNextURL == cachedTargetURL {
                 sharedEngine.pause()
             } else {
-                playerSession.stopAll()
+                // 仅暂停旧集而非清空（stopAll），若新集/新线路解析失败可无感恢复原集，不再黑屏转圈。
+                playerSession.pauseAll()
             }
         }
         inlineDidAutoFallback = false
@@ -1876,14 +1956,36 @@ struct DetailView: View {
         return true
     }
 
-    /// 切集/解析失败时恢复小窗当前集播放（按其引擎）。
+    /// 切集/切线路解析失败时恢复小窗当前集播放（按其引擎）；
+    /// 若原引擎已因超时等被清空，换新 playbackID 触发小窗重载而不对着空引擎 play。
     private func resumeInlinePlayback() {
         guard let inline else { return }
-        if playerSession.kind(for: inline.result) == .mpv {
-            playerSession.mpvEngine.play()
-        } else {
-            sharedEngine.play()
+        if let idx = detail?.lines.firstIndex(where: { $0.name == inline.lineName }),
+           idx != selectedLineIndex {
+            suppressNextLinePreload = true
+            selectedLineIndex = idx
         }
+        let kind = playerSession.kind(for: inline.result)
+        let sessionLoaded = playerSession.activeURL == inline.result.url
+        if kind == .mpv {
+            if sessionLoaded, playerSession.mpvEngine.state != .idle,
+               playerSession.mpvEngine.errorMessage == nil {
+                playerSession.mpvEngine.play()
+                return
+            }
+        } else {
+            if sessionLoaded, sharedEngine.loadedURL == inline.result.url,
+               sharedEngine.player.currentItem != nil,
+               sharedEngine.errorMessage == nil {
+                sharedEngine.play()
+                return
+            }
+        }
+        let resume = max(inline.resume, resumePosition(forEpisodeTitle: inline.episode.title))
+        self.inline = InlinePlayback(episode: inline.episode,
+                                     lineName: inline.lineName,
+                                     result: inline.result,
+                                     resume: resume)
     }
 
     private func play(_ episode: PlayEpisode, lineName: String,
@@ -2249,10 +2351,25 @@ private struct InlineMiniPlayer: View {
                             if activeKind == .avPlayer { avEngine.pause() }
                             else { mpvEngine.pause() }
                         } else {
-                            if activeKind == .avPlayer { avEngine.play() }
-                            else { mpvEngine.play() }
-                            if !surfaceFrameReady {
-                                armFirstFrameWatchdog(expectedKind: activeKind)
+                            // 若全屏阶段超时/报错已清空引擎，直接强制重载而非对着空引擎 play。
+                            let engineHasMedia: Bool = {
+                                guard session.activeURL == result.url else { return false }
+                                if activeKind == .avPlayer {
+                                    return avEngine.loadedURL == result.url
+                                        && avEngine.player.currentItem != nil
+                                        && avEngine.errorMessage == nil
+                                } else {
+                                    return mpvEngine.state != .idle && mpvEngine.errorMessage == nil
+                                }
+                            }()
+                            if !engineHasMedia {
+                                startPlayback(forceReload: true)
+                            } else {
+                                if activeKind == .avPlayer { avEngine.play() }
+                                else { mpvEngine.play() }
+                                if !surfaceFrameReady {
+                                    armFirstFrameWatchdog(expectedKind: activeKind)
+                                }
                             }
                         }
                     } label: {

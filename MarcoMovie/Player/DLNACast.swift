@@ -67,8 +67,9 @@ final class DLNACaster: ObservableObject {
         }
     }
 
-    /// 投屏当前直链并从 position 处播放。
-    func cast(to renderer: DLNARenderer, url: String, title: String, startAt: Double) async {
+    /// 投屏当前直链并从 position 处播放；返回是否成功。
+    @discardableResult
+    func cast(to renderer: DLNARenderer, url: String, title: String, startAt: Double) async -> Bool {
         activeRenderer = renderer
         statusText = "正在投到「\(renderer.name)」…"
         do {
@@ -85,9 +86,13 @@ final class DLNACaster: ObservableObject {
             statusText = "已投到「\(renderer.name)」"
             startPolling()
             AppLogger.shared.log("DLNA", "投屏成功 \(renderer.name) url=\(url)")
+            return true
         } catch {
+            activeRenderer = nil
+            isPlaying = false
             statusText = error.localizedDescription
             AppLogger.shared.log("DLNA", "投屏失败 \(renderer.name)：\(error.localizedDescription)")
+            return false
         }
     }
 

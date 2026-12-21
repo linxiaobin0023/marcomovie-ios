@@ -7,23 +7,42 @@ import UIKit
 struct QRScannerView: View {
     let onScan: (String) -> Void
     @Environment(\.dismiss) private var dismiss
-    @State private var authorized = true
+
+    private enum CameraAuthState { case checking, authorized, denied }
+    @State private var authState: CameraAuthState = .checking
 
     var body: some View {
         NavigationStack {
             Group {
-                if authorized {
+                switch authState {
+                case .checking:
+                    ZStack {
+                        Color.black.ignoresSafeArea()
+                        ProgressView().tint(.white)
+                    }
+                case .authorized:
                     QRScannerRepresentable { text in
                         onScan(text)
                         dismiss()
                     }
                     .ignoresSafeArea()
-                } else {
-                    VStack(spacing: 12) {
+                case .denied:
+                    VStack(spacing: 14) {
                         Image(systemName: "camera.fill").font(.largeTitle)
                         Text("需要相机权限才能扫码").font(.headline)
                         Text("请在系统设置中允许 缤果TV 使用相机。")
                             .font(.subheadline).foregroundColor(.secondary)
+                        Button("前往系统设置") {
+                            if let url = URL(string: UIApplication.openSettingsURLString) {
+                                UIApplication.shared.open(url)
+                            }
+                        }
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundColor(MMDesign.onInk)
+                        .frame(height: 44)
+                        .padding(.horizontal, 24)
+                        .background(MMDesign.ink, in: Capsule())
+                        .padding(.top, 4)
                     }
                     .padding()
                 }
@@ -35,16 +54,23 @@ struct QRScannerView: View {
                     Button("取消") { dismiss() }
                 }
             }
-            .onAppear {
-                switch AVCaptureDevice.authorizationStatus(for: .video) {
-                case .authorized: authorized = true
-                case .notDetermined:
-                    AVCaptureDevice.requestAccess(for: .video) { granted in
-                        DispatchQueue.main.async { authorized = granted }
-                    }
-                default: authorized = false
+            .onAppear { refreshAuthorization() }
+        }
+    }
+
+    private func refreshAuthorization() {
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .authorized:
+            authState = .authorized
+        case .notDetermined:
+            authState = .checking
+            AVCaptureDevice.requestAccess(for: .video) { granted in
+                DispatchQueue.main.async {
+                    authState = granted ? .authorized : .denied
                 }
             }
+        default:
+            authState = .denied
         }
     }
 }
@@ -64,6 +90,8 @@ private struct QRScannerRepresentable: UIViewControllerRepresentable {
 final class QRScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
     var onScan: ((String) -> Void)?
     private let session = AVCaptureSession()
+    private let sessionQueue = DispatchQueue(label: "mm.qr.session")
+    private var previewLayer: AVCaptureVideoPreviewLayer?
     private var didScan = false
 
     override func viewDidLoad() {
@@ -82,14 +110,22 @@ final class QRScannerViewController: UIViewController, AVCaptureMetadataOutputOb
         preview.videoGravity = .resizeAspectFill
         preview.frame = view.bounds
         view.layer.addSublayer(preview)
-        DispatchQueue.global(qos: .userInitiated).async { [session] in
+        previewLayer = preview
+        sessionQueue.async { [session] in
             if !session.isRunning { session.startRunning() }
         }
     }
 
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        previewLayer?.frame = view.bounds
+    }
+
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
-        if session.isRunning { session.stopRunning() }
+        sessionQueue.async { [session] in
+            if session.isRunning { session.stopRunning() }
+        }
     }
 
     func metadataOutput(_ output: AVCaptureMetadataOutput,
@@ -99,7 +135,9 @@ final class QRScannerViewController: UIViewController, AVCaptureMetadataOutputOb
               let object = metadataObjects.first as? AVMetadataMachineReadableCodeObject,
               let text = object.stringValue, !text.isEmpty else { return }
         didScan = true
-        session.stopRunning()
+        sessionQueue.async { [session] in
+            if session.isRunning { session.stopRunning() }
+        }
         AppLogger.shared.log("QR", "扫码成功 length=\(text.count)")
         onScan?(text.trimmingCharacters(in: .whitespacesAndNewlines))
     }

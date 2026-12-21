@@ -50,6 +50,7 @@ struct CloudHomeView: View {
         }
         .navigationTitle("网盘与媒体库")
         .mmNavigationBar()
+        .mmHideTabBar()
         .mmPageBackground()
         .sheet(isPresented: $showAdd) {
             CloudAddAccountView()
@@ -113,6 +114,7 @@ struct CloudAddAccountView: View {
     @State private var password = ""
     @State private var manualCredential = ""
     @State private var showQR = false
+    @State private var dismissAfterQR = false
     @State private var busy = false
     @State private var errorText: String?
 
@@ -144,15 +146,20 @@ struct CloudAddAccountView: View {
                     Button("取消") { dismiss() }
                 }
             }
-            .sheet(isPresented: $showQR) {
+            .sheet(isPresented: $showQR, onDismiss: {
+                if dismissAfterQR {
+                    dismissAfterQR = false
+                    dismiss()
+                }
+            }) {
                 CloudQRLoginView(kind: kind) { secrets in
                     let account = CloudAccount(
                         kind: kind,
                         name: name.isEmpty ? kind.displayName : name,
                         secrets: secrets)
                     store.addCloudAccount(account)
+                    dismissAfterQR = true
                     showQR = false
-                    dismiss()
                 }
             }
         }
@@ -241,6 +248,7 @@ struct CloudAddAccountView: View {
             Divider()
             field("手动凭据（扫码不可用时）", text: $manualCredential,
                   placeholder: kind.manualCredentialHint)
+            let manualDisabled = manualCredential.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             Button {
                 addManualPan()
             } label: {
@@ -250,9 +258,10 @@ struct CloudAddAccountView: View {
                     .frame(maxWidth: .infinity)
                     .frame(height: 52)
                     .mmGlass(radius: 26)
+                    .opacity(manualDisabled ? 0.4 : 1)
             }
             .buttonStyle(MMPressStyle())
-            .disabled(manualCredential.trimmingCharacters(in: .whitespaces).isEmpty)
+            .disabled(manualDisabled)
         }
     }
 
@@ -315,6 +324,8 @@ struct CloudQRLoginView: View {
     @State private var state: QRLoginState = .waiting
     @State private var errorText: String?
     @State private var polling = false
+    @State private var pollTask: Task<Void, Never>?
+    @State private var qrImageFailed = false
 
     var body: some View {
         NavigationStack {
@@ -334,9 +345,9 @@ struct CloudQRLoginView: View {
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, MMDesign.Space.page)
                 }
-                if state == .expired || state == .cancelled || errorText != nil {
+                if state == .expired || state == .cancelled || errorText != nil || qrImageFailed {
                     Button("刷新二维码") {
-                        Task { await start() }
+                        restartLogin()
                     }
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundColor(MMDesign.onInk)
@@ -353,11 +364,20 @@ struct CloudQRLoginView: View {
             .mmPageBackground()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
+                    Button("取消") {
+                        polling = false
+                        pollTask?.cancel()
+                        pollTask = nil
+                        dismiss()
+                    }
                 }
             }
-            .task { await start() }
-            .onDisappear { polling = false }
+            .onAppear { restartLogin() }
+            .onDisappear {
+                polling = false
+                pollTask?.cancel()
+                pollTask = nil
+            }
         }
     }
 
@@ -375,10 +395,26 @@ struct CloudQRLoginView: View {
     private var qrImage: some View {
         if let session {
             if let imageURL = session.qrImageURL, let url = URL(string: imageURL) {
-                AsyncImage(url: url) { image in
-                    image.resizable().scaledToFit()
-                } placeholder: {
-                    ProgressView()
+                AsyncImage(url: url) { phase in
+                    switch phase {
+                    case .success(let image):
+                        image.resizable().scaledToFit()
+                            .onAppear { qrImageFailed = false }
+                    case .failure:
+                        VStack(spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle")
+                                .font(.system(size: 28, weight: .light))
+                                .foregroundColor(MMDesign.danger)
+                            Text("二维码加载失败")
+                                .font(MMDesign.Typography.caption)
+                                .foregroundColor(MMDesign.textSecondary)
+                        }
+                        .onAppear { qrImageFailed = true }
+                    case .empty:
+                        ProgressView()
+                    @unknown default:
+                        ProgressView()
+                    }
                 }
             } else if let image = Self.makeQRCode(session.qrContent) {
                 Image(uiImage: image)
@@ -405,15 +441,24 @@ struct CloudQRLoginView: View {
         return UIImage(cgImage: cg)
     }
 
+    private func restartLogin() {
+        polling = false
+        pollTask?.cancel()
+        pollTask = Task { await start() }
+    }
+
     private func start() async {
         errorText = nil
+        qrImageFailed = false
         state = .waiting
         session = nil
         do {
             let newSession = try await CloudService.startQRLogin(kind: kind)
+            guard !Task.isCancelled else { return }
             session = newSession
             await poll(newSession)
         } catch {
+            guard !Task.isCancelled else { return }
             errorText = error.localizedDescription
         }
     }
@@ -424,15 +469,18 @@ struct CloudQRLoginView: View {
         for _ in 0..<150 {
             guard polling, !Task.isCancelled else { return }
             try? await Task.sleep(nanoseconds: 2_000_000_000)
-            guard polling else { return }
+            guard polling, !Task.isCancelled else { return }
             do {
                 let (newState, secrets) = try await CloudService.pollQRLogin(kind: kind, session: session)
+                guard polling, !Task.isCancelled else { return }
                 state = newState
                 switch newState {
                 case .confirmed:
+                    polling = false
                     if let secrets { onSuccess(secrets) }
                     return
                 case .expired, .cancelled:
+                    polling = false
                     return
                 case .waiting, .scanned:
                     continue
@@ -442,6 +490,8 @@ struct CloudQRLoginView: View {
                 continue
             }
         }
+        guard polling, !Task.isCancelled else { return }
+        polling = false
         state = .expired
     }
 }
@@ -457,6 +507,7 @@ struct CloudBrowseView: View {
     @State private var items: [CloudItem] = []
     @State private var loading = true
     @State private var errorText: String?
+    @State private var playErrorText: String?
     @State private var playing: PlayContext?
     @State private var resolvingId: String?
 
@@ -504,9 +555,17 @@ struct CloudBrowseView: View {
         }
         .navigationTitle(title)
         .mmNavigationBar()
+        .mmHideTabBar()
         .mmPageBackground()
         .task { await load(forceRefresh: false) }
         .refreshable { await load(forceRefresh: true) }
+        .alert("无法播放", isPresented: Binding(
+            get: { playErrorText != nil },
+            set: { if !$0 { playErrorText = nil } })) {
+            Button("好", role: .cancel) { playErrorText = nil }
+        } message: {
+            Text(playErrorText ?? "")
+        }
         .fullScreenCover(item: $playing) { context in
             PlayerView(title: context.title, result: context.result)
         }
@@ -557,9 +616,9 @@ struct CloudBrowseView: View {
             if resolvingId == item.id {
                 ProgressView()
             } else {
-                Image(systemName: item.isFolder ? "chevron.right" : "play.circle.fill")
-                    .font(.system(size: item.isFolder ? 13 : 26, weight: .semibold))
-                    .foregroundColor(item.isFolder ? MMDesign.textTertiary : MMDesign.textPrimary)
+                Image(systemName: item.isFolder ? "chevron.right" : (item.isVideo ? "play.circle.fill" : "doc.text"))
+                    .font(.system(size: item.isFolder ? 13 : (item.isVideo ? 26 : 18), weight: .semibold))
+                    .foregroundColor(item.isFolder || !item.isVideo ? MMDesign.textTertiary : MMDesign.textPrimary)
             }
         }
         .padding(14)
@@ -634,6 +693,10 @@ struct CloudBrowseView: View {
     }
 
     private func play(_ item: CloudItem) async {
+        guard item.isVideo else {
+            playErrorText = "「\(item.name)」不是受支持的视频文件，无法直接播放。"
+            return
+        }
         resolvingId = item.id
         defer { resolvingId = nil }
         do {
@@ -644,7 +707,7 @@ struct CloudBrowseView: View {
             }
             playing = PlayContext(title: item.name, result: result)
         } catch {
-            errorText = error.localizedDescription
+            playErrorText = error.localizedDescription
         }
     }
 }

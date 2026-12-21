@@ -350,6 +350,7 @@ struct DLNAView: View {
         }
         .navigationTitle("DLNA 发现测试")
         .mmNavigationBar()
+        .mmHideTabBar()
         .onAppear { manager.refreshLocalIP() }
     }
 }

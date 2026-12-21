@@ -70,6 +70,7 @@ struct SourceListView: View {
         }
         .navigationTitle("源管理")
         .mmNavigationBar()
+        .mmHideTabBar()
         .toolbar {
             ToolbarItem(placement: .navigationBarTrailing) {
                 Menu {
@@ -219,6 +220,7 @@ struct SourceListView: View {
 
     private func sourceRow(_ source: SourceConfig) -> some View {
         let isCurrent = store.currentSource?.id == source.id
+        let selectable = source.enabled && source.isEngineReady
         return HStack(spacing: 12) {
             Image(systemName: isCurrent ? "checkmark.circle.fill" : "circle")
                 .font(.system(size: 20))
@@ -228,7 +230,7 @@ struct SourceListView: View {
                 HStack(spacing: Theme.spacingS) {
                     Text(source.name)
                         .font(.system(size: 15, weight: .semibold))
-                        .foregroundColor(Theme.primaryText)
+                        .foregroundColor(selectable ? Theme.primaryText : Theme.secondaryText)
                         .lineLimit(1)
                     badge(source.kind.displayName)
                     if !source.isEngineReady {
@@ -245,7 +247,7 @@ struct SourceListView: View {
             }
             Spacer()
             Menu {
-                if !isCurrent {
+                if !isCurrent && selectable {
                     Button { store.setCurrentSource(id: source.id) } label: {
                         Label("设为当前", systemImage: "checkmark.circle")
                     }
@@ -268,13 +270,21 @@ struct SourceListView: View {
         .mmFormRow()
         .padding(.vertical, 8)
         .onTapGesture {
-            store.setCurrentSource(id: source.id)
+            if !source.enabled {
+                noticeMessage = "「\(source.name)」已停用，请在编辑中启用后再设为当前源。"
+            } else if !source.isEngineReady {
+                noticeMessage = "「\(source.name)」引擎待接入，暂不可设为当前源。"
+            } else {
+                store.setCurrentSource(id: source.id)
+            }
         }
         .contextMenu {
-            Button {
-                store.setCurrentSource(id: source.id)
-            } label: {
-                Label("设为当前", systemImage: "checkmark.circle")
+            if selectable && !isCurrent {
+                Button {
+                    store.setCurrentSource(id: source.id)
+                } label: {
+                    Label("设为当前", systemImage: "checkmark.circle")
+                }
             }
             Button {
                 editingSource = source
@@ -516,6 +526,9 @@ private struct SourceEditView: View {
             updated.ext = trimmedExt.isEmpty ? nil : trimmedExt
             updated.jar = trimmedJar.isEmpty ? nil : trimmedJar
             updated.enabled = enabled
+            if kind != existing.kind || trimmedAPI != existing.api {
+                updated.enginePending = nil
+            }
             store.updateSource(updated)
         } else {
             store.addSource(SourceConfig(name: trimmedName,

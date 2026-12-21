@@ -88,11 +88,13 @@ struct SearchView: View {
         resultsStamp?.sourceId.flatMap { store.source(byId: $0) } ?? store.currentSource
     }
 
-    /// 聚合分组逐组校验：源已删/配置已改的分组整组下屏，不串片。
+    /// 聚合分组逐组校验：源已删/已停用/不可搜/配置已改的分组整组下屏，不串片。
     private var visibleGroups: [SearchGroup] {
         groups.filter { group in
-            store.source(byId: group.source.id)?.configFingerprint
-                == group.source.configFingerprint
+            guard let current = store.source(byId: group.source.id),
+                  current.enabled, current.isEngineReady, current.searchable != false
+            else { return false }
+            return current.configFingerprint == group.source.configFingerprint
         }
     }
 
@@ -144,6 +146,9 @@ struct SearchView: View {
             .mmAnimation(MMDesign.Motion.spring, value: visibleResults.isEmpty)
             .onChange(of: scope) { _ in handleScopeChange() }
             .onChange(of: currentSourceIdentity) { _ in handleCurrentSourceChange() }
+            .onChange(of: searchableSetFingerprint) { newFingerprint in
+                handleSearchableSetChange(newFingerprint)
+            }
             .task {
                 if keyword.isEmpty, !initialKeyword.isEmpty {
                     keyword = initialKeyword
@@ -155,9 +160,6 @@ struct SearchView: View {
             }
             .onSubmit(of: .search) {
                 triggerSearch()
-            }
-            .onDisappear {
-                activeSearchTask?.cancel()
             }
             .alert("出错了", isPresented: errorBinding) {
                 Button("好", role: .cancel) { errorMessage = nil }
@@ -178,7 +180,7 @@ struct SearchView: View {
                 .submitLabel(.search)
                 .onSubmit { triggerSearch() }
             if !keyword.isEmpty {
-                Button { keyword = "" } label: {
+                Button { clearSearch() } label: {
                     Image(systemName: "xmark.circle.fill")
                         .foregroundColor(MMDesign.textTertiary)
                 }
@@ -313,6 +315,8 @@ struct SearchView: View {
                         Task { await loadMore() }
                     }
                 }
+                .padding(.top, Theme.spacingS)
+                .padding(.bottom, embedded ? 24 : 110)
             }
             .refreshable { await search() }
         }
@@ -368,7 +372,8 @@ struct SearchView: View {
                         }
                     }
                 }
-                .padding(.vertical, Theme.spacingM)
+                .padding(.top, Theme.spacingM)
+                .padding(.bottom, embedded ? 24 : 110)
             }
             .refreshable { await search(forceRefresh: true) }
         }
@@ -447,6 +452,32 @@ struct SearchView: View {
     private func triggerSearch(forceRefresh: Bool = false) {
         activeSearchTask?.cancel()
         activeSearchTask = Task { await search(forceRefresh: forceRefresh) }
+    }
+
+    private func clearSearch() {
+        activeSearchTask?.cancel()
+        activeSearchTask = nil
+        searchGeneration += 1
+        loadMoreToken += 1
+        isLoading = false
+        isLoadingMore = false
+        loadMoreFailed = false
+        keyword = ""
+        aiKeywords = []
+        resetSingle()
+        resetAggregate()
+    }
+
+    /// 源管理启用/停用/增删源后同步聚合戳并裁剪失效分组，避免上拉加载更多静默失灵。
+    private func handleSearchableSetChange(_ newFingerprint: String) {
+        guard hasSearchedAggregate, !aggregateKeyword.isEmpty else { return }
+        groups = visibleGroups
+        aggregateStamp = AggregateStamp(keyword: aggregateKeyword,
+                                        setFingerprint: newFingerprint)
+        if scope == 1, !isLoading, groups.isEmpty,
+           keyword.trimmingCharacters(in: .whitespacesAndNewlines) == aggregateKeyword {
+            triggerSearch(forceRefresh: true)
+        }
     }
 
     private func resetSingle() {

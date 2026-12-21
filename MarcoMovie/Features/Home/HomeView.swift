@@ -65,6 +65,7 @@ final class HomeDataCache {
 /// 首页：当前源分类横滑 + 海报网格 + 下拉刷新；无源时引导添加。
 struct HomeView: View {
     @EnvironmentObject private var store: AppStore
+    @Environment(\.mmOpenHistory) private var openHistory
 
     @State private var categories: [MediaCategory] = []
     @State private var homeItems: [MediaItem] = []
@@ -83,6 +84,8 @@ struct HomeView: View {
     @State private var heroAutoPauseUntil: Date? = nil
     @State private var heroVisible = false
     @State private var heroAutoAdvancing = false
+    /// Hero 底沿是否仍在状态栏下方（浅色模式下决定顶部状态栏字色白/黑切换）。
+    @State private var heroUnderStatusBar = true
     @State private var categoryPage = 1
     @State private var categoryHasMore = false
     @State private var isLoadingMore = false
@@ -197,8 +200,10 @@ struct HomeView: View {
                     if AIService.isEnabled {
                         aiEntry
                     }
-                    if !store.history.isEmpty {
-                        SectionHeader(title: "历史观看", subtitle: "全部")
+                    if !validHistory.isEmpty {
+                        SectionHeader(title: "历史观看",
+                                      subtitle: openHistory != nil ? "全部" : nil,
+                                      action: openHistory)
                             .padding(.top, 30)
                             .padding(.bottom, 14)
                         continueRow
@@ -283,7 +288,12 @@ struct HomeView: View {
             // 之下延伸（状态栏叠加在海报上）；无 Hero 时保留安全区，
             // 问候头不被状态栏压住。
             .ignoresSafeArea(edges: hasHero ? .top : [])
-            .navigationBarHidden(true)
+            // 有深色 Hero 顶图时保留透明导航栏以让 .toolbarColorScheme(.dark) 把顶部状态栏切为白字，
+            // 滚过 Hero 或无 Hero 时隐藏导航栏恢复浅色状态栏与正常问候头间距。
+            .toolbar(hasHero && heroUnderStatusBar ? .visible : .hidden, for: .navigationBar)
+            .toolbarBackground(.hidden, for: .navigationBar)
+            .mmNavigationChrome(lightStatusBar: hasHero && heroUnderStatusBar,
+                                enableInteractivePop: false)
             .mmPageBackground()
             .alert("出错了", isPresented: errorBinding) {
                 Button("好", role: .cancel) { errorMessage = nil }
@@ -389,18 +399,24 @@ struct HomeView: View {
 
     // MARK: - 接着看
 
+    /// 过滤掉源已被删除的历史记录后再判空与截取，避免残留空标题栏。
+    private var validHistory: [(record: HistoryRecord, source: SourceConfig)] {
+        store.history.compactMap { record in
+            guard let source = store.source(byId: record.sourceId) else { return nil }
+            return (record, source)
+        }
+    }
+
     private var continueRow: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 12) {
-                ForEach(Array(store.history.prefix(6))) { record in
-                    if let source = store.sources.first(where: { $0.id == record.sourceId }) {
-                        NavigationLink {
-                            DetailView(item: record.item, source: source)
-                        } label: {
-                            continueCard(record)
-                        }
-                        .buttonStyle(MMPressStyle(scale: 0.98))
+                ForEach(Array(validHistory.prefix(6)), id: \.record.id) { entry in
+                    NavigationLink {
+                        DetailView(item: entry.record.item, source: entry.source)
+                    } label: {
+                        continueCard(entry.record)
                     }
+                    .buttonStyle(MMPressStyle(scale: 0.98))
                 }
             }
             .padding(.horizontal, MMDesign.Space.page)
@@ -463,13 +479,13 @@ struct HomeView: View {
     }
 
     private var hasHero: Bool {
-        store.currentSource != nil && !visibleHomeItems.isEmpty
+        store.currentSource != nil && !heroItems.isEmpty
     }
 
     // MARK: - 沉浸 Hero（全屏海报轮播）
 
     private var heroItems: [MediaItem] {
-        Array(visibleHomeItems.filter { $0.posterURL != nil }.prefix(6))
+        Array(visibleHomeItems.filter { PosterView.normalizedURL($0.posterURL) != nil }.prefix(6))
     }
 
     private var heroCarousel: some View {
@@ -548,6 +564,20 @@ struct HomeView: View {
             .padding(.bottom, 14)
             .mmAnimation(MMDesign.Motion.spring, value: heroIndex)
         }
+        .background(
+            GeometryReader { geo in
+                Color.clear
+                    .onAppear {
+                        heroUnderStatusBar = geo.frame(in: .global).maxY > 90
+                    }
+                    .onChange(of: Int(geo.frame(in: .global).maxY / 20)) { _ in
+                        let covered = geo.frame(in: .global).maxY > 90
+                        if covered != heroUnderStatusBar {
+                            heroUnderStatusBar = covered
+                        }
+                    }
+            }
+        )
         // 手动滑动 Hero：暂停自动轮播 8s 后恢复（不与用户抢页）。
         .simultaneousGesture(
             DragGesture(minimumDistance: 12)
@@ -763,6 +793,8 @@ struct HomeView: View {
                 chip(title: "推荐", isSelected: selectedCategoryId == nil) {
                     categoryTask?.cancel()
                     loadGeneration += 1
+                    resetLoadMore()
+                    isLoading = false
                     loadFailure = nil
                     withMMAnimation(MMDesign.Motion.spring) {
                         selectedCategoryId = nil
@@ -805,6 +837,7 @@ struct HomeView: View {
         resetLoadMore()
         loadGeneration += 1
         categoryTask?.cancel()
+        isLoading = false
         loadFailure = nil
         let cache = HomeDataCache.shared
         guard let source = store.currentSource else {
@@ -858,6 +891,7 @@ struct HomeView: View {
         let generation = loadGeneration
         guard let source = store.currentSource else {
             clearContent()
+            isLoading = false
             hasLoaded = true
             return
         }
@@ -867,10 +901,12 @@ struct HomeView: View {
             switch HomeDataCache.shared.lookupHome(source: source) {
             case .fresh(let snap) where !snap.items.isEmpty:
                 applyHomeResult(source: source, categories: snap.categories, items: snap.items, persist: false)
+                isLoading = false
                 hasLoaded = true
                 return
             case .stale(let snap) where !snap.items.isEmpty:
                 applyHomeResult(source: source, categories: snap.categories, items: snap.items, persist: false)
+                isLoading = false
                 hasLoaded = true
                 hasDisplayedCache = true
             default:
@@ -971,6 +1007,7 @@ struct HomeView: View {
             items = cached
             itemsStamp = categoryStamp
             categoryHasMore = true
+            isLoading = false
             hasDisplayedCache = true
         default:
             // 切分类先清屏：无本分类缓存时不留上一分类内容冒充。
@@ -1181,8 +1218,9 @@ struct SourceSwitcherSheet: View {
     @State private var query = ""
 
     private var candidates: [SourceConfig] {
+        let ready = store.sources.filter { $0.enabled && $0.isEngineReady }
         let enabled = store.sources.filter { $0.enabled }
-        let base = enabled.isEmpty ? store.sources : enabled
+        let base = !ready.isEmpty ? ready : (!enabled.isEmpty ? enabled : store.sources)
         let trimmed = query.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty else { return base }
         return base.filter { $0.name.localizedCaseInsensitiveContains(trimmed) }
@@ -1219,7 +1257,9 @@ struct SourceSwitcherSheet: View {
 
     private func sourceRow(_ source: SourceConfig) -> some View {
         let isCurrent = store.currentSource?.id == source.id
+        let selectable = source.enabled && source.isEngineReady
         return Button {
+            guard selectable else { return }
             withMMAnimation(MMDesign.Motion.spring) { store.setCurrentSource(id: source.id) }
             dismiss()
         } label: {
@@ -1230,9 +1270,10 @@ struct SourceSwitcherSheet: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(source.name)
                         .font(.system(size: 15.5, weight: isCurrent ? .semibold : .medium))
-                        .foregroundColor(MMDesign.textPrimary)
+                        .foregroundColor(selectable ? MMDesign.textPrimary : MMDesign.textTertiary)
                         .lineLimit(1)
-                    Text(source.kind.displayName + (source.isEngineReady ? "" : " · 引擎待接入"))
+                    Text(source.kind.displayName
+                         + (!source.enabled ? " · 已停用" : (source.isEngineReady ? "" : " · 引擎待接入")))
                         .font(.system(size: 12))
                         .foregroundColor(MMDesign.textTertiary)
                         .lineLimit(1)
@@ -1248,6 +1289,7 @@ struct SourceSwitcherSheet: View {
             }
             .padding(.horizontal, 16)
             .frame(height: 56)
+            .opacity(selectable ? 1 : 0.55)
             .mmCard(radius: 18)
             .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         }

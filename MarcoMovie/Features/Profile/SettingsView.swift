@@ -148,6 +148,7 @@ struct SettingsView: View {
         }
         .navigationTitle("设置")
         .mmNavigationBar()
+        .mmHideTabBar()
         .onAppear { draft = store.settings }
         // 文本字段改动即落盘：WebDAV 等按钮读 store.settings，
         // 未按回车直接点上传不能读到旧值。

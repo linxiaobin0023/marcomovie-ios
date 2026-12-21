@@ -43,6 +43,7 @@ struct UpdateChainView: View {
         }
         .navigationTitle("更新链测试")
         .mmNavigationBar()
+        .mmHideTabBar()
         .sheet(isPresented: $showShare) {
             ShareSheet(items: shareItems)
         }

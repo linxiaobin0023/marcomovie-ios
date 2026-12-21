@@ -362,6 +362,7 @@ struct KeepAliveView: View {
         }
         .navigationTitle("后台保活测试")
         .mmNavigationBar()
+        .mmHideTabBar()
     }
 
     private func testHTTP() {

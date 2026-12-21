@@ -141,8 +141,11 @@ struct PlayerView: View {
     @State private var subtitleOffset: Double = 0
     @State private var danmakuItems: [DanmakuItem] = []
     @State private var danmakuOn = false
-    @State private var showSubtitleImporter = false
-    @State private var showDanmakuImporter = false
+    private enum FileImportKind { case subtitle, danmaku }
+    @State private var showFileImporter = false
+    @State private var activeImportKind: FileImportKind? = nil
+    @State private var queuedImportKind: FileImportKind? = nil
+    @State private var sleepTimerMinutes: Int = 0
     @State private var showTracks = false
     @State private var showEpisodes = false
     /// 当前是否横屏（GeometryReader 同步），驱动旋转布局动画。
@@ -238,7 +241,12 @@ struct PlayerView: View {
               idx + 1 < episodes.count else { return nil }
         return episodes[idx + 1]
     }
-    private var effectiveHasNext: Bool { nextEpisode != nil || hasNextEpisode }
+    private var effectiveHasNext: Bool {
+        lines.isEmpty ? hasNextEpisode : (nextEpisode != nil)
+    }
+
+    /// 跳过片头/片尾按剧集级片名存储，确保第 1 集设置后切第 2、3… 集自动生效。
+    private var skipMarkKey: String { mediaTitle.isEmpty ? title : mediaTitle }
 
     static func formatTime(_ seconds: Double) -> String {
         let total = max(Int(seconds), 0)
@@ -294,7 +302,7 @@ struct PlayerView: View {
                 }
             }
             if kind == .avPlayer {
-                PlayerControllerRepresentable(player: avEngine.player, aspect: aspect, onPiPController: { pipController = $0 }) { active in
+                AVPlayerSurfaceRepresentable(player: avEngine.player, aspect: aspect, onPiPController: { pipController = $0 }) { active in
                     isPictureInPictureActive = active
                     // PiP 结束且播放页已离开时才暂停，避免 PiP 播放被 onDisappear 打断。
                     if !active && !isViewVisible {
@@ -309,7 +317,7 @@ struct PlayerView: View {
 
             if danmakuOn && !danmakuItems.isEmpty {
                 DanmakuOverlay(items: danmakuItems, currentTime: currentTime)
-                    .ignoresSafeArea()
+                    .ignoresSafeArea(edges: .horizontal)
             }
             if !subtitleCues.isEmpty {
                 SubtitleOverlay(cues: subtitleCues, currentTime: currentTime, offset: subtitleOffset)
@@ -338,28 +346,25 @@ struct PlayerView: View {
                 onScreenshot: { takeScreenshot() },
                 onToggleDanmaku: { toggleDanmaku() },
                 danmakuOn: danmakuOn,
-                onOpenSubtitle: { showSubtitleImporter = true },
+                onOpenSubtitle: {
+                    activeImportKind = .subtitle
+                    showFileImporter = true
+                },
                 onOpenTracks: { refreshTracks(); showTracks = true },
                 onSleepTimer: { setSleepTimer(minutes: $0) },
+                sleepTimerMinutes: sleepTimerMinutes,
                 onMarkIntro: { markIntro() },
                 onMarkOutro: { markOutro() },
-                onPictureInPicture: { pipController?.startPictureInPicture() },
+                onPictureInPicture: { togglePictureInPicture() },
                 onOpenEpisodes: lines.isEmpty ? nil : { openEpisodes() },
                 onCast: { showCast = true },
                 onSearchDanmaku: { showDanmakuSearch = true },
                 onSearchSubtitle: { showSubtitleSearch = true },
-                hasError: errorMessage != nil
+                hasError: errorMessage != nil,
+                suppressChrome: showEpisodes
             )
 
-            // 选集右侧抽屉（压在控制层之上、toast 之下：解析失败提示仍可见）
-            // 必须常驻渲染、靠 offset 位移滑入滑出：此前条件插入整个
-            // GeometryReader 容器，子视图的 .transition(.move) 不触发，
-            // 只剩系统默认淡入淡出，用户看不到右滑。
-            if !lines.isEmpty {
-                episodeDrawerOverlay
-            }
-
-            if showResumeToast {
+            if showResumeToast && !showEpisodes {
                 VStack {
                     Spacer()
                     HStack(spacing: 12) {
@@ -380,20 +385,6 @@ struct PlayerView: View {
                 }
                 .transition(.mmFloatUp)
                 .allowsHitTesting(true)
-            }
-
-            if let toast {
-                VStack {
-                    Text(toast)
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 16).padding(.vertical, 9)
-                        .mmPlayerGlass(radius: 20)
-                        .padding(.top, 56)
-                    Spacer()
-                }
-                .transition(.mmFloatUp)
-                .allowsHitTesting(false)
             }
 
             if (isBuffering || !hasFirstFrameCurrent) && errorMessage == nil
@@ -452,6 +443,29 @@ struct PlayerView: View {
                 .mmPlayerGlass(radius: MMDesign.Radius.card)
                 .padding(.horizontal, 32)
                 .transition(.mmStateSwap)
+                .opacity(showEpisodes ? 0 : 1)
+                .allowsHitTesting(!showEpisodes)
+            }
+
+            // 选集右侧抽屉位于错误卡/加载浮层之上，避免底层报错透出与剧集格打架。
+            if !lines.isEmpty {
+                episodeDrawerOverlay
+            }
+
+            if let toast {
+                VStack {
+                    if showEpisodes { Spacer() }
+                    Text(toast)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 16).padding(.vertical, 9)
+                        .mmPlayerGlass(radius: 20)
+                        .padding(.top, showEpisodes ? 0 : 56)
+                        .padding(.bottom, showEpisodes ? 28 : 0)
+                    if !showEpisodes { Spacer() }
+                }
+                .transition(.mmFloatUp)
+                .allowsHitTesting(false)
             }
         }
         // 旋转不叠加布局 spring：系统几何旋转本身带动画，再叠
@@ -499,7 +513,7 @@ struct PlayerView: View {
                 avEngine.setRate(savedRate)
                 mpvEngine.setRate(savedRate)
             }
-            skipMarks = SkipMarkStore.marks(for: title)
+            skipMarks = SkipMarkStore.marks(for: skipMarkKey)
             // 零重载接管双路判定：本地共享 AV 引擎以实际 loadedURL/
             // currentItem 为准（不依赖移交标志）；Gemini 会话移交以
             // session.active 记录为准，但 AV 路径额外核对引擎真加载，
@@ -558,7 +572,7 @@ struct PlayerView: View {
                     }
                 }
             }
-            if resumePosition > 0 && !didSkipIntro {
+            if resumePosition > 0 && !didSkipIntro && !reusingLoadedPlayback {
                 withMMAnimation(MMDesign.Motion.spring) { showResumeToast = true }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
                     withMMAnimation(MMDesign.Motion.fade) { showResumeToast = false }
@@ -677,17 +691,19 @@ struct PlayerView: View {
                 updateNowPlaying()
             }
         }
-        .fileImporter(isPresented: $showSubtitleImporter,
-                      allowedContentTypes: [.item]) { result in
-            importSubtitle(result)
-        }
-        .fileImporter(isPresented: $showDanmakuImporter,
-                      allowedContentTypes: [.item]) { result in
-            importDanmaku(result)
+        .fileImporter(isPresented: $showFileImporter,
+                      allowedContentTypes: [.item]) { importResult in
+            let kind = activeImportKind
+            activeImportKind = nil
+            switch kind {
+            case .subtitle: importSubtitle(importResult)
+            case .danmaku: importDanmaku(importResult)
+            case nil: break
+            }
         }
         .sheet(isPresented: $showTracks) { tracksSheet }
-        .sheet(isPresented: $showDanmakuSearch) { danmakuSearchSheet }
-        .sheet(isPresented: $showSubtitleSearch) { subtitleSearchSheet }
+        .sheet(isPresented: $showDanmakuSearch, onDismiss: flushQueuedImporter) { danmakuSearchSheet }
+        .sheet(isPresented: $showSubtitleSearch, onDismiss: flushQueuedImporter) { subtitleSearchSheet }
         .sheet(isPresented: $showCast) { castSheet }
     }
 
@@ -1177,8 +1193,10 @@ struct PlayerView: View {
 
     private func setSleepTimer(minutes: Int) {
         sleepTask?.cancel()
+        sleepTimerMinutes = minutes
         guard minutes > 0 else { showToast("定时关闭已取消"); return }
         let task = DispatchWorkItem { [self] in
+            sleepTimerMinutes = 0
             pauseCurrent()
             showToast("定时关闭：已暂停")
         }
@@ -1187,15 +1205,36 @@ struct PlayerView: View {
         showToast("\(minutes) 分钟后暂停")
     }
 
+    private func togglePictureInPicture() {
+        guard let pip = pipController else {
+            showToast("当前设备不支持画中画")
+            return
+        }
+        if pip.isPictureInPictureActive {
+            pip.stopPictureInPicture()
+        } else if pip.isPictureInPicturePossible {
+            pip.startPictureInPicture()
+        } else {
+            showToast("请等待视频出画后再开启画中画")
+        }
+    }
+
+    private func flushQueuedImporter() {
+        guard let queued = queuedImportKind else { return }
+        queuedImportKind = nil
+        activeImportKind = queued
+        showFileImporter = true
+    }
+
     private func markIntro() {
         skipMarks.introEnd = currentTime
-        SkipMarkStore.save(skipMarks, for: title)
+        SkipMarkStore.save(skipMarks, for: skipMarkKey)
         showToast("已设片头为 \(Self.formatTime(currentTime))")
     }
 
     private func markOutro() {
         skipMarks.outroStart = currentTime
-        SkipMarkStore.save(skipMarks, for: title)
+        SkipMarkStore.save(skipMarks, for: skipMarkKey)
         showToast("已设片尾为当前位置")
     }
 
@@ -1240,7 +1279,7 @@ struct PlayerView: View {
     private func playNextEpisode() {
         if let next = nextEpisode, lines.indices.contains(currentLineIndex) {
             selectEpisode(lines[currentLineIndex], next)
-        } else {
+        } else if lines.isEmpty {
             onNextEpisode?()
         }
     }
@@ -1316,7 +1355,7 @@ struct PlayerView: View {
                 subtitleOffset = 0
                 danmakuItems = []
                 danmakuOn = false
-                skipMarks = SkipMarkStore.marks(for: title)
+                skipMarks = SkipMarkStore.marks(for: skipMarkKey)
                 // 跳片头起播：新集直接从片头结束点 load，同集换线保留进度。
                 let startAt: Double
                 if !isSameEpisode && skipMarks.introEnd > 0 {
@@ -1471,10 +1510,11 @@ struct PlayerView: View {
     private var episodeDrawerOverlay: some View {
         GeometryReader { geo in
             let isLandscape = geo.size.width > geo.size.height
-            let drawerWidth = min(isLandscape ? max(geo.size.width * 0.26, 240) : 260,
-                                  280, max(geo.size.width - 64, 220))
+            let drawerWidth = isLandscape
+                ? min(max(geo.size.width * 0.34, 280), 340, max(geo.size.width - 64, 240))
+                : min(max(geo.size.width - 28, 280), 340)
             ZStack(alignment: .trailing) {
-                Color.black.opacity(showEpisodes ? 0.45 : 0)
+                Color.black.opacity(showEpisodes ? 0.55 : 0)
                     .ignoresSafeArea()
                     .onTapGesture { closeEpisodes() }
                     .allowsHitTesting(showEpisodes)
@@ -1522,29 +1562,48 @@ struct PlayerView: View {
             .padding(.top, 13)
             .padding(.bottom, 10)
 
-            // 线路 pill（横滑，只切换浏览线路，不动正在播放的线路）
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 7) {
-                    ForEach(Array(lines.enumerated()), id: \.offset) { index, line in
-                        Button {
-                            withMMAnimation(MMDesign.Motion.snappy) {
-                                drawerLineIndex = index
+            // 线路 pill（横滑，打开与切线时自动滚到当前选中线路）
+            ScrollViewReader { lineProxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 7) {
+                        ForEach(Array(lines.enumerated()), id: \.offset) { index, line in
+                            Button {
+                                withMMAnimation(MMDesign.Motion.snappy) {
+                                    drawerLineIndex = index
+                                }
+                            } label: {
+                                Text(line.name)
+                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .foregroundColor(index == drawerLineIndex
+                                                     ? .black : .white.opacity(0.85))
+                                    .padding(.horizontal, 11)
+                                    .frame(height: 30)
+                                    .background(index == drawerLineIndex
+                                                ? Color.white : Color.white.opacity(0.14))
+                                    .clipShape(Capsule())
                             }
-                        } label: {
-                            Text(line.name)
-                                .font(.system(size: 12.5, weight: .semibold))
-                                .foregroundColor(index == drawerLineIndex
-                                                 ? .black : .white.opacity(0.85))
-                                .padding(.horizontal, 11)
-                                .frame(height: 30)
-                                .background(index == drawerLineIndex
-                                            ? Color.white : Color.white.opacity(0.14))
-                                .clipShape(Capsule())
+                            .buttonStyle(.plain)
+                            .id(index)
                         }
-                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 14)
+                }
+                .onAppear {
+                    guard lines.indices.contains(drawerLineIndex) else { return }
+                    DispatchQueue.main.async { lineProxy.scrollTo(drawerLineIndex, anchor: .center) }
+                }
+                .onChange(of: showEpisodes) { open in
+                    guard open, lines.indices.contains(drawerLineIndex) else { return }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                        lineProxy.scrollTo(drawerLineIndex, anchor: .center)
                     }
                 }
-                .padding(.horizontal, 14)
+                .onChange(of: drawerLineIndex) { idx in
+                    guard lines.indices.contains(idx) else { return }
+                    withMMAnimation(MMDesign.Motion.snappy) {
+                        lineProxy.scrollTo(idx, anchor: .center)
+                    }
+                }
             }
             .padding(.bottom, 10)
 
@@ -1571,25 +1630,23 @@ struct PlayerView: View {
             if let line = drawerLine {
                 ScrollViewReader { proxy in
                     ScrollView(showsIndicators: false) {
-                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 52, maximum: 72),
-                                                      spacing: 6)],
-                                  spacing: 6) {
+                        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 3),
+                                  spacing: 8) {
                             ForEach(line.episodes) { episode in
                                 episodeCell(line: line, episode: episode)
                             }
                         }
-                        .padding(10)
+                        .padding(12)
                     }
                     .onAppear {
-                        // 打开时定位到当前集（仅浏览线路即播放线路时），
-                        // 略延迟避开滑入转场叠加抖动。
-                        guard drawerLineIndex == currentLineIndex,
-                              let current = line.episodes.first(
-                                where: { $0.title == currentEpisodeTitle })
-                        else { return }
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                            proxy.scrollTo(current.id, anchor: .center)
-                        }
+                        scrollDrawerToCurrent(proxy: proxy, line: line)
+                    }
+                    .onChange(of: showEpisodes) { open in
+                        guard open else { return }
+                        scrollDrawerToCurrent(proxy: proxy, line: line)
+                    }
+                    .onChange(of: drawerLineIndex) { _ in
+                        scrollDrawerToCurrent(proxy: proxy, line: line)
                     }
                 }
             } else {
@@ -1598,13 +1655,31 @@ struct PlayerView: View {
         }
         .frame(width: width)
         .frame(maxHeight: .infinity)
-        .mmPlayerGlass(radius: 22)
+        .background(
+            RoundedRectangle(cornerRadius: 22, style: .continuous)
+                .fill(Color(white: 0.09).opacity(0.95))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 22, style: .continuous)
+                .stroke(Color.white.opacity(0.16), lineWidth: 0.7)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .shadow(color: .black.opacity(0.45), radius: 22, x: -4, y: 0)
         .padding(.trailing, 10)
         .padding(.vertical, 10)
         // 手势隔离：面板内点按/滑动不穿透到下层控制层手势
         .contentShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
         .onTapGesture {}
         .simultaneousGesture(drawerDragGesture)
+    }
+
+    private func scrollDrawerToCurrent(proxy: ScrollViewProxy, line: PlayLine) {
+        guard drawerLineIndex == currentLineIndex,
+              let current = line.episodes.first(where: { $0.title == currentEpisodeTitle })
+        else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+            proxy.scrollTo(current.id, anchor: .center)
+        }
     }
 
     /// 剧集格：当前集白底黑字 + 播放图标；同集在其他线路时白描边；
@@ -1686,8 +1761,8 @@ struct PlayerView: View {
             showDanmakuSearch = false
             showToast(items.isEmpty ? "该集暂无弹幕" : "弹幕已加载 \(items.count) 条（\(hit.episodeTitle)）")
         } onImportFile: {
+            queuedImportKind = .danmaku
             showDanmakuSearch = false
-            showDanmakuImporter = true
         }
         .presentationDetents([.medium, .large])
     }
@@ -1700,8 +1775,8 @@ struct PlayerView: View {
             showSubtitleSearch = false
             showToast(cues.isEmpty ? "字幕解析失败" : "字幕已加载 \(cues.count) 条")
         } onImportFile: {
+            queuedImportKind = .subtitle
             showSubtitleSearch = false
-            showSubtitleImporter = true
         }
         .presentationDetents([.medium, .large])
     }
@@ -1738,9 +1813,11 @@ struct PlayerView: View {
                             if index > 0 { MMFormDivider() }
                             Button {
                                 Task {
-                                    await caster.cast(to: renderer, url: result.url,
-                                                      title: title, startAt: currentTime)
-                                    pauseCurrent()
+                                    let ok = await caster.cast(to: renderer, url: result.url,
+                                                               title: title, startAt: currentTime)
+                                    if ok {
+                                        pauseCurrent()
+                                    }
                                 }
                             } label: {
                                 HStack(spacing: 12) {
@@ -1798,67 +1875,91 @@ struct PlayerView: View {
     }
 }
 
-/// `AVPlayerViewController` 的 SwiftUI 包装：系统控件 + PiP + AirPlay。
-private struct PlayerControllerRepresentable: UIViewControllerRepresentable {
+/// 原生 `AVPlayerLayer` 容器视图：直接绑定真实 `AVPlayerLayer` 供
+/// `AVPictureInPictureController` 使用（此前用 `AVPlayerViewController`
+/// 查表层 `sublayers` 恒为 nil 导致画中画按钮彻底失灵）。
+private struct AVPlayerSurfaceRepresentable: UIViewRepresentable {
     let player: AVPlayer
     var aspect: PlayerAspectMode = .fit
     var onPiPController: ((AVPictureInPictureController?) -> Void)? = nil
     var onPictureInPictureChange: (Bool) -> Void
 
+    final class SurfaceView: UIView {
+        override class var layerClass: AnyClass { AVPlayerLayer.self }
+        var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
+    }
+
     func makeCoordinator() -> Coordinator {
         Coordinator(onPictureInPictureChange: onPictureInPictureChange)
     }
 
-    func makeUIViewController(context: Context) -> AVPlayerViewController {
-        let controller = AVPlayerViewController()
-        controller.player = player
-        controller.delegate = context.coordinator
-        controller.showsPlaybackControls = false // 自绘控制层 PlayerControlsOverlay
-        controller.allowsPictureInPicturePlayback = true
-        // 离开页面/切后台时自动进入画中画（iOS 14.2+）。
-        controller.canStartPictureInPictureAutomaticallyFromInline = true
-        controller.view.backgroundColor = .black
-        applyAspect(controller)
+    func makeUIView(context: Context) -> SurfaceView {
+        let view = SurfaceView()
+        view.backgroundColor = .black
+        view.playerLayer.player = player
+        applyAspect(view.playerLayer)
         if AVPictureInPictureController.isPictureInPictureSupported(),
-           let layer = controller.view.layer.sublayers?
-               .compactMap({ $0 as? AVPlayerLayer }).first {
-            onPiPController?(AVPictureInPictureController(playerLayer: layer))
+           let pip = AVPictureInPictureController(playerLayer: view.playerLayer) {
+            pip.delegate = context.coordinator
+            pip.canStartPictureInPictureAutomaticallyFromInline = true
+            context.coordinator.pipController = pip
+            DispatchQueue.main.async {
+                onPiPController?(pip)
+            }
+        } else {
+            DispatchQueue.main.async {
+                onPiPController?(nil)
+            }
         }
-        return controller
+        return view
     }
 
-    func updateUIViewController(_ controller: AVPlayerViewController, context: Context) {
+    func updateUIView(_ view: SurfaceView, context: Context) {
         context.coordinator.onPictureInPictureChange = onPictureInPictureChange
-        if controller.player !== player {
-            controller.player = player
+        if view.playerLayer.player !== player {
+            view.playerLayer.player = player
         }
-        applyAspect(controller)
+        applyAspect(view.playerLayer)
     }
 
-    private func applyAspect(_ controller: AVPlayerViewController) {
+    static func dismantleUIView(_ uiView: SurfaceView, coordinator: Coordinator) {
+        if coordinator.pipController?.isPictureInPictureActive != true {
+            coordinator.pipController?.delegate = nil
+            coordinator.pipController = nil
+        }
+    }
+
+    private func applyAspect(_ layer: AVPlayerLayer) {
         switch aspect {
         case .fit, .ratio16x9, .ratio4x3:
-            controller.videoGravity = .resizeAspect
+            layer.videoGravity = .resizeAspect
         case .fill:
-            controller.videoGravity = .resizeAspectFill
+            layer.videoGravity = .resizeAspectFill
         case .stretch:
-            controller.videoGravity = .resize
+            layer.videoGravity = .resize
         }
     }
 
-    final class Coordinator: NSObject, AVPlayerViewControllerDelegate {
+    final class Coordinator: NSObject, AVPictureInPictureControllerDelegate {
         var onPictureInPictureChange: (Bool) -> Void
+        var pipController: AVPictureInPictureController?
 
         init(onPictureInPictureChange: @escaping (Bool) -> Void) {
             self.onPictureInPictureChange = onPictureInPictureChange
         }
 
-        func playerViewControllerWillStartPictureInPicture(_ playerViewController: AVPlayerViewController) {
+        func pictureInPictureControllerWillStartPictureInPicture(_ controller: AVPictureInPictureController) {
             onPictureInPictureChange(true)
         }
 
-        func playerViewControllerDidStopPictureInPicture(_ playerViewController: AVPlayerViewController) {
+        func pictureInPictureControllerDidStopPictureInPicture(_ controller: AVPictureInPictureController) {
             onPictureInPictureChange(false)
+        }
+
+        func pictureInPictureController(_ controller: AVPictureInPictureController,
+                                        failedToStartPictureInPictureWithError error: Error) {
+            onPictureInPictureChange(false)
+            AppLogger.shared.log("PLAYER", "画中画启动失败: \(error.localizedDescription)")
         }
     }
 }

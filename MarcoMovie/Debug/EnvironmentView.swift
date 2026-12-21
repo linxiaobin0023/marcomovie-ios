@@ -26,6 +26,7 @@ struct EnvironmentView: View {
         }
         .navigationTitle("环境信息")
         .mmNavigationBar()
+        .mmHideTabBar()
         .toolbar {
             Button("刷新并记录") { refresh(logIt: true) }
         }

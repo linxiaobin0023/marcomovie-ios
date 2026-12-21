@@ -222,6 +222,31 @@ extension View {
         modifier(MMNavigationBarModifier())
     }
 
+    /// 二级 Push 页面隐藏底部 TabBar：iOS 26+ 走系统 `.toolbar(.hidden, for: .tabBar)`，
+    /// iOS 16–25 联动 RootView 自绘悬浮 dock（以 UUID 集合幂等计数，支持多层 push/pop）。
+    func mmHideTabBar() -> some View {
+        modifier(MMHideTabBarModifier())
+    }
+
+    /// 隐藏导航栏的全屏/深色头图页 UIKit 桥接：
+    /// - `lightStatusBar`: 浅色 App 模式下让深色海报/详情页顶部状态栏保持白字可读；
+    /// - `enableInteractivePop`: 隐藏导航栏后恢复系统左边缘右滑返回手势。
+    func mmNavigationChrome(lightStatusBar: Bool = false,
+                            enableInteractivePop: Bool = false) -> some View {
+        background(
+            MMNavigationChromeBridge(lightStatusBar: lightStatusBar,
+                                     enableInteractivePop: enableInteractivePop)
+                .frame(width: 0, height: 0)
+        )
+        .toolbarColorScheme(lightStatusBar ? .dark : nil, for: .navigationBar)
+    }
+
+    /// 将用户选择的浅色/深色/跟随系统同步到 UIWindow.overrideUserInterfaceStyle，
+    /// 避免外层 `.preferredColorScheme` 覆盖子页面（如纯黑详情页）的状态栏字色。
+    func mmWindowAppearance(_ modeRaw: String) -> some View {
+        background(MMWindowAppearanceBridge(modeRaw: modeRaw).frame(width: 0, height: 0))
+    }
+
     /// 页面底（统一 bgCanvas）。
     func mmPageBackground() -> some View { modifier(MMPageBackground()) }
 
@@ -231,6 +256,150 @@ extension View {
             .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
             .shadow(color: .black.opacity(0.07), radius: 20, x: 0, y: 10)
             .shadow(color: .black.opacity(0.04), radius: 4, x: 0, y: 2)
+    }
+}
+
+/// iOS 16–25 悬浮 dock 显隐协调器（UUID 集合防重复 onAppear 计数漂移）。
+@MainActor
+final class LegacyDockState: ObservableObject {
+    @Published private(set) var hiddenTokens: Set<UUID> = []
+    var isHidden: Bool { !hiddenTokens.isEmpty }
+    func hide(_ id: UUID) { hiddenTokens.insert(id) }
+    func show(_ id: UUID) { hiddenTokens.remove(id) }
+}
+
+private struct LegacyDockStateKey: EnvironmentKey {
+    static let defaultValue: LegacyDockState? = nil
+}
+
+private struct OpenHistoryActionKey: EnvironmentKey {
+    static let defaultValue: (() -> Void)? = nil
+}
+
+extension EnvironmentValues {
+    var legacyDockState: LegacyDockState? {
+        get { self[LegacyDockStateKey.self] }
+        set { self[LegacyDockStateKey.self] = newValue }
+    }
+
+    var mmOpenHistory: (() -> Void)? {
+        get { self[OpenHistoryActionKey.self] }
+        set { self[OpenHistoryActionKey.self] = newValue }
+    }
+}
+
+private struct MMHideTabBarModifier: ViewModifier {
+    @Environment(\.legacyDockState) private var dockState
+    @State private var token = UUID()
+
+    func body(content: Content) -> some View {
+        content
+            .toolbar(.hidden, for: .tabBar)
+            .onAppear {
+                if #unavailable(iOS 26.0) {
+                    dockState?.hide(token)
+                }
+            }
+            .onDisappear {
+                if #unavailable(iOS 26.0) {
+                    dockState?.show(token)
+                }
+            }
+    }
+}
+
+private struct MMNavigationChromeBridge: UIViewControllerRepresentable {
+    let lightStatusBar: Bool
+    let enableInteractivePop: Bool
+
+    final class Controller: UIViewController {
+        var lightStatusBar = false
+        var enableInteractivePop = false
+        private weak var trackedNav: UINavigationController?
+
+        override func viewWillAppear(_ animated: Bool) {
+            super.viewWillAppear(animated)
+            apply()
+        }
+
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            apply()
+        }
+
+        override func viewWillDisappear(_ animated: Bool) {
+            super.viewWillDisappear(animated)
+            if lightStatusBar, let nav = trackedNav ?? navigationController {
+                nav.navigationBar.barStyle = .default
+                nav.setNeedsStatusBarAppearanceUpdate()
+            }
+        }
+
+        func apply() {
+            guard let nav = navigationController else { return }
+            trackedNav = nav
+            if enableInteractivePop {
+                nav.interactivePopGestureRecognizer?.isEnabled = true
+                nav.interactivePopGestureRecognizer?.delegate = nil
+            }
+            let targetStyle: UIBarStyle = lightStatusBar ? .black : .default
+            if nav.navigationBar.barStyle != targetStyle {
+                nav.navigationBar.barStyle = targetStyle
+                nav.setNeedsStatusBarAppearanceUpdate()
+            }
+        }
+    }
+
+    func makeUIViewController(context: Context) -> Controller {
+        let vc = Controller()
+        vc.lightStatusBar = lightStatusBar
+        vc.enableInteractivePop = enableInteractivePop
+        return vc
+    }
+
+    func updateUIViewController(_ uiViewController: Controller, context: Context) {
+        uiViewController.lightStatusBar = lightStatusBar
+        uiViewController.enableInteractivePop = enableInteractivePop
+        uiViewController.apply()
+    }
+}
+
+private struct MMWindowAppearanceBridge: UIViewRepresentable {
+    let modeRaw: String
+
+    func makeUIView(context: Context) -> AppearanceProbeView {
+        let view = AppearanceProbeView()
+        view.modeRaw = modeRaw
+        return view
+    }
+
+    func updateUIView(_ view: AppearanceProbeView, context: Context) {
+        view.modeRaw = modeRaw
+        view.apply()
+    }
+
+    final class AppearanceProbeView: UIView {
+        var modeRaw: String = "system"
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            apply()
+        }
+
+        func apply() {
+            let style: UIUserInterfaceStyle
+            switch MMAppearanceMode(rawValue: modeRaw) ?? .system {
+            case .system: style = .unspecified
+            case .light: style = .light
+            case .dark: style = .dark
+            }
+            window?.overrideUserInterfaceStyle = style
+            for scene in UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }) {
+                for win in scene.windows where win.overrideUserInterfaceStyle != style {
+                    win.overrideUserInterfaceStyle = style
+                }
+            }
+        }
     }
 }
 

@@ -24,5 +24,6 @@ struct DebugHomeView: View {
         }
         .navigationTitle("调试")
         .mmNavigationBar()
+        .mmHideTabBar()
     }
 }

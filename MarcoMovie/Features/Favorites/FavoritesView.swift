@@ -3,12 +3,22 @@ import SwiftUI
 /// 收藏页：收藏与观看历史两个分段，支持滑动删除；点条目进详情（源已删则仅展示）。
 struct FavoritesView: View {
     var initialSegment = 0 // 截图验证直达历史分段用
+    private var externalSegment: Binding<Int>?
     @EnvironmentObject private var store: AppStore
-    @State private var segment: Int
+    @State private var localSegment: Int
     @State private var showClearHistoryConfirm = false
-    init(initialSegment: Int = 0) {
+    init(initialSegment: Int = 0, externalSegment: Binding<Int>? = nil) {
         self.initialSegment = initialSegment
-        _segment = State(initialValue: initialSegment)
+        self.externalSegment = externalSegment
+        _localSegment = State(initialValue: externalSegment?.wrappedValue ?? initialSegment)
+    }
+
+    private var segment: Int {
+        externalSegment?.wrappedValue ?? localSegment
+    }
+
+    private var segmentBinding: Binding<Int> {
+        externalSegment ?? $localSegment
     }
 
     var body: some View {
@@ -21,7 +31,7 @@ struct FavoritesView: View {
                             .foregroundColor(MMDesign.danger)
                     }
                 }
-                MMSegmented(options: [(0, "收藏"), (1, "历史")], selection: $segment)
+                MMSegmented(options: [(0, "收藏"), (1, "历史")], selection: segmentBinding)
                     .padding(.horizontal, MMDesign.Space.page)
                     .padding(.top, 8)
                     .padding(.bottom, 12)

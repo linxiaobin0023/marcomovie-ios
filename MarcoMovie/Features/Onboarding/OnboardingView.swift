@@ -15,6 +15,7 @@ struct OnboardingView: View {
     @State private var isImportingClipboard = false
     @State private var errorMessage: String? = nil
     @State private var noticeMessage: String? = nil
+    @State private var pendingFinishAfterNotice = false
 
     var body: some View {
         ScrollView {
@@ -79,6 +80,22 @@ struct OnboardingView: View {
             .padding(.horizontal, MMDesign.Space.page)
         }
         .mmPageBackground()
+        .overlay {
+            if isImportingClipboard {
+                ZStack {
+                    Color.black.opacity(0.32).ignoresSafeArea()
+                    VStack(spacing: 12) {
+                        ProgressView().tint(.white).scaleEffect(1.2)
+                        Text("正在导入订阅配置…")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundColor(.white)
+                    }
+                    .padding(.horizontal, 24)
+                    .padding(.vertical, 18)
+                    .mmPlayerGlass(radius: 18)
+                }
+            }
+        }
         .onAppear {
             // 延后到首帧渲染后再读系统剪贴板，避免冷启动首帧阻塞在 UIPasteboard IPC。
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
@@ -103,7 +120,13 @@ struct OnboardingView: View {
             Button("好", role: .cancel) { errorMessage = nil }
         } message: { Text(errorMessage ?? "") }
         .alert("完成", isPresented: noticeBinding) {
-            Button("好", role: .cancel) { noticeMessage = nil }
+            Button("好", role: .cancel) {
+                noticeMessage = nil
+                if pendingFinishAfterNotice {
+                    pendingFinishAfterNotice = false
+                    finish()
+                }
+            }
         } message: { Text(noticeMessage ?? "") }
     }
 
@@ -207,8 +230,12 @@ struct OnboardingView: View {
         defer { isImportingClipboard = false }
         do {
             let result = try await SubscriptionImportHelper.importURL(urlString, store: store)
-            noticeMessage = "导入成功，共 \(result.siteCount) 个源。" + result.noticeSuffix
-            finish()
+            if !result.noticeSuffix.isEmpty {
+                pendingFinishAfterNotice = true
+                noticeMessage = "导入成功，共 \(result.siteCount) 个源。" + result.noticeSuffix
+            } else {
+                finish()
+            }
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -229,8 +256,12 @@ struct OnboardingView: View {
                 }
                 let result = try SubscriptionImportHelper.importText(
                     text, name: url.deletingPathExtension().lastPathComponent, store: store)
-                noticeMessage = "导入成功，共 \(result.siteCount) 个源。" + result.noticeSuffix
-                finish()
+                if !result.noticeSuffix.isEmpty {
+                    pendingFinishAfterNotice = true
+                    noticeMessage = "导入成功，共 \(result.siteCount) 个源。" + result.noticeSuffix
+                } else {
+                    finish()
+                }
             } catch {
                 errorMessage = error.localizedDescription
             }
@@ -268,6 +299,7 @@ enum SubscriptionImportHelper {
             updatedAt: Date(),
             createdAt: existing?.createdAt ?? Date())
         store.applySubscription(record, parsed: parsed)
+        CspEngine.prewarm(sources: parsed.sites)
         return SubscriptionImportResult(siteCount: parsed.sites.count,
                                         noticeSuffix: parsed.noticeSuffix)
     }
@@ -284,6 +316,7 @@ enum SubscriptionImportHelper {
             siteCount: parsed.sites.count,
             updatedAt: Date(), createdAt: Date())
         store.applySubscription(record, parsed: parsed)
+        CspEngine.prewarm(sources: parsed.sites)
         return SubscriptionImportResult(siteCount: parsed.sites.count,
                                         noticeSuffix: parsed.noticeSuffix)
     }

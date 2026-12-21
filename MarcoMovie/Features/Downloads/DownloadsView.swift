@@ -10,6 +10,8 @@ struct DownloadsView: View {
     @State private var showAddSheet = false
     @State private var newTitle = ""
     @State private var newURL = ""
+    @State private var addError: String? = nil
+    @State private var noticeMessage: String? = nil
     @State private var presentation: LocalPresentation? = nil
 
     private struct LocalPresentation: Identifiable {
@@ -43,7 +45,8 @@ struct DownloadsView: View {
                             phaseNotes
                                 .padding(.horizontal, MMDesign.Space.page)
                         }
-                        .padding(.vertical, Theme.spacingL)
+                        .padding(.top, Theme.spacingL)
+                        .padding(.bottom, 120)
                     }
                 } else {
                     ScrollView {
@@ -71,10 +74,37 @@ struct DownloadsView: View {
             .sheet(isPresented: $showAddSheet) {
                 addSheet
             }
+            .alert("提示", isPresented: Binding(
+                get: { noticeMessage != nil },
+                set: { if !$0 { noticeMessage = nil } })) {
+                Button("好", role: .cancel) { noticeMessage = nil }
+            } message: {
+                Text(noticeMessage ?? "")
+            }
             .fullScreenCover(item: $presentation) { presentation in
                 PlayerView(title: presentation.title, result: presentation.result)
             }
         }
+    }
+
+    private var trimmedNewURL: String {
+        newURL.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func isValidDirectURL(_ text: String) -> Bool {
+        guard let url = URL(string: text),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = url.host, !host.isEmpty else { return false }
+        return true
+    }
+
+    private var canSubmitNewDownload: Bool {
+        let trimmed = trimmedNewURL
+        if addKind == 1 || TorrentMagnet.isMagnet(trimmed) {
+            return TorrentManager.isEngineAvailable && TorrentMagnet.parse(trimmed) != nil
+        }
+        return isValidDirectURL(trimmed)
     }
 
     private var addSheet: some View {
@@ -92,31 +122,59 @@ struct DownloadsView: View {
                         .font(.system(size: 13))
                         .foregroundColor(MMDesign.danger)
                 }
+                if let addError {
+                    Text(addError)
+                        .font(.system(size: 13))
+                        .foregroundColor(MMDesign.danger)
+                }
             }
+            .onChange(of: newURL) { _ in addError = nil }
+            .onChange(of: addKind) { _ in addError = nil }
             .navigationTitle("添加下载")
             .mmNavigationBar()
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { showAddSheet = false }
+                    Button("取消") {
+                        addError = nil
+                        showAddSheet = false
+                    }
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("开始下载") {
-                        if addKind == 1 || TorrentMagnet.isMagnet(newURL) {
-                            torrents.enqueueMagnet(
-                                newURL, title: newTitle.isEmpty ? nil : newTitle)
+                        let cleanedURL = trimmedNewURL
+                        let cleanedTitle = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let created: DownloadRecord?
+                        if addKind == 1 || TorrentMagnet.isMagnet(cleanedURL) {
+                            guard TorrentManager.isEngineAvailable else {
+                                addError = "BT 引擎未编入此构建，磁力下载不可用。"
+                                return
+                            }
+                            created = torrents.enqueueMagnet(
+                                cleanedURL, title: cleanedTitle.isEmpty ? nil : cleanedTitle)
+                            if created == nil {
+                                addError = "磁力链接无效，请确认包含有效的 btih 哈希。"
+                                return
+                            }
                         } else {
-                            let title = newTitle.isEmpty
-                                ? (URL(string: newURL)?.lastPathComponent ?? "未命名")
-                                : newTitle
-                            manager.enqueue(title: title, url: newURL)
+                            if DownloadManager.isM3U8(url: cleanedURL) {
+                                addError = "m3u8 切片流暂不支持单文件下载。"
+                                return
+                            }
+                            let urlName = URL(string: cleanedURL)?.lastPathComponent ?? ""
+                            let fallbackTitle = (urlName.isEmpty || urlName == "/") ? "未命名" : urlName
+                            let title = cleanedTitle.isEmpty ? fallbackTitle : cleanedTitle
+                            created = manager.enqueue(title: title, url: cleanedURL)
+                            if created == nil {
+                                addError = "无法创建下载任务，请检查直链地址是否有效。"
+                                return
+                            }
                         }
                         newTitle = ""
                         newURL = ""
+                        addError = nil
                         showAddSheet = false
                     }
-                    .disabled(addKind == 1
-                        ? TorrentMagnet.parse(newURL) == nil
-                        : URL(string: newURL) == nil)
+                    .disabled(!canSubmitNewDownload)
                 }
             }
         }
@@ -191,22 +249,31 @@ struct DownloadsView: View {
         switch record.state {
         case "downloading", "pending":
             if record.isTorrent {
+                let streamURL = torrents.streamingURL(for: record)
                 Button {
-                    if let url = torrents.streamingURL(for: record) {
+                    if let url = streamURL {
                         presentation = LocalPresentation(
                             title: record.title,
                             result: PlayResult(url: url.absoluteString))
+                    } else {
+                        noticeMessage = "正在获取 BT 元数据，获取到视频文件后即可边下边播。"
                     }
                 } label: {
                     Image(systemName: "play.circle.fill")
-                        .foregroundColor(Theme.accent)
+                        .font(.system(size: 20))
+                        .foregroundColor(streamURL != nil ? Theme.accent : MMDesign.textTertiary)
+                        .frame(width: 34, height: 34)
+                        .contentShape(Rectangle())
                 }
-                .accessibilityLabel("边下边播")
+                .accessibilityLabel(streamURL != nil ? "边下边播" : "等待元数据")
             }
             Button {
                 manager.pause(record)
             } label: {
                 Image(systemName: "pause.circle")
+                    .font(.system(size: 20))
+                    .frame(width: 34, height: 34)
+                    .contentShape(Rectangle())
             }
             .accessibilityLabel("暂停")
         case "paused", "failed":
@@ -214,6 +281,9 @@ struct DownloadsView: View {
                 manager.resume(record)
             } label: {
                 Image(systemName: "play.circle")
+                    .font(.system(size: 20))
+                    .frame(width: 34, height: 34)
+                    .contentShape(Rectangle())
             }
             .accessibilityLabel("继续")
         case "completed":
@@ -224,7 +294,10 @@ struct DownloadsView: View {
                         result: PlayResult(url: fileURL.absoluteString))
                 } label: {
                     Image(systemName: "play.circle.fill")
+                        .font(.system(size: 20))
                         .foregroundColor(Theme.accent)
+                        .frame(width: 34, height: 34)
+                        .contentShape(Rectangle())
                 }
                 .accessibilityLabel("播放")
             }

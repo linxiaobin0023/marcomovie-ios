@@ -348,6 +348,7 @@ struct LogView: View {
         }
         .navigationTitle("日志")
         .mmNavigationBar()
+        .mmHideTabBar()
         .mmPageBackground()
         .onAppear { logger.beginLiveUpdates() }
         .onDisappear { logger.endLiveUpdates() }

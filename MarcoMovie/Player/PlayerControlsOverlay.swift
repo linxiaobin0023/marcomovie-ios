@@ -42,6 +42,7 @@ struct PlayerControlsOverlay: View {
     var onOpenSubtitle: (() -> Void)? = nil
     var onOpenTracks: (() -> Void)? = nil
     var onSleepTimer: ((Int) -> Void)? = nil   // 分钟，0=关闭
+    var sleepTimerMinutes: Int = 0
     var onMarkIntro: (() -> Void)? = nil
     var onMarkOutro: (() -> Void)? = nil
     var onPictureInPicture: (() -> Void)? = nil
@@ -50,6 +51,8 @@ struct PlayerControlsOverlay: View {
     var onSearchDanmaku: (() -> Void)? = nil  // 在线弹幕搜索
     var onSearchSubtitle: (() -> Void)? = nil // 在线字幕搜索
     var hasError: Bool = false
+    /// 外部选集抽屉打开时临时隐藏主控制层，避免顶/底栏露出在抽屉背后打架。
+    var suppressChrome: Bool = false
 
     @State private var controlsVisible = true
     @State private var locked = false
@@ -73,6 +76,7 @@ struct PlayerControlsOverlay: View {
     /// @State 存储是引用语义，闭包读它拿到的是最新值。
     @State private var latestIsPlaying = false
     @State private var longPressBoosting = false
+    @GestureState private var isLongPressHolding = false
     @State private var rateBeforeBoost: Float = 1.0
     @State private var showMorePanel = false
     @State private var dragStart: (location: CGPoint, time: Double, brightness: CGFloat, volume: Float)?
@@ -112,7 +116,9 @@ struct PlayerControlsOverlay: View {
                     .allowsHitTesting(false)
                 }
 
-                if locked {
+                if suppressChrome {
+                    EmptyView()
+                } else if locked {
                     VStack {
                         Spacer()
                         HStack {
@@ -143,6 +149,16 @@ struct PlayerControlsOverlay: View {
         // 切集/出错时旧目标作废，避免新集进度被钉在旧目标上
         .onChange(of: title) { _ in clearPendingSeek() }
         .onChange(of: hasError) { _ in clearPendingSeek() }
+        .onChange(of: isLongPressHolding) { holding in
+            if holding {
+                beginLongPressBoost()
+            } else {
+                endLongPressBoost()
+            }
+        }
+        .onDisappear {
+            endLongPressBoost()
+        }
         // scheduleHide 闭包捕获调度时刻的 isPlaying：起播后须重新调度，
         // 否则直达全屏控制层永不自动隐藏。
         .onChange(of: isPlaying) { playing in
@@ -382,16 +398,19 @@ struct PlayerControlsOverlay: View {
                             panelRow("waveform", "音轨 / 字幕轨") { onOpenTracks?() }
                         }
                         panelSection("定时关闭") {
-                            HStack(spacing: 8) {
-                                ForEach([0, 15, 30, 45, 60, 90], id: \.self) { minutes in
-                                    Button(minutes == 0 ? "关" : "\(minutes)分") {
-                                        onSleepTimer?(minutes)
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 8) {
+                                    ForEach([0, 15, 30, 45, 60, 90], id: \.self) { minutes in
+                                        let selected = sleepTimerMinutes == minutes
+                                        Button(minutes == 0 ? "关" : "\(minutes)分") {
+                                            onSleepTimer?(minutes)
+                                        }
+                                        .font(.system(size: 13, weight: selected ? .semibold : .medium))
+                                        .foregroundColor(selected ? .black : .white)
+                                        .padding(.horizontal, 12).frame(height: 32)
+                                        .background(selected ? Color.white : Color.white.opacity(0.14))
+                                        .clipShape(Capsule())
                                     }
-                                    .font(.system(size: 13, weight: .medium))
-                                    .foregroundColor(.white)
-                                    .padding(.horizontal, 11).frame(height: 32)
-                                    .background(Color.white.opacity(0.14))
-                                    .clipShape(Capsule())
                                 }
                             }
                         }
@@ -615,20 +634,30 @@ struct PlayerControlsOverlay: View {
 
     private var longPressGesture: some Gesture {
         LongPressGesture(minimumDuration: 0.45)
-            .onEnded { _ in
-                guard !locked, !longPressBoosting else { return }
-                longPressBoosting = true
-                rateBeforeBoost = rate
-                onSetRate(2.0)
-                showHUD(icon: "forward.fill", text: "2.0x 倍速中", sticky: true)
-            }
             .sequenced(before: DragGesture(minimumDistance: 0))
-            .onEnded { _ in
-                guard longPressBoosting else { return }
-                longPressBoosting = false
-                onSetRate(rateBeforeBoost)
-                hideHUD()
+            .updating($isLongPressHolding) { value, state, _ in
+                if case .second(true, _) = value {
+                    state = true
+                }
             }
+            .onEnded { _ in
+                endLongPressBoost()
+            }
+    }
+
+    private func beginLongPressBoost() {
+        guard !locked, !showMorePanel, !suppressChrome, !longPressBoosting else { return }
+        longPressBoosting = true
+        rateBeforeBoost = rate
+        onSetRate(2.0)
+        showHUD(icon: "forward.fill", text: "2.0x 倍速中", sticky: true)
+    }
+
+    private func endLongPressBoost() {
+        guard longPressBoosting else { return }
+        longPressBoosting = false
+        onSetRate(rateBeforeBoost)
+        hideHUD()
     }
 
     // MARK: - 辅助

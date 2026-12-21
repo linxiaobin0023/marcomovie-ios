@@ -67,13 +67,23 @@ final class DownloadManager: NSObject, ObservableObject {
         return dir
     }
 
-    /// 下载目录内安全文件 URL：只取末段并校验标准化路径仍在
-    /// 下载目录内，防 fileName="../../store.json" 路径穿越删除。
+    /// 下载目录内安全文件 URL：支持多文件 BT 种子的相对子目录（如 `Movie/Movie.mkv`），
+    /// 逐段拒绝 `.` / `..` / 空段与绝对路径前缀，并校验标准化路径严格落在下载目录内。
     static func safeDownloadFileURL(fileName: String) -> URL? {
-        let safe = (fileName as NSString).lastPathComponent
-        guard !safe.isEmpty, safe != ".", safe != ".." else { return nil }
+        let normalized = fileName
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "\\", with: "/")
+        guard !normalized.isEmpty, !normalized.hasPrefix("/") else { return nil }
+        let components = normalized.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        guard !components.isEmpty,
+              components.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." })
+        else { return nil }
         let dir = downloadsDirectory.standardizedFileURL
-        let url = dir.appendingPathComponent(safe).standardizedFileURL
+        var url = dir
+        for segment in components {
+            url.appendPathComponent(segment, isDirectory: false)
+        }
+        url = url.standardizedFileURL
         guard url.path.hasPrefix(dir.path + "/") else { return nil }
         return url
     }

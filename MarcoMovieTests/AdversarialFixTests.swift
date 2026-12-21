@@ -108,11 +108,12 @@ final class AdversarialFixTests: XCTestCase {
     // MARK: - 下载路径净化 / m3u8 假成功
 
     func testDownloadSafePathAndM3U8() {
-        let url = DownloadManager.safeDownloadFileURL(
-            fileName: "../../store.json")
-        XCTAssertEqual(url?.lastPathComponent, "store.json")
-        XCTAssertTrue(url?.path.contains("/Downloads/") ?? false)
+        // 路径穿越直接拒绝，合法相对子目录（多文件 BT 种子）保留层级且严格落在 Downloads 内。
+        XCTAssertNil(DownloadManager.safeDownloadFileURL(fileName: "../../store.json"))
         XCTAssertNil(DownloadManager.safeDownloadFileURL(fileName: ".."))
+        let nested = DownloadManager.safeDownloadFileURL(fileName: "Movie/Movie.mkv")
+        XCTAssertEqual(nested?.lastPathComponent, "Movie.mkv")
+        XCTAssertTrue(nested?.path.hasSuffix("/Downloads/Movie/Movie.mkv") ?? false)
         XCTAssertTrue(DownloadManager.isM3U8(
             url: "https://example.com/live/index.m3u8?token=x"))
         XCTAssertTrue(DownloadManager.isM3U8(
@@ -402,6 +403,46 @@ final class AdversarialFixTests: XCTestCase {
             result: PlayResult(url: "http://127.0.0.1:\(server.port)/bad.mp4", headers: [:], format: "mp4"),
             timeout: 2.0)
         XCTAssertEqual(bad, .failed(statusCode: 502))
+    }
+
+    // MARK: - 多文件 BT 下载子目录路径安全校验 + 旧版悬浮 dock 幂等计数
+
+    func testSafeDownloadFileURLPreservesSubdirectoriesAndBlocksTraversal() {
+        let single = DownloadManager.safeDownloadFileURL(fileName: "movie.mp4")
+        XCTAssertNotNil(single)
+        XCTAssertTrue(single?.path.hasSuffix("/Downloads/movie.mp4") == true)
+
+        // 多文件 BT 种子带子目录必须保留相对层级（否则完成后找不到本地文件）。
+        let nested = DownloadManager.safeDownloadFileURL(fileName: "MovieFolder/CD1/Movie.mkv")
+        XCTAssertNotNil(nested)
+        XCTAssertTrue(nested?.path.hasSuffix("/Downloads/MovieFolder/CD1/Movie.mkv") == true)
+
+        // 路径穿越、空段、绝对路径必须一律拒绝。
+        XCTAssertNil(DownloadManager.safeDownloadFileURL(fileName: "../../store.json"))
+        XCTAssertNil(DownloadManager.safeDownloadFileURL(fileName: "Movie/../../store.json"))
+        XCTAssertNil(DownloadManager.safeDownloadFileURL(fileName: "/etc/passwd"))
+        XCTAssertNil(DownloadManager.safeDownloadFileURL(fileName: "Movie//a.mp4"))
+        XCTAssertNil(DownloadManager.safeDownloadFileURL(fileName: "."))
+        XCTAssertNil(DownloadManager.safeDownloadFileURL(fileName: ""))
+    }
+
+    @MainActor
+    func testLegacyDockStateIdempotentHideShow() {
+        let dock = LegacyDockState()
+        XCTAssertFalse(dock.isHidden)
+
+        let pageA = UUID()
+        let pageB = UUID()
+        dock.hide(pageA)
+        dock.hide(pageA) // 重复 onAppear 不漂移
+        XCTAssertTrue(dock.isHidden)
+
+        dock.hide(pageB) // 二级页再推三级页
+        dock.show(pageA) // 上一级 onDisappear 不误恢复底栏
+        XCTAssertTrue(dock.isHidden)
+
+        dock.show(pageB) // 退回根页恢复显示
+        XCTAssertFalse(dock.isHidden)
     }
 }
 

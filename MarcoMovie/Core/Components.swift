@@ -277,6 +277,7 @@ struct PosterView: View {
                             .resizable()
                             .scaledToFill()
                     }
+                    .clipped()
             } else if loadFailed || url == nil {
                 placeholder
             } else {
@@ -286,14 +287,15 @@ struct PosterView: View {
         // 透明海报透底：图层下垫 bgSubtle，透明边/半透明图不露页面底色黑框。
         .background(MMDesign.bgSubtle)
         .task(id: url?.absoluteString) { await load() }
-        .aspectRatio(fillFrame ? nil : Theme.posterAspectRatio, contentMode: .fit)
-        .frame(maxWidth: fillFrame ? .infinity : nil, maxHeight: fillFrame ? .infinity : nil)
+        .modifier(PosterAspectModifier(fillFrame: fillFrame))
         .clipped()
         .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
-        .overlay(
-            RoundedRectangle(cornerRadius: cornerRadius)
-                .stroke(MMDesign.hairline, lineWidth: 0.5)
-        )
+        .overlay {
+            if cornerRadius > 0 {
+                RoundedRectangle(cornerRadius: cornerRadius)
+                    .stroke(MMDesign.hairline, lineWidth: 0.5)
+            }
+        }
     }
 
     private func load() async {
@@ -330,6 +332,18 @@ struct PosterView: View {
             Image(systemName: "film")
                 .font(.system(size: 26, weight: .light))
                 .foregroundColor(MMDesign.textTertiary)
+        }
+    }
+}
+
+/// 填充容器模式绝不挂 `.aspectRatio(nil, contentMode: .fit)`（SwiftUI 会按子图固有比例 fit 留白边）。
+private struct PosterAspectModifier: ViewModifier {
+    let fillFrame: Bool
+    func body(content: Content) -> some View {
+        if fillFrame {
+            content.frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            content.aspectRatio(Theme.posterAspectRatio, contentMode: .fit)
         }
     }
 }
@@ -545,6 +559,7 @@ struct LoadingView: View {
 struct SectionHeader: View {
     let title: String
     var subtitle: String? = nil
+    var action: (() -> Void)? = nil
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -554,9 +569,25 @@ struct SectionHeader: View {
                 .foregroundColor(Theme.primaryText)
             Spacer()
             if let subtitle = subtitle, !subtitle.isEmpty {
-                Text(subtitle)
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundColor(Theme.tertiaryText)
+                if let action {
+                    Button(action: action) {
+                        HStack(spacing: 3) {
+                            Text(subtitle)
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 11, weight: .semibold))
+                        }
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(Theme.tertiaryText)
+                        .padding(.vertical, 4)
+                        .padding(.leading, 8)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(MMPressStyle(scale: 0.96))
+                } else {
+                    Text(subtitle)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(Theme.tertiaryText)
+                }
             }
         }
         .padding(.horizontal, MMDesign.Space.page)
