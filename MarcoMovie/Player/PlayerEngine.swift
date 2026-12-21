@@ -113,6 +113,7 @@ final class PlaybackTimeline: ObservableObject {
 final class PlayerSession: ObservableObject {
     let avEngine = AVPlayerEngine()
     let mpvEngine = MPVPlayerEngine()
+    let fsEngine = FSPlayerEngine()
 
     /// 当前已加载的播放结果与引擎，用于小窗→全屏判断零重载接管。
     /// 会话是「当前在播什么、用什么引擎」的唯一真相：手动/自动切引擎
@@ -132,21 +133,30 @@ final class PlayerSession: ObservableObject {
     func pauseAll() {
         avEngine.pause()
         mpvEngine.pause()
+        fsEngine.pause()
     }
 
-    /// 彻底停止双引擎拉流并清空会话记录（关闭小窗/离页/切集/超时用）。
+    /// 彻底停止全部引擎拉流并清空会话记录（关闭小窗/离页/切集/超时用）。
     func stopAll() {
         avEngine.stop()
         mpvEngine.stop()
+        fsEngine.stop()
         activeURL = nil
         activeKind = nil
     }
 
-    /// 停止非活动引擎，杜绝双引擎并发抢占限速带宽。
+    /// 停止非活动引擎，杜绝多引擎并发抢占限速带宽。
     func stopInactive(keeping kind: PlayerEngineKind) {
         switch kind {
-        case .avPlayer: mpvEngine.stop()
-        case .mpv: avEngine.stop()
+        case .avPlayer:
+            mpvEngine.stop()
+            fsEngine.stop()
+        case .mpv:
+            avEngine.stop()
+            fsEngine.stop()
+        case .fsPlayer:
+            avEngine.stop()
+            mpvEngine.stop()
         }
     }
 }

@@ -415,7 +415,9 @@ struct AppSettings: Codable, Equatable {
     var updateFeedURL: String = ""
     /// 优先使用 MPV 播放器（关闭则 MP4/HLS 优先系统 AVPlayer 硬解秒播，不兼容格式自动切 MPV）。
     var preferMPVPlayer: Bool = false
-    /// mpv 启用 VideoToolbox 硬件解码（默认开启；个别片源绿屏/花屏时可关闭回退软解）。
+    /// 优先使用 FSPlayer 播放器（实验验证分支：FFmpeg 8.1.2 + Metal 零拷贝 + VT 硬解 + 原生 PiP）。
+    var preferFSPlayer: Bool = false
+    /// mpv / FSPlayer 启用 VideoToolbox 硬件解码（默认开启；个别片源绿屏/花屏时可关闭回退软解）。
     var mpvHardwareDecode: Bool = true
     /// WebDAV 同步（坚果云等）：地址/账号/应用密码，空 = 未配置。
     var webdavURL: String = ""
@@ -478,10 +480,12 @@ struct AppSettings: Codable, Equatable {
     init(keepAliveEnabled: Bool = false,
          updateFeedURL: String = "",
          preferMPVPlayer: Bool = false,
+         preferFSPlayer: Bool = false,
          mpvHardwareDecode: Bool = true) {
         self.keepAliveEnabled = keepAliveEnabled
         self.updateFeedURL = updateFeedURL
         self.preferMPVPlayer = preferMPVPlayer
+        self.preferFSPlayer = preferFSPlayer
         self.mpvHardwareDecode = mpvHardwareDecode
     }
 
@@ -494,6 +498,7 @@ struct AppSettings: Codable, Equatable {
         lhs.keepAliveEnabled == rhs.keepAliveEnabled
             && lhs.updateFeedURL == rhs.updateFeedURL
             && lhs.preferMPVPlayer == rhs.preferMPVPlayer
+            && lhs.preferFSPlayer == rhs.preferFSPlayer
             && lhs.mpvHardwareDecode == rhs.mpvHardwareDecode
             && lhs.webdavURL == rhs.webdavURL
             && lhs.webdavUsername == rhs.webdavUsername
@@ -513,7 +518,7 @@ struct AppSettings: Codable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case keepAliveEnabled, updateFeedURL, preferMPVPlayer, mpvHardwareDecode, webdavURL, webdavUsername, webdavPassword, tmdbAPIKey, hasCompletedOnboarding, dandanplayAppId, dandanplayAppSecret, assrtToken, openSubtitlesApiKey, openSubtitlesUsername, openSubtitlesPassword, aiBaseURL, aiAPIKey, aiModel, appearanceMode
+        case keepAliveEnabled, updateFeedURL, preferMPVPlayer, preferFSPlayer, mpvHardwareDecode, webdavURL, webdavUsername, webdavPassword, tmdbAPIKey, hasCompletedOnboarding, dandanplayAppId, dandanplayAppSecret, assrtToken, openSubtitlesApiKey, openSubtitlesUsername, openSubtitlesPassword, aiBaseURL, aiAPIKey, aiModel, appearanceMode
     }
 
     init(from decoder: Decoder) throws {
@@ -521,6 +526,7 @@ struct AppSettings: Codable, Equatable {
         keepAliveEnabled = try container.decodeIfPresent(Bool.self, forKey: .keepAliveEnabled) ?? false
         updateFeedURL = try container.decodeIfPresent(String.self, forKey: .updateFeedURL) ?? ""
         preferMPVPlayer = try container.decodeIfPresent(Bool.self, forKey: .preferMPVPlayer) ?? false
+        preferFSPlayer = try container.decodeIfPresent(Bool.self, forKey: .preferFSPlayer) ?? false
         mpvHardwareDecode = try container.decodeIfPresent(Bool.self, forKey: .mpvHardwareDecode) ?? true
         webdavURL = try container.decodeIfPresent(String.self, forKey: .webdavURL) ?? ""
         webdavUsername = try container.decodeIfPresent(String.self, forKey: .webdavUsername) ?? ""
@@ -546,6 +552,7 @@ struct AppSettings: Codable, Equatable {
         try container.encode(keepAliveEnabled, forKey: .keepAliveEnabled)
         try container.encode(updateFeedURL, forKey: .updateFeedURL)
         try container.encode(preferMPVPlayer, forKey: .preferMPVPlayer)
+        try container.encode(preferFSPlayer, forKey: .preferFSPlayer)
         try container.encode(mpvHardwareDecode, forKey: .mpvHardwareDecode)
         try container.encode(webdavURL, forKey: .webdavURL)
         try container.encode(webdavUsername, forKey: .webdavUsername)

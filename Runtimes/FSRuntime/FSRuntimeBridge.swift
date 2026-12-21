@@ -1,0 +1,594 @@
+import AVFoundation
+import Foundation
+import FSPlayer
+import UIKit
+
+// MARK: - FSRuntime 动态插件 C ABI 桥接层
+//
+// 编译进独立动态框架 FSRuntime.framework（链接 Vendor/FSPlayer.xcframework）。
+// 宿主仅 embed 不 link，冷启动零映射、零静态构造器；
+// 首次切换到 FSPlayer 播片时由 FSPlayerEngine 按需 dlopen(FSPlayer -> FSRuntime)。
+// 所有函数以 @_cdecl("mm_fs_*") 导出为平坦 C ABI，避免宿主侧暴露 FSPlayer 头文件或 Swift ABI 依赖。
+
+public typealias MMFSEventCallback = @convention(c) (
+    Int64,                          // handleId
+    Int32,                          // eventKind
+    Int64,                          // intVal
+    Double,                         // doubleVal1
+    Double,                         // doubleVal2
+    UnsafePointer<CChar>?,          // text (仅本次回调同步有效)
+    UnsafeMutableRawPointer?        // userdata
+) -> Void
+
+/// eventKind 约定：
+/// - 1: PREPARED (double1=durationSec, intVal=isHardware?1:0, text=vdecoder)
+/// - 2: FIRST_VIDEO_FRAME (double1=firstFrameLatencyMs, double2=durationSec, text=vdecoder)
+/// - 3: PLAYBACK_STATE (intVal: 0=stopped 1=playing 2=paused 3=interrupted 4=seeking)
+/// - 4: LOAD_STATE (intVal: FSPlayerLoadState bitmask)
+/// - 5: TIME_TICK (double1=currentTimeSec, double2=playableDurationSec, intVal=downloadSpeedBps)
+/// - 6: NATURAL_SIZE (double1=width, double2=height)
+/// - 7: FINISHED (intVal: 0=ended 1=error 2=userExited, text=detail)
+/// - 8: PIP_STATE (intVal: 1=active 0=inactive, text=errorMsg?)
+/// - 9: SEEK_COMPLETE (intVal=errCode, double1=targetSec)
+private final class FSInstanceBox: NSObject {
+    let id: Int64
+    let player: FSPlayer
+    let callback: MMFSEventCallback?
+    let userdata: UnsafeMutableRawPointer?
+    private var tokens: [NSObjectProtocol] = []
+    private var destroyed = false
+
+    init(id: Int64,
+         player: FSPlayer,
+         callback: MMFSEventCallback?,
+         userdata: UnsafeMutableRawPointer?) {
+        self.id = id
+        self.player = player
+        self.callback = callback
+        self.userdata = userdata
+        super.init()
+        installObservers()
+    }
+
+    private func emit(_ kind: Int32,
+                      intVal: Int64 = 0,
+                      d1: Double = 0,
+                      d2: Double = 0,
+                      text: String? = nil) {
+        guard !destroyed, let cb = callback else { return }
+        if let text {
+            text.withCString { cStr in
+                cb(id, kind, intVal, d1, d2, cStr, userdata)
+            }
+        } else {
+            cb(id, kind, intVal, d1, d2, nil, userdata)
+        }
+    }
+
+    private func activeDecoderLabel() -> String {
+        let raw = (player.monitor.vdecoder ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !raw.isEmpty { return raw }
+        return ""
+    }
+
+    private func installObservers() {
+        let nc = NotificationCenter.default
+        let obj = player
+
+        tokens.append(nc.addObserver(
+            forName: NSNotification.Name.FSPlayerIsPreparedToPlay,
+            object: obj,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self, !self.destroyed else { return }
+            let dur = self.player.duration
+            let vdec = self.activeDecoderLabel()
+            let isHW: Int64 = vdec.lowercased().contains("videotoolbox") ? 1 : 0
+            self.emit(1, intVal: isHW, d1: dur.isFinite ? max(dur, 0) : 0, text: vdec)
+            let size = self.player.naturalSize
+            if size.width > 0 && size.height > 0 {
+                self.emit(6, d1: Double(size.width), d2: Double(size.height))
+            }
+        })
+
+        tokens.append(nc.addObserver(
+            forName: NSNotification.Name.FSPlayerFirstVideoFrameRendered,
+            object: obj,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self, !self.destroyed else { return }
+            let latencyMs = Double(self.player.monitor.firstVideoFrameLatency)
+            let dur = self.player.duration
+            let vdec = self.activeDecoderLabel()
+            self.emit(2, d1: latencyMs, d2: dur.isFinite ? max(dur, 0) : 0, text: vdec)
+            let size = self.player.naturalSize
+            if size.width > 0 && size.height > 0 {
+                self.emit(6, d1: Double(size.width), d2: Double(size.height))
+            }
+        })
+
+        tokens.append(nc.addObserver(
+            forName: NSNotification.Name.FSPlayerPlaybackStateDidChange,
+            object: obj,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self, !self.destroyed else { return }
+            let mapped: Int64
+            switch self.player.playbackState {
+            case .stopped: mapped = 0
+            case .playing: mapped = 1
+            case .paused: mapped = 2
+            case .interrupted: mapped = 3
+            case .seekingForward, .seekingBackward: mapped = 4
+            @unknown default: mapped = 0
+            }
+            self.emit(3, intVal: mapped)
+        })
+
+        tokens.append(nc.addObserver(
+            forName: NSNotification.Name.FSPlayerLoadStateDidChange,
+            object: obj,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self, !self.destroyed else { return }
+            self.emit(4, intVal: Int64(self.player.loadState.rawValue))
+        })
+
+        tokens.append(nc.addObserver(
+            forName: NSNotification.Name.FSPlayerCurrentPlaybackTimeDidChange,
+            object: obj,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self, !self.destroyed else { return }
+            let pos = self.player.currentPlaybackTime
+            let playable = self.player.playableDuration
+            let speed = self.player.currentDownloadSpeed()
+            self.emit(
+                5,
+                intVal: max(speed, 0),
+                d1: pos.isFinite ? max(pos, 0) : 0,
+                d2: playable.isFinite ? max(playable, 0) : 0
+            )
+        })
+
+        tokens.append(nc.addObserver(
+            forName: NSNotification.Name.FSPlayerNaturalSizeAvailable,
+            object: obj,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self, !self.destroyed else { return }
+            let size = self.player.naturalSize
+            if size.width > 0 && size.height > 0 {
+                self.emit(6, d1: Double(size.width), d2: Double(size.height))
+            }
+        })
+
+        tokens.append(nc.addObserver(
+            forName: NSNotification.Name.FSPlayerDidFinish,
+            object: obj,
+            queue: .main
+        ) { [weak self] note in
+            guard let self, !self.destroyed else { return }
+            let rawReason = (note.userInfo?[FSPlayerDidFinishReasonUserInfoKey] as? NSNumber)?.intValue
+                ?? FSFinishReason.playbackEnded.rawValue
+            let reason = FSFinishReason(rawValue: rawReason) ?? .playbackEnded
+            let code: Int64
+            let detail: String?
+            switch reason {
+            case .playbackEnded:
+                code = 0
+                detail = nil
+            case .playbackError:
+                code = 1
+                let httpCode = self.player.monitor.httpCode
+                let httpErr = self.player.monitor.httpError
+                let tcpErr = self.player.monitor.tcpError
+                if httpCode >= 400 {
+                    detail = "FSPlayer 播放失败 (HTTP \(httpCode))"
+                } else if tcpErr != 0 {
+                    detail = "FSPlayer 网络连接失败 (tcp=\(tcpErr))"
+                } else if httpErr != 0 {
+                    detail = "FSPlayer 加载失败 (httpErr=\(httpErr))"
+                } else {
+                    detail = "FSPlayer 无法播放当前片源"
+                }
+            case .userExited:
+                code = 2
+                detail = nil
+            @unknown default:
+                code = 0
+                detail = nil
+            }
+            self.emit(7, intVal: code, text: detail)
+        })
+
+        tokens.append(nc.addObserver(
+            forName: NSNotification.Name.FSPlayerPictureInPictureStateDidChange,
+            object: obj,
+            queue: .main
+        ) { [weak self] note in
+            guard let self, !self.destroyed else { return }
+            let active: Int64 = self.player.isPictureInPictureActive ? 1 : 0
+            let err = (note.userInfo?[FSPlayerPictureInPictureErrorUserInfoKey] as? NSError)?.localizedDescription
+            self.emit(8, intVal: active, text: err)
+        })
+
+        tokens.append(nc.addObserver(
+            forName: NSNotification.Name.FSPlayerDidSeekComplete,
+            object: obj,
+            queue: .main
+        ) { [weak self] note in
+            guard let self, !self.destroyed else { return }
+            let err = (note.userInfo?[FSPlayerDidSeekCompleteErrorKey] as? NSNumber)?.int64Value ?? 0
+            let target = (note.userInfo?[FSPlayerDidSeekCompleteTargetKey] as? NSNumber)?.doubleValue ?? 0
+            self.emit(9, intVal: err, d1: target)
+        })
+    }
+
+    func tearDown() {
+        guard !destroyed else { return }
+        destroyed = true
+        let nc = NotificationCenter.default
+        for token in tokens {
+            nc.removeObserver(token)
+        }
+        tokens.removeAll()
+        player.destroyPictureInPictureController()
+        player.view.removeFromSuperview()
+        player.shutdown()
+    }
+}
+
+private final class FSRuntimeRegistry {
+    static let shared = FSRuntimeRegistry()
+
+    private let lock = NSLock()
+    private var nextId: Int64 = 1
+    private var instances: [Int64: FSInstanceBox] = [:]
+
+    func register(_ box: FSInstanceBox) {
+        lock.withLock { instances[box.id] = box }
+    }
+
+    func allocateId() -> Int64 {
+        lock.withLock {
+            let id = nextId
+            nextId += 1
+            return id
+        }
+    }
+
+    func box(for id: Int64) -> FSInstanceBox? {
+        lock.withLock { instances[id] }
+    }
+
+    func remove(_ id: Int64) -> FSInstanceBox? {
+        lock.withLock { instances.removeValue(forKey: id) }
+    }
+}
+
+private func runOnMainSync<T>(_ work: () -> T) -> T {
+    if Thread.isMainThread {
+        return work()
+    }
+    return DispatchQueue.main.sync(execute: work)
+}
+
+private func copyCString(_ value: String) -> UnsafeMutablePointer<CChar>? {
+    strdup(value)
+}
+
+private func applyAspectMode(_ mode: Int32, to player: FSPlayer) {
+    let view = player.view
+    let renderer = view as? any FSVideoRenderingProtocol
+    switch mode {
+    case 1: // fill (铺满裁切)
+        renderer?.darPreference = FSDARPreference(ratio: 0)
+        player.scalingMode = .aspectFill
+    case 2: // stretch (拉伸填充)
+        renderer?.darPreference = FSDARPreference(ratio: 0)
+        player.scalingMode = .fill
+    case 3: // 16:9
+        renderer?.darPreference = FSDARPreference(ratio: 16.0 / 9.0)
+        player.scalingMode = .aspectFit
+    case 4: // 4:3
+        renderer?.darPreference = FSDARPreference(ratio: 4.0 / 3.0)
+        player.scalingMode = .aspectFit
+    default: // fit (原始比例)
+        renderer?.darPreference = FSDARPreference(ratio: 0)
+        player.scalingMode = .aspectFit
+    }
+    renderer?.setNeedsRefreshCurrentPic()
+}
+
+private func attachPlayerView(_ playerView: UIView, to container: UIView) {
+    for sub in container.subviews where sub !== playerView {
+        sub.removeFromSuperview()
+    }
+    if playerView.superview !== container {
+        playerView.removeFromSuperview()
+        playerView.frame = container.bounds
+        playerView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        container.addSubview(playerView)
+    } else if playerView.frame != container.bounds {
+        playerView.frame = container.bounds
+    }
+}
+
+@_cdecl("mm_fs_version")
+public func mm_fs_version() -> UnsafeMutablePointer<CChar>? {
+    let pv = FSPlayer.playerVersion()
+    let fv = FSPlayer.ffmpegVersion()
+    let hevcHW = FSPlayer.isHardwareDecodeSupportedForHEVC() ? "HEVC-VT" : "SW"
+    return copyCString("FSPlayer \(pv) / FFmpeg \(fv) (\(hevcHW))")
+}
+
+@_cdecl("mm_fs_free_buffer")
+public func mm_fs_free_buffer(_ ptr: UnsafeMutableRawPointer?) {
+    guard let ptr else { return }
+    free(ptr)
+}
+
+@_cdecl("mm_fs_create_and_load")
+public func mm_fs_create_and_load(
+    _ urlPtr: UnsafePointer<CChar>?,
+    _ headersJsonPtr: UnsafePointer<CChar>?,
+    _ startAtSeconds: Double,
+    _ hardwareDecode: Int32,
+    _ shouldAutoplay: Int32,
+    _ playbackRate: Float,
+    _ aspectMode: Int32,
+    _ containerViewPtr: UnsafeMutableRawPointer?,
+    _ callback: MMFSEventCallback?,
+    _ userdata: UnsafeMutableRawPointer?
+) -> Int64 {
+    guard let urlPtr else { return 0 }
+    let urlString = String(cString: urlPtr)
+    guard !urlString.isEmpty else { return 0 }
+
+    var headers: [String: String] = [:]
+    if let headersJsonPtr,
+       let data = String(cString: headersJsonPtr).data(using: .utf8),
+       let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: String] {
+        headers = parsed
+    }
+
+    return runOnMainSync {
+        FSPlayer.setLogReport(false)
+        FSPlayer.setLogLevel(FS_LOG_WARN)
+
+        let options = FSOptions.byDefault()
+        options.automaticallySetupAudioSession = false
+        options.pictureInPictureEnabled = true
+        options.currentPlaybackTimeNotificationInterval = 0.25
+
+        // 解锁 60/120fps（optionsByDefault 默认 max-fps=30 且 framedrop=0）
+        options.setPlayerOptionIntValue(120, forKey: "max-fps")
+        options.setPlayerOptionIntValue(1, forKey: "framedrop")
+        options.setPlayerOptionIntValue(hardwareDecode != 0 ? 1 : 0, forKey: "videotoolbox_hwaccel")
+        options.setPlayerOptionIntValue(1, forKey: "soundtouch")
+        options.setPlayerOptionIntValue(1, forKey: "enable-accurate-seek")
+        options.setPlayerOptionIntValue(1, forKey: "packet-buffering")
+        options.setPlayerOptionIntValue(1, forKey: "start-on-prepared")
+        if startAtSeconds > 1 {
+            options.setPlayerOptionIntValue(Int64(startAtSeconds * 1000.0), forKey: "seek-at-start")
+        }
+
+        // 网络与 TLS 兼容（聚合源常有自签/过期证书与短连接）
+        options.setFormatOptionIntValue(1, forKey: "reconnect")
+        options.setFormatOptionIntValue(1, forKey: "reconnect_streamed")
+        options.setFormatOptionIntValue(3, forKey: "reconnect_delay_max")
+        options.setFormatOptionIntValue(15 * 1000 * 1000, forKey: "timeout")
+        options.setFormatOptionIntValue(0, forKey: "tls_verify")
+        options.setFormatOptionIntValue(1, forKey: "http_persistent")
+
+        var customUA: String?
+        var headerLines: [String] = []
+        for (k, v) in headers {
+            let trimmedKey = k.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedKey.isEmpty else { continue }
+            if trimmedKey.caseInsensitiveCompare("User-Agent") == .orderedSame {
+                customUA = v
+            } else {
+                headerLines.append("\(trimmedKey): \(v)")
+            }
+        }
+        if let customUA, !customUA.isEmpty {
+            options.setFormatOptionValue(customUA, forKey: "user_agent")
+        }
+        if !headerLines.isEmpty {
+            options.setFormatOptionValue(headerLines.joined(separator: "\r\n") + "\r\n", forKey: "headers")
+        }
+
+        let player = FSPlayer(content: urlString, options: options)
+        player.shouldAutoplay = (shouldAutoplay != 0)
+        player.playbackRate = max(0.25, min(playbackRate, 3.0))
+        player.enableAccurateSeek(true)
+
+        if #available(iOS 16.0, *), let renderer = player.view as? any FSVideoRenderingProtocol {
+            renderer.allowHDRDirectDisplay = true
+        }
+        applyAspectMode(aspectMode, to: player)
+
+        if let containerViewPtr {
+            let container = Unmanaged<UIView>.fromOpaque(containerViewPtr).takeUnretainedValue()
+            attachPlayerView(player.view, to: container)
+        }
+
+        let handleId = FSRuntimeRegistry.shared.allocateId()
+        let box = FSInstanceBox(
+            id: handleId,
+            player: player,
+            callback: callback,
+            userdata: userdata
+        )
+        FSRuntimeRegistry.shared.register(box)
+        player.prepareToPlay()
+        return handleId
+    }
+}
+
+@_cdecl("mm_fs_attach_view")
+public func mm_fs_attach_view(_ handleId: Int64, _ containerViewPtr: UnsafeMutableRawPointer?) {
+    guard let containerViewPtr, let box = FSRuntimeRegistry.shared.box(for: handleId) else { return }
+    runOnMainSync {
+        let container = Unmanaged<UIView>.fromOpaque(containerViewPtr).takeUnretainedValue()
+        attachPlayerView(box.player.view, to: container)
+    }
+}
+
+@_cdecl("mm_fs_play")
+public func mm_fs_play(_ handleId: Int64) {
+    guard let box = FSRuntimeRegistry.shared.box(for: handleId) else { return }
+    runOnMainSync {
+        box.player.shouldAutoplay = true
+        box.player.play()
+    }
+}
+
+@_cdecl("mm_fs_pause")
+public func mm_fs_pause(_ handleId: Int64) {
+    guard let box = FSRuntimeRegistry.shared.box(for: handleId) else { return }
+    runOnMainSync {
+        box.player.shouldAutoplay = false
+        box.player.pause()
+    }
+}
+
+@_cdecl("mm_fs_seek")
+public func mm_fs_seek(_ handleId: Int64, _ seconds: Double) {
+    guard let box = FSRuntimeRegistry.shared.box(for: handleId) else { return }
+    runOnMainSync {
+        box.player.currentPlaybackTime = max(seconds, 0)
+    }
+}
+
+@_cdecl("mm_fs_set_rate")
+public func mm_fs_set_rate(_ handleId: Int64, _ rate: Float) {
+    guard let box = FSRuntimeRegistry.shared.box(for: handleId) else { return }
+    runOnMainSync {
+        box.player.playbackRate = max(0.25, min(rate, 3.0))
+    }
+}
+
+@_cdecl("mm_fs_set_aspect")
+public func mm_fs_set_aspect(_ handleId: Int64, _ mode: Int32) {
+    guard let box = FSRuntimeRegistry.shared.box(for: handleId) else { return }
+    runOnMainSync {
+        applyAspectMode(mode, to: box.player)
+    }
+}
+
+@_cdecl("mm_fs_switch_hwdec")
+public func mm_fs_switch_hwdec(_ handleId: Int64, _ hardware: Int32) -> Int32 {
+    guard let box = FSRuntimeRegistry.shared.box(for: handleId) else { return 0 }
+    return runOnMainSync {
+        box.player.switchVideoDecoder(hardware != 0) ? 1 : 0
+    }
+}
+
+@_cdecl("mm_fs_get_tracks_json")
+public func mm_fs_get_tracks_json(_ handleId: Int64) -> UnsafeMutablePointer<CChar>? {
+    guard let box = FSRuntimeRegistry.shared.box(for: handleId) else { return nil }
+    return runOnMainSync {
+        let meta = box.player.monitor.mediaMeta ?? [:]
+        let streams = (meta[FS_KEY_STREAMS] as? [[String: Any]]) ?? []
+        let activeAudioIdx = (box.player.monitor.audioMeta?[FS_KEY_STREAM_IDX] as? NSNumber)?.intValue
+        let activeSubIdx = (box.player.monitor.subtitleMeta?[FS_KEY_STREAM_IDX] as? NSNumber)?.intValue
+
+        var items: [[String: Any]] = []
+        for s in streams {
+            guard let type = s[FS_KEY_STREAM_TYPE] as? String,
+                  let idxNum = s[FS_KEY_STREAM_IDX] as? NSNumber else { continue }
+            let idx = idxNum.intValue
+            let kind: String
+            let selected: Bool
+            if type == FS_VAL_TYPE__AUDIO {
+                kind = "audio"
+                selected = (activeAudioIdx == idx)
+            } else if type == FS_VAL_TYPE__SUBTITLE {
+                kind = "subtitle"
+                selected = (activeSubIdx == idx)
+            } else {
+                continue
+            }
+            let titlePart = (s[FS_KEY_TITLE] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let langPart = (s[FS_KEY_LANGUAGE] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let codecPart = (s[FS_KEY_CODEC_NAME] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let label = [titlePart, langPart, codecPart].filter { !$0.isEmpty }.joined(separator: " · ")
+            items.append([
+                "id": "\(idx)",
+                "kind": kind,
+                "title": label.isEmpty ? "\(kind == "audio" ? "音轨" : "字幕") #\(idx)" : label,
+                "selected": selected,
+            ])
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: items),
+              let json = String(data: data, encoding: .utf8) else {
+            return copyCString("[]")
+        }
+        return copyCString(json)
+    }
+}
+
+@_cdecl("mm_fs_select_track")
+public func mm_fs_select_track(_ handleId: Int64, _ streamIdx: Int32, _ closeSubtitle: Int32) {
+    guard let box = FSRuntimeRegistry.shared.box(for: handleId) else { return }
+    runOnMainSync {
+        if closeSubtitle != 0 {
+            box.player.closeCurrentStream(FS_VAL_TYPE__SUBTITLE)
+        } else if streamIdx >= 0 {
+            box.player.exchangeSelectedStream(streamIdx)
+        }
+    }
+}
+
+@_cdecl("mm_fs_capture_jpeg")
+public func mm_fs_capture_jpeg(_ handleId: Int64, _ outLen: UnsafeMutablePointer<Int32>?) -> UnsafeMutableRawPointer? {
+    outLen?.pointee = 0
+    guard let box = FSRuntimeRegistry.shared.box(for: handleId) else { return nil }
+    return runOnMainSync {
+        let img = box.player.thumbnailImageAtCurrentTime()
+        guard let data = img?.jpegData(compressionQuality: 0.9), !data.isEmpty else { return nil }
+        guard let buf = malloc(data.count) else { return nil }
+        data.copyBytes(to: buf.assumingMemoryBound(to: UInt8.self), count: data.count)
+        outLen?.pointee = Int32(data.count)
+        return buf
+    }
+}
+
+@_cdecl("mm_fs_pip_supported")
+public func mm_fs_pip_supported(_ handleId: Int64) -> Int32 {
+    guard let box = FSRuntimeRegistry.shared.box(for: handleId) else { return 0 }
+    return runOnMainSync { box.player.isPictureInPictureSupported() ? 1 : 0 }
+}
+
+@_cdecl("mm_fs_pip_active")
+public func mm_fs_pip_active(_ handleId: Int64) -> Int32 {
+    guard let box = FSRuntimeRegistry.shared.box(for: handleId) else { return 0 }
+    return runOnMainSync { box.player.isPictureInPictureActive ? 1 : 0 }
+}
+
+@_cdecl("mm_fs_pip_prepare")
+public func mm_fs_pip_prepare(_ handleId: Int64) -> Int32 {
+    guard let box = FSRuntimeRegistry.shared.box(for: handleId) else { return 0 }
+    return runOnMainSync { box.player.preparePictureInPictureController() ? 1 : 0 }
+}
+
+@_cdecl("mm_fs_pip_start")
+public func mm_fs_pip_start(_ handleId: Int64) -> Int32 {
+    guard let box = FSRuntimeRegistry.shared.box(for: handleId) else { return 0 }
+    return runOnMainSync { box.player.startPictureInPicture() ? 1 : 0 }
+}
+
+@_cdecl("mm_fs_pip_stop")
+public func mm_fs_pip_stop(_ handleId: Int64) {
+    guard let box = FSRuntimeRegistry.shared.box(for: handleId) else { return }
+    runOnMainSync { box.player.stopPictureInPicture() }
+}
+
+@_cdecl("mm_fs_destroy")
+public func mm_fs_destroy(_ handleId: Int64) {
+    guard let box = FSRuntimeRegistry.shared.remove(handleId) else { return }
+    runOnMainSync { box.tearDown() }
+}

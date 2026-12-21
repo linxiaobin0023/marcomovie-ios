@@ -20,8 +20,8 @@ enum PlaybackSignals {
             // AV 只认本层 isReadyForDisplay；引擎 hasFirstFrame 是
             // item ready+playing 状态，层未挂载/被移交时画面仍黑。
             return layerReady
-        case .mpv:
-            // mpv hasFirstFrame 本身即 restart+表面挂载的合成信号。
+        case .mpv, .fsPlayer:
+            // mpv / FSPlayer 的 hasFirstFrame 本身即首帧+表面挂载的合成信号。
             return engineFirstFrame
         }
     }
@@ -66,7 +66,7 @@ enum PlaybackSignals {
                                  noProgress: Bool,
                                  downloadSpeed: Double) -> Double {
         switch kind {
-        case .mpv:
+        case .mpv, .fsPlayer:
             return noProgress ? 10 : 18
         case .avPlayer:
             if downloadSpeed > 256 * 1024 { return 15 }
@@ -89,7 +89,7 @@ enum PlaybackSignals {
         case .avPlayer:
             return hasFirstFrame
                 || (duration > 0 && videoWidth > 0 && videoHeight > 0)
-        case .mpv:
+        case .mpv, .fsPlayer:
             return hasFirstFrame
                 || (hasPlaybackRestarted && duration > 0)
         }

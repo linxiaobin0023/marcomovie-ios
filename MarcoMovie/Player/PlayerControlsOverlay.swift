@@ -88,9 +88,11 @@ struct PlayerControlsOverlay: View {
 
     private static let rateOptions: [Float] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0]
 
-    /// mpv 引擎无系统 PiP/AirPlay（点按无反应是假入口）：入口置灰禁用，
-    /// 切换到 AVPlayer 后恢复可用。DLNA 投屏不受影响。
-    private var supportsPiPAndAirPlay: Bool {
+    /// AirPlay 仅系统 AVPlayer 支持；画中画支持 AVPlayer 与 FSPlayer（mpv 暂不支持）。
+    private var supportsAirPlay: Bool {
+        engineName.lowercased() == "avplayer"
+    }
+    private var supportsPiP: Bool {
         engineName.lowercased() != "mpv"
     }
 
@@ -203,7 +205,7 @@ struct PlayerControlsOverlay: View {
                         .padding(.horizontal, 8).frame(height: 24)
                         .mmPlayerGlass(radius: 12)
                 }
-                if supportsPiPAndAirPlay {
+                if supportsAirPlay {
                     PlayerAirPlayPicker()
                         .frame(width: 38, height: 38)
                         .mmPlayerGlass(radius: 19)
@@ -214,7 +216,7 @@ struct PlayerControlsOverlay: View {
                         .frame(width: 38, height: 38)
                         .mmPlayerGlass(radius: 19)
                         .allowsHitTesting(false)
-                        .accessibilityLabel("AirPlay（mpv 不支持，切换 AVPlayer 后可用）")
+                        .accessibilityLabel("AirPlay（\(engineName) 不支持，切换 AVPlayer 后可用）")
                 }
 
                 moreMenu
@@ -390,16 +392,17 @@ struct PlayerControlsOverlay: View {
                         }
                         panelSection("画面与播放") {
                             panelRow("play.rectangle", "播放引擎", value: engineName) { onSwitchEngine() }
-                            if engineName.lowercased() == "mpv", let onToggleMPVHardwareDecode {
+                            if (engineName.lowercased() == "mpv" || engineName.lowercased() == "fsplayer"),
+                               let onToggleMPVHardwareDecode {
                                 let label = decodeModeLabel.isEmpty
                                     ? (mpvHardwareDecodeEnabled ? "VT硬解" : "软解")
                                     : decodeModeLabel
-                                panelRow("cpu", "mpv 解码", value: label) { onToggleMPVHardwareDecode() }
+                                panelRow("cpu", "\(engineName) 解码", value: label) { onToggleMPVHardwareDecode() }
                             } else {
                                 panelRow("cpu", "视频解码", value: "系统硬解", enabled: false) {}
                             }
                             panelRow("aspectratio", "画面比例", value: aspectLabel) { onCycleAspect?() }
-                            if supportsPiPAndAirPlay {
+                            if supportsPiP {
                                 panelRow("pip.enter", "画中画") { onPictureInPicture?() }
                             } else {
                                 panelRow("pip.enter", "画中画", value: "mpv 不支持",

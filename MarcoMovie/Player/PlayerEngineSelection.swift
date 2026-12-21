@@ -1,14 +1,16 @@
 import Foundation
 
-/// 播放引擎种类。安卓版双播放器 ExoPlayer + mpv，iOS 对应 AVPlayer + mpv。
+/// 播放引擎种类。主力 AVPlayer + mpv，外加实验验证引擎 FSPlayer（FFmpeg 8.1.2 + Metal + VT 硬解）。
 enum PlayerEngineKind: String, CaseIterable {
     case avPlayer
     case mpv
+    case fsPlayer
 
     var displayName: String {
         switch self {
         case .avPlayer: return "AVPlayer"
         case .mpv: return "mpv"
+        case .fsPlayer: return "FSPlayer"
         }
     }
 }
@@ -19,7 +21,7 @@ enum PlayerEngineKind: String, CaseIterable {
 /// 等封装或其中的非系统编码（HEVC 10bit、AC3/DTS 音轨、外挂字幕）
 /// 交给 mpv。判定顺序：`PlayResult.format` 提示优先，其次 URL 路径
 /// 后缀（忽略 query）；都判不出来时默认 AVPlayer（无后缀直链多为
-/// HLS，AVPlayer 可嗅探；失败后用户可在播放页手动切 mpv）。
+/// HLS，AVPlayer 可嗅探；失败后用户可在播放页手动切 mpv/FSPlayer）。
 enum PlayerEngineSelection {
     static var isMPVAvailable: Bool {
         #if MM_MPV_ENGINE
@@ -27,6 +29,41 @@ enum PlayerEngineSelection {
         #else
         return false
         #endif
+    }
+
+    static var isFSAvailable: Bool {
+        #if MM_FS_ENGINE
+        return true
+        #else
+        return false
+        #endif
+    }
+
+    /// 当前构建可用的全部播放引擎（按循环切换顺序）。
+    static var availableKinds: [PlayerEngineKind] {
+        var kinds: [PlayerEngineKind] = [.avPlayer]
+        if isMPVAvailable { kinds.append(.mpv) }
+        if isFSAvailable { kinds.append(.fsPlayer) }
+        return kinds
+    }
+
+    /// 自动兜底目标引擎（不改变现有 AVPlayer <-> mpv 基线；FSPlayer 失败回退 AVPlayer）。
+    static func fallbackKind(from current: PlayerEngineKind) -> PlayerEngineKind {
+        switch current {
+        case .avPlayer:
+            return isMPVAvailable ? .mpv : (isFSAvailable ? .fsPlayer : .avPlayer)
+        case .mpv:
+            return .avPlayer
+        case .fsPlayer:
+            return .avPlayer
+        }
+    }
+
+    /// 手动轮换引擎（AVPlayer -> mpv -> FSPlayer -> AVPlayer）。
+    static func nextManualKind(after current: PlayerEngineKind) -> PlayerEngineKind {
+        let all = availableKinds
+        guard all.count > 1, let idx = all.firstIndex(of: current) else { return current }
+        return all[(idx + 1) % all.count]
     }
 
     /// AVPlayer 不支持、应走 mpv 的封装格式。
@@ -43,12 +80,14 @@ enum PlayerEngineSelection {
     ]
 
     static func preferredKind(for result: PlayResult,
-                              preferMPV: Bool = AppStore.shared.settings.preferMPVPlayer) -> PlayerEngineKind {
-        let base = basePreferredKind(for: result, preferMPV: preferMPV)
+                              preferMPV: Bool = AppStore.shared.settings.preferMPVPlayer,
+                              preferFS: Bool = AppStore.shared.settings.preferFSPlayer) -> PlayerEngineKind {
+        let base = basePreferredKind(for: result, preferMPV: preferMPV, preferFS: preferFS)
         // 已知失败组合不重试：同 host+格式类某引擎刚失败（如 mpv
         // m3u8 TLS 全灭），直接选另一引擎，省一轮失败等待。
-        let other: PlayerEngineKind = base == .mpv ? .avPlayer : .mpv
-        if EngineFailureMemory.isKnownFailed(kind: base, result: result),
+        let other = fallbackKind(from: base)
+        if other != base,
+           EngineFailureMemory.isKnownFailed(kind: base, result: result),
            !EngineFailureMemory.isKnownFailed(kind: other, result: result) {
             return other
         }
@@ -63,7 +102,11 @@ enum PlayerEngineSelection {
     }
 
     private static func basePreferredKind(for result: PlayResult,
-                                          preferMPV: Bool) -> PlayerEngineKind {
+                                          preferMPV: Bool,
+                                          preferFS: Bool) -> PlayerEngineKind {
+        if preferFS, isFSAvailable {
+            return .fsPlayer
+        }
         guard isMPVAvailable else { return .avPlayer }
 
         if let format = result.format?.lowercased()

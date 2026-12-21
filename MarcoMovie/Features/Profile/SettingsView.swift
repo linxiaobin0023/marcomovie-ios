@@ -39,10 +39,14 @@ struct SettingsView: View {
                 MMToggleRow(title: "下载时后台保活", isOn: keepAliveBinding)
             }
             MMFormSection(title: "播放",
-                          footer: "关闭优先 MPV 时，MP4/HLS 走系统 AVPlayer 硬解秒播（不兼容格式自动切 MPV）。mpv 默认开启 VideoToolbox 硬解以降低 4K/60fps 发热，如个别片源花屏或绿屏可关闭回退软解。") {
+                          footer: "关闭优先 MPV 时，MP4/HLS 走系统 AVPlayer 硬解秒播（不兼容格式自动切 MPV）。mpv/FSPlayer 默认开启 VideoToolbox 硬解以降低 4K/60fps 发热，如个别片源花屏或绿屏可关闭回退软解。") {
                 MMToggleRow(title: "优先 MPV 播放器", isOn: binding(\.preferMPVPlayer))
+                #if MM_FS_ENGINE
                 MMFormDivider()
-                MMToggleRow(title: "mpv 硬件解码 (VideoToolbox)", isOn: binding(\.mpvHardwareDecode))
+                MMToggleRow(title: "优先 FSPlayer 播放器（实验）", isOn: binding(\.preferFSPlayer))
+                #endif
+                MMFormDivider()
+                MMToggleRow(title: "硬件解码 (VideoToolbox)", isOn: binding(\.mpvHardwareDecode))
             }
             MMFormSection(title: "更新",
                           footer: "feed 为 https JSON，如 {\"version\":\"1.2.0\",\"url\":\"https://…/BingTV.ipa\"}（也兼容 GitHub Release 的 tag_name/assets）。仅在点「检查更新」时请求，不会自动检查；留空不检查。") {
