@@ -113,6 +113,7 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
     private var firstPlayRequestedAt: Date?
     private var readyLogged = false
     private var firstFrameLogged = false
+    private var videoTrackCheckStarted = false
     /// 当前 item 是否被首帧低码率封顶（首帧后需放开）。
     private var peakBitRateCapped = false
     private var bufferRestoreWork: DispatchWorkItem?
@@ -300,6 +301,7 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
         firstPlayRequestedAt = wantsToPlay ? loadStartedAt : nil
         readyLogged = false
         firstFrameLogged = false
+        videoTrackCheckStarted = false
         peakBitRateCapped = false
         errorMessage = nil
         pendingStartAt = max(startAt, 0)
@@ -438,6 +440,9 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
         loadedURL = nil
         loadStartedAt = nil
         firstPlayRequestedAt = nil
+        readyLogged = false
+        firstFrameLogged = false
+        videoTrackCheckStarted = false
         lastResult = nil
         pendingStartAt = 0
         isPlaying = false
@@ -681,8 +686,15 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
                         }
                         if self.wantsToPlay,
                            self.player.timeControlStatus == .playing {
-                            self.isBuffering = false
-                            self.markFirstFrame()
+                            if self.canConfirmVideoFrame(for: item) {
+                                self.isBuffering = false
+                                self.markFirstFrame()
+                            } else {
+                                // 视频流 ready 但尚无画面尺寸（如 HEVC-in-TS 有声无画）：
+                                // 不假报首帧、保持加载态，立即启动 1.5s 无画面快检切 mpv。
+                                self.isBuffering = true
+                                self.startAudioOnlyCheckIfNeeded(item: item)
+                            }
                         }
                         if item.duration.seconds.isFinite {
                             self.duration = item.duration.seconds
@@ -775,6 +787,13 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
                             "PLAYER",
                             "分辨率 \(Int(size.width))x\(Int(size.height)) "
                                 + (size.width > size.height ? "横版→横屏" : "竖版→竖屏"))
+                    }
+                    // 分辨率晚于 readyToPlay 到达时立即确认首帧，避免额外等待。
+                    if !self.firstFrameLogged, self.wantsToPlay,
+                       self.player.timeControlStatus == .playing,
+                       item.status == .readyToPlay {
+                        self.isBuffering = false
+                        self.markFirstFrame()
                     }
                 }
             },
@@ -874,11 +893,39 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
         }
     }
 
-    /// 视频轨核查：ready 后查视频轨与编码。PNG 伪装 TS 等分片
-    /// AV 可能只解音频（有声无画）；无视频轨或 6s 后仍无
-    /// presentationSize 则报错，触发上层切 mpv，不假装在播。
-    private func checkVideoTrack(item: AVPlayerItem) {
+    private static let audioOnlyExtensions: Set<String> = [
+        "mp3", "m4a", "aac", "flac", "wav", "ogg", "opus", "alac", "aiff",
+    ]
+
+    static func isAudioOnlyFormat(_ result: PlayResult?) -> Bool {
+        guard let result else { return false }
+        if let fmt = result.format?.lowercased()
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           audioOnlyExtensions.contains(fmt) {
+            return true
+        }
+        if let ext = URL(string: result.url)?.pathExtension.lowercased(),
+           audioOnlyExtensions.contains(ext) {
+            return true
+        }
+        return false
+    }
+
+    private func canConfirmVideoFrame(for item: AVPlayerItem) -> Bool {
+        item.presentationSize.width > 0 || Self.isAudioOnlyFormat(lastResult)
+    }
+
+    /// 视频轨核查与有声无画快检：
+    /// Apple AVPlayer 原生不支持 MPEG-TS 封装内的 HEVC（H.265），会只解 AAC 音频、
+    /// 呈现 0x0 黑屏（全屏甚至弹出系统灰色音频大图标）。
+    /// 实测所有可播视频流在 readyToPlay 时 presentationSize 均已非零；
+    /// 若在播 1.5s 后仍为 0x0（且非纯音频格式），立刻停播报错并触发切 mpv，
+    /// 把原先 6s 的黑屏白等压至 1.5s，且全屏不闪黑屏/音频图标。
+    private func startAudioOnlyCheckIfNeeded(item: AVPlayerItem) {
+        guard !videoTrackCheckStarted else { return }
+        videoTrackCheckStarted = true
         let generation = loadGeneration
+        let isAudioOnly = Self.isAudioOnlyFormat(lastResult)
         Task { @MainActor [weak self] in
             let tracks = (try? await item.asset.loadTracks(withMediaType: .video)) ?? []
             guard let self, self.loadGeneration == generation,
@@ -893,21 +940,41 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
                                encoding: .ascii) ?? "?"
             }
             AppLogger.shared.log("PLAYER", "AV 视频轨 count=\(tracks.count) codec=\(codec) size=\(Int(item.presentationSize.width))x\(Int(item.presentationSize.height))")
-            // HLS asset 视频轨常为空（分片内嵌），count=0 不判死；
-            // 有声无画以 presentationSize/表面出画为准（见下+看门狗）。
-            try? await Task.sleep(nanoseconds: 6_000_000_000)
+            guard !isAudioOnly, item.presentationSize.width == 0 else { return }
+
+            // 轮询 1.5s（仅在真正 playing 期间累计，暂停或缓冲不误杀）。
+            var playingWithoutVideo = 0.0
+            while playingWithoutVideo < 1.5 {
+                try? await Task.sleep(nanoseconds: 150_000_000)
+                guard !Task.isCancelled, self.loadGeneration == generation,
+                      self.player.currentItem === item, self.errorMessage == nil else { return }
+                if item.presentationSize.width > 0 {
+                    if self.wantsToPlay, self.player.timeControlStatus == .playing,
+                       item.status == .readyToPlay {
+                        self.isBuffering = false
+                        self.markFirstFrame()
+                    }
+                    return
+                }
+                if self.wantsToPlay, self.player.timeControlStatus == .playing {
+                    playingWithoutVideo += 0.15
+                }
+            }
             guard self.loadGeneration == generation,
                   self.player.currentItem === item, self.wantsToPlay,
-                  self.errorMessage == nil else { return }
-            if item.presentationSize.width == 0 {
-                AppLogger.shared.log("PLAYER", "AV 6s 无画面尺寸（疑有声无画 codec=\(codec)），报错切引擎")
-                self.errorMessage = "无画面（仅音频），切换引擎"
-                self.state = .failed(self.errorMessage!)
-            }
+                  self.errorMessage == nil,
+                  item.presentationSize.width == 0 else { return }
+            AppLogger.shared.log("PLAYER", "AV 1.5s 无画面尺寸（疑 HEVC-TS 有声无画 codec=\(codec)），报错切引擎")
+            self.player.pause()
+            self.isPlaying = false
+            self.isBuffering = false
+            let msg = "无画面（仅音频），切换引擎"
+            self.errorMessage = msg
+            self.state = .failed(msg)
         }
     }
 
-    /// 首帧标记（item ready 且在播时调用一次）。
+    /// 首帧标记（item ready、在播且画面尺寸有效时调用一次）。
     private func markFirstFrame() {
         guard !firstFrameLogged, loadStartedAt != nil else { return }
         firstFrameLogged = true
@@ -921,9 +988,9 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
             peakBitRateCapped = false
             player.currentItem?.preferredPeakBitRate = 0
         }
-        // 轨信息与有声无画检查延后到首帧出画后，不与首帧解码抢 I/O。
+        // 轨信息检查延后到首帧出画后，不与首帧解码抢 I/O。
         if let item = player.currentItem {
-            checkVideoTrack(item: item)
+            startAudioOnlyCheckIfNeeded(item: item)
             refreshTracks()
         }
         scheduleBufferRestore()
@@ -937,10 +1004,15 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
             // playImmediately 后 timeControlStatus 可在 item 未
             // ready 时先报 playing（pos/duration/分辨率全零、黑屏
             // 无加载浮层，复验收实测）。首帧必须以 item ready
-            // 为准，未 ready 保持缓冲态让浮层如实显示。
-            if player.currentItem?.status == .readyToPlay {
-                isBuffering = false
-                markFirstFrame()
+            // 且非纯音频黑屏为准，未出画保持缓冲态让浮层如实显示。
+            if let item = player.currentItem, item.status == .readyToPlay {
+                if canConfirmVideoFrame(for: item) {
+                    isBuffering = false
+                    markFirstFrame()
+                } else {
+                    isBuffering = wantsToPlay
+                    startAudioOnlyCheckIfNeeded(item: item)
+                }
             } else {
                 isBuffering = wantsToPlay
             }

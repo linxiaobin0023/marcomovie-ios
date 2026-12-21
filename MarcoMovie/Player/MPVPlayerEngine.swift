@@ -411,8 +411,8 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
             ("demuxer-lavf-probesize", "131072"),
             ("demuxer-lavf-analyzeduration", "0.5"),
             // 去掉 reconnect_streamed=1 避免分片 EOF 触发 0s 无限重连死循环（实测刷屏 60s+）；
-            // 仅保留有限次断线重连 + 长连接复用。
-            ("stream-lavf-o", "reconnect=1,reconnect_delay_max=1,reconnect_max_retries=2,http_persistent=1"),
+            // 增加 reconnect_on_network_error=1 抵御单次 CDN TLS 断连，同时关闭 http_persistent 避免尾部 moov 大跨度 seek 复用半关连接报 TLS EOF。
+            ("stream-lavf-o", "reconnect=1,reconnect_on_network_error=1,reconnect_delay_max=1,reconnect_max_retries=2,http_persistent=0"),
             ("network-timeout", "8"),
             // 源站分片常挂自签/过期/域名不符证书（真机 m3u8 全灭
             // tls Peer certificate failed）；TVBox 源不可信模型下

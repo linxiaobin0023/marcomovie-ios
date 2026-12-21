@@ -58,11 +58,10 @@ enum PlaybackSignals {
     }
 
     /// 首帧看门狗预算（秒）：
-    /// - AVPlayer 在首个分片或 moov 下完前 accessLog 为空（downloadSpeed=0），
-    ///   旧值 3s 会在 4.5s~7.5s 正常出画的流上精准误杀并引发乒乓切换；改为无进展 8s、
-    ///   有进展/下载中 12s、高速下载 15s，给足单引擎一次出画窗口。
-    /// - mpv 旧值无脑给 25s，遇官方S 类卡死流白等 25.7s；改为无进展 10s 立刻切 AVPlayer，
-    ///   已加载文件/有缓冲进展给 18s。
+    /// - AVPlayer 在首个分片或尾部 moov（约 2.4MB）下完前 accessLog 为空（downloadSpeed=0），
+    ///   给无进展 12s、有进展/下载中 14s、高速下载 15s，避免慢代理 4K MP4 在 9~11s 出画前被误杀；
+    ///   死链（502/404）2s 内即刻报错，HEVC-TS 有声无画 1.5s 即刻切 mpv，均不受此上限拖累。
+    /// - mpv 无进展 10s 立刻切 AVPlayer，已加载文件/有缓冲进展给 18s。
     static func firstFrameBudget(kind: PlayerEngineKind,
                                  noProgress: Bool,
                                  downloadSpeed: Double) -> Double {
@@ -71,8 +70,8 @@ enum PlaybackSignals {
             return noProgress ? 10 : 18
         case .avPlayer:
             if downloadSpeed > 256 * 1024 { return 15 }
-            if downloadSpeed > 64 * 1024 || !noProgress { return 12 }
-            return 10
+            if downloadSpeed > 64 * 1024 || !noProgress { return 14 }
+            return 12
         }
     }
 

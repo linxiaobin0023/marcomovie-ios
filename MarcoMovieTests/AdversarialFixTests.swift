@@ -12,14 +12,23 @@ final class AdversarialFixTests: XCTestCase {
             kind: .mpv, noProgress: true, downloadSpeed: 0), 10)
         XCTAssertEqual(PlaybackSignals.firstFrameBudget(
             kind: .mpv, noProgress: false, downloadSpeed: 0), 18)
-        // AVPlayer：accessLog 到达前给满 10s（不再 3s 误杀，盖住 2MB moov 慢代理窗口），有进展/下载中给 12s，高速下载给 15s。
+        // AVPlayer：accessLog 到达前给满 12s（盖住 2.4MB 尾部 moov 慢代理窗口），有进展/下载中给 14s，高速下载给 15s。
         XCTAssertEqual(PlaybackSignals.firstFrameBudget(
-            kind: .avPlayer, noProgress: true, downloadSpeed: 0), 10)
+            kind: .avPlayer, noProgress: true, downloadSpeed: 0), 12)
         XCTAssertEqual(PlaybackSignals.firstFrameBudget(
             kind: .avPlayer, noProgress: true,
             downloadSpeed: 512 * 1024), 15)
         XCTAssertEqual(PlaybackSignals.firstFrameBudget(
-            kind: .avPlayer, noProgress: false, downloadSpeed: 0), 12)
+            kind: .avPlayer, noProgress: false, downloadSpeed: 0), 14)
+        // 纯音频后缀判定（有声无画快检豁免）。
+        XCTAssertTrue(AVPlayerEngine.isAudioOnlyFormat(
+            PlayResult(url: "https://example.com/a.mp3", headers: [:], format: nil)))
+        XCTAssertTrue(AVPlayerEngine.isAudioOnlyFormat(
+            PlayResult(url: "https://example.com/stream", headers: [:], format: "aac")))
+        XCTAssertFalse(AVPlayerEngine.isAudioOnlyFormat(
+            PlayResult(url: "https://example.com/play.m3u8", headers: [:], format: "m3u8")))
+        XCTAssertFalse(AVPlayerEngine.isAudioOnlyFormat(
+            PlayResult(url: "https://example.com/play.mp4", headers: [:], format: "mp4")))
         // 另一引擎已在失败记忆中：严禁乒乓切回。
         XCTAssertEqual(PlaybackSignals.watchdogAction(
             waited: 12, budget: 8, allowAutoSwitch: true,
