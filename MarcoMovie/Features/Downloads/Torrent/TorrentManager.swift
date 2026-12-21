@@ -58,10 +58,33 @@ final class BTRuntimeAPI {
         lock.unlock()
 
         let start = CFAbsoluteTimeGetCurrent()
-        var candidates = ["@rpath/BTRuntime.framework/BTRuntime"]
+        // 优先 privateFrameworksURL（兼容 LiveContainer 路径重映射），并按依赖链显式预加载
+        // OpenSSL -> LibTorrent -> BTRuntime：预编译 LibTorrent.framework 的 LC_RPATH 不含 @loader_path/..，
+        // 先以绝对路径加载 OpenSSL/LibTorrent 让 dyld 按 install_name 命中已映射映像，彻底脱离 @executable_path 赌博。
+        var fwDirs: [URL] = []
         if let fwDir = Bundle.main.privateFrameworksURL {
-            candidates.append(fwDir.appendingPathComponent("BTRuntime.framework/BTRuntime").path)
+            fwDirs.append(fwDir)
         }
+        let bundleFwDir = Bundle.main.bundleURL.appendingPathComponent("Frameworks", isDirectory: true)
+        if !fwDirs.contains(where: { $0.standardizedFileURL.path == bundleFwDir.standardizedFileURL.path }) {
+            fwDirs.append(bundleFwDir)
+        }
+        for dep in ["OpenSSL.framework/OpenSSL", "LibTorrent.framework/LibTorrent"] {
+            var depLoaded = false
+            for dir in fwDirs {
+                let p = dir.appendingPathComponent(dep).path
+                if FileManager.default.fileExists(atPath: p),
+                   dlopen(p, RTLD_NOW | RTLD_GLOBAL) != nil {
+                    depLoaded = true
+                    break
+                }
+            }
+            if !depLoaded {
+                _ = dlopen("@rpath/\(dep)", RTLD_NOW | RTLD_GLOBAL)
+            }
+        }
+        var candidates = fwDirs.map { $0.appendingPathComponent("BTRuntime.framework/BTRuntime").path }
+        candidates.append("@rpath/BTRuntime.framework/BTRuntime")
         var handle: UnsafeMutableRawPointer?
         var errMsg = ""
         for path in candidates {

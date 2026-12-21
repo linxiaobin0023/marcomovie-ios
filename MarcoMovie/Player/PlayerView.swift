@@ -1528,11 +1528,10 @@ struct PlayerView: View {
     private var episodeDrawerOverlay: some View {
         GeometryReader { geo in
             let isLandscape = geo.size.width > geo.size.height
-            let drawerWidth = isLandscape
-                ? min(max(geo.size.width * 0.34, 280), 340, max(geo.size.width - 64, 240))
-                : min(max(geo.size.width - 28, 280), 340)
+            let drawerWidth = min(isLandscape ? max(geo.size.width * 0.26, 240) : 260,
+                                  280, max(geo.size.width - 64, 220))
             ZStack(alignment: .trailing) {
-                Color.black.opacity(showEpisodes ? 0.55 : 0)
+                Color.black.opacity(showEpisodes ? 0.45 : 0)
                     .ignoresSafeArea()
                     .onTapGesture { closeEpisodes() }
                     .allowsHitTesting(showEpisodes)
@@ -1673,16 +1672,7 @@ struct PlayerView: View {
         }
         .frame(width: width)
         .frame(maxHeight: .infinity)
-        .background(
-            RoundedRectangle(cornerRadius: 22, style: .continuous)
-                .fill(Color(white: 0.09).opacity(0.95))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 22, style: .continuous)
-                .stroke(Color.white.opacity(0.16), lineWidth: 0.7)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
-        .shadow(color: .black.opacity(0.45), radius: 22, x: -4, y: 0)
+        .mmPlayerGlass(radius: 22)
         .padding(.trailing, 10)
         .padding(.vertical, 10)
         // 手势隔离：面板内点按/滑动不穿透到下层控制层手势

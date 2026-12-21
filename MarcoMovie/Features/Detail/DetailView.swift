@@ -888,7 +888,7 @@ struct DetailView: View {
                             } else {
                                 Image(systemName: "speedometer").font(.system(size: 12, weight: .semibold))
                             }
-                            Text(isTestingLineSpeeds ? "测速中…" : (lineSpeeds.isEmpty ? "测速" : "重测"))
+                            Text(isTestingLineSpeeds ? "检测中…" : (lineSpeeds.isEmpty ? "测响应" : "重测"))
                                 .font(.system(size: 12, weight: .semibold))
                         }
                         .foregroundColor(.white.opacity(0.88))
@@ -897,7 +897,7 @@ struct DetailView: View {
                     }
                     .buttonStyle(MMPressStyle(scale: 0.95))
                     .disabled(isTestingLineSpeeds)
-                    .accessibilityLabel("测试各线路延迟")
+                    .accessibilityLabel("测试各线路首包响应延迟")
                 }
             }
             .padding(.horizontal, MMDesign.Space.page)

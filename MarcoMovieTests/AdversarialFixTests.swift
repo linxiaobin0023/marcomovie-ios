@@ -613,6 +613,13 @@ final class AdversarialFixTests: XCTestCase {
         XCTAssertEqual(decodedSettings, settings)
         XCTAssertEqual(decodedAccount, account)
         XCTAssertGreaterThan(SecretVault.decryptInvocationCountForTests, beforeDecode)
+
+        // Keychain 无条目/无权限（无签名测试 -34018 / -4）允许降级 vault.key；锁屏等瞬时错严禁覆盖旧钥。
+        XCTAssertTrue(SecretVault.canGenerateNewKey(forKeychainStatus: errSecItemNotFound))
+        XCTAssertTrue(SecretVault.canGenerateNewKey(forKeychainStatus: errSecMissingEntitlement))
+        XCTAssertTrue(SecretVault.canGenerateNewKey(forKeychainStatus: errSecUnimplemented))
+        XCTAssertFalse(SecretVault.canGenerateNewKey(forKeychainStatus: errSecInteractionNotAllowed))
+        XCTAssertFalse(SecretVault.canGenerateNewKey(forKeychainStatus: errSecAuthFailed))
     }
 }
 

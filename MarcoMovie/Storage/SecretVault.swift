@@ -166,8 +166,10 @@ enum SecretVault {
             }
             return resolved
         }
-        // Keychain 有条目但读失败/长度异常：瞬时错误，不生成新钥。
-        guard status == errSecItemNotFound else {
+        // 仅在明确无条目（errSecItemNotFound）或当前环境无 Keychain 权限（无签名测试/LiveContainer
+        // 常见 errSecMissingEntitlement / errSecUnimplemented）时允许新生成密钥并落盘 vault.key (0600)；
+        // 锁屏等瞬时错误（errSecInteractionNotAllowed 等）依然严格抛错，绝不覆盖旧密钥。
+        guard Self.canGenerateNewKey(forKeychainStatus: status) else {
             throw VaultError.keyUnavailable("Keychain 状态 \(status)")
         }
         let k = SymmetricKey(size: .bits256)
@@ -178,6 +180,12 @@ enum SecretVault {
         AppLogger.shared.log("VAULT", "已生成新加密密钥")
         cachedKey = k
         return k
+    }
+
+    static func canGenerateNewKey(forKeychainStatus status: OSStatus) -> Bool {
+        status == errSecItemNotFound
+            || status == errSecMissingEntitlement
+            || status == errSecUnimplemented
     }
 
     private static func keychainLoad() -> (Data?, OSStatus) {

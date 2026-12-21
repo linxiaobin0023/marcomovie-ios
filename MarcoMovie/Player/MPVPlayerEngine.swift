@@ -91,10 +91,13 @@ final class MPVRuntimeAPI {
         lock.unlock()
 
         let start = CFAbsoluteTimeGetCurrent()
-        var candidates = ["@rpath/MPVRuntime.framework/MPVRuntime"]
+        // 优先 Bundle.main.privateFrameworksURL（兼容 LiveContainer 路径重映射），再回退 bundleURL/Frameworks 与 @rpath。
+        var candidates: [String] = []
         if let fwDir = Bundle.main.privateFrameworksURL {
             candidates.append(fwDir.appendingPathComponent("MPVRuntime.framework/MPVRuntime").path)
         }
+        candidates.append(Bundle.main.bundleURL.appendingPathComponent("Frameworks/MPVRuntime.framework/MPVRuntime").path)
+        candidates.append("@rpath/MPVRuntime.framework/MPVRuntime")
         var handle: UnsafeMutableRawPointer?
         var errMsg = ""
         for path in candidates {

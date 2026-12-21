@@ -189,6 +189,7 @@ targets:
           - "$(inherited)"
           - "@executable_path/Frameworks"
           - "@loader_path/Frameworks"
+          - "@loader_path/.."
       configs:
         Debug:
           ENABLE_TESTABILITY: NO
@@ -299,6 +300,7 @@ targets:
           - "$(inherited)"
           - "@executable_path/Frameworks"
           - "@loader_path/Frameworks"
+          - "@loader_path/.."
       configs:
         Debug:
           ENABLE_TESTABILITY: NO

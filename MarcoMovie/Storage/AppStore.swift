@@ -230,14 +230,8 @@ final class AppStore: ObservableObject {
             let reconciledChanged = (beforeReconcile != currentSourceId)
             AppLogger.shared.log("STORE", "已加载 store.json v\(file.version)：源 \(sources.count) / 收藏 \(favorites.count) / 历史 \(history.count)")
 
-            // v3 → v4 一次性迁移：将默认播放器从旧版 preferMPV=true 切回系统 AVPlayer 秒播
-            // （用户后续在设置页手动开启 preferMPV 仍会持久化生效）。
-            if file.version < 4, settings.preferMPVPlayer {
-                settings.preferMPVPlayer = false
-                AppLogger.shared.log("STORE", "v\(file.version)→v4 迁移：默认播放器切为系统 AVPlayer（MP4/HLS 秒播）")
-            }
-
             // 仅对旧版本迁移或回落修正了失效源 ID 时才异步写盘；正常冷启动零磁盘写回。
+            // 注意：绝不强制翻转用户可能主动开启过的 preferMPVPlayer（新装默认值已为 false）。
             if file.version < Self.currentVersion {
                 let rawCopy = data
                 let oldVersion = file.version

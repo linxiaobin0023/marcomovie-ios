@@ -4,7 +4,7 @@ import Foundation
 #if MM_CSP_JVM
 /// CSPRuntime.framework 按需动态加载器：
 /// 将 ~6.5MB、含 3,968 个 Pre-main 静态构造器的 OpenJDK Zero 彻底移出主二进制；
-/// 冷启动零映射、零构造器开销，仅首次使用 CSP 源时在 CspWorker 后台大栈线程 dlopen(RTLD_LOCAL)。
+/// 冷启动零映射、零构造器开销，仅首次使用 CSP 源时在 CspWorker 后台大栈线程 dlopen(RTLD_GLOBAL)。
 final class CSPRuntimeAPI {
     typealias StartFn = @convention(c) (
         UnsafePointer<CChar>?, UnsafePointer<CChar>?, UnsafePointer<CChar>?,
@@ -222,10 +222,12 @@ final class NativeJvmRuntime: JvmRuntime {
         let javaHome = frameworkDir
         let hostJar = frameworkDir.appendingPathComponent("host.jar")
         #if MM_CSP_JVM
+        // 检查真实实体文件 lib/lib/modules（HotSpot os::set_boot_path 实际读取路径），
+        // 不依赖软链 lib/modules，避免 LiveContainer 解压丢软链时误报缺失。
         guard FileManager.default.fileExists(
-            atPath: javaHome.appendingPathComponent("lib/modules").path) else {
+            atPath: javaHome.appendingPathComponent("lib/lib/modules").path) else {
             throw EngineError.parse(
-                "CSPRuntime.framework 内缺 lib/modules（csp-xcode-postbuild 未安装 java_bundle？）")
+                "CSPRuntime.framework 内缺 lib/lib/modules（csp-xcode-postbuild 未安装 java_bundle？）")
         }
         guard FileManager.default.fileExists(atPath: hostJar.path) else {
             throw EngineError.parse("CSPRuntime.framework 内缺 host.jar（先跑 scripts/build-host-jar.sh）")
