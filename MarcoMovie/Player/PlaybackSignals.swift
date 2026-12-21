@@ -94,6 +94,22 @@ enum PlaybackSignals {
                 || (hasPlaybackRestarted && duration > 0)
         }
     }
+
+    /// 是否进入下一集末尾真预缓冲窗口（剩余 ≤ 35s，含片尾跳过点；短视频 < 40s 播过半即触发）。
+    static func shouldPrebufferNextEpisode(currentTime: Double,
+                                           duration: Double,
+                                           outroStart: Double) -> Bool {
+        let effectiveEnd: Double
+        if outroStart > 0 && (duration <= 0 || outroStart < duration) {
+            effectiveEnd = outroStart
+        } else {
+            effectiveEnd = duration
+        }
+        guard effectiveEnd > 10, currentTime > 0 else { return false }
+        let remaining = effectiveEnd - currentTime
+        let window = effectiveEnd < 40 ? min(effectiveEnd * 0.5, 15) : 35
+        return remaining > 0 && remaining <= window
+    }
 }
 
 /// 最新令牌门：多任务竞态时只有最后一次发起的任务可提交结果，

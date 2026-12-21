@@ -13,6 +13,11 @@ import Foundation
 ///
 /// 失败静默降级返回原始 `PlayResult`，绝不阻塞正常起播。
 enum PlayURLPreResolver {
+    enum LineProbeResult: Equatable {
+        case reachable(ms: Int)
+        case failed(statusCode: Int?)
+    }
+
     private static let cacheTTL: TimeInterval = 120
     private static let maxCacheEntries = 64
     private static let maxHops = 2
@@ -68,6 +73,39 @@ enum PlayURLPreResolver {
             cache.removeAll()
             inFlight.removeAll()
         }
+    }
+
+    /// 轻量线路测速探针：跟踪最多 2 跳 302 并在收到响应头瞬间截停（零媒体体流量消耗），
+    /// 返回首包 RTT 毫秒数或 HTTP/网络失败码，供详情页线路一键测速。
+    static func probeFirstByteLatency(result: PlayResult,
+                                      timeout: TimeInterval = 2.5) async -> LineProbeResult {
+        guard let startURL = URL(string: result.url),
+              let scheme = startURL.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else {
+            return .failed(statusCode: nil)
+        }
+        let startedAt = Date()
+        var currentURL = startURL
+        var currentHeaders = result.headers
+        for _ in 0...maxHops {
+            let remaining = timeout - Date().timeIntervalSince(startedAt)
+            if remaining < 0.25 { return .failed(statusCode: nil) }
+            let outcome = await probeSingleHop(url: currentURL, headers: currentHeaders, timeout: remaining)
+            switch outcome {
+            case .redirect(let nextURL):
+                guard isAllowedRedirect(from: currentURL, to: nextURL, headers: currentHeaders) else {
+                    return .failed(statusCode: nil)
+                }
+                currentHeaders = sanitizedHeaders(currentHeaders, from: currentURL, to: nextURL)
+                currentURL = nextURL
+            case .response:
+                let ms = max(Int(Date().timeIntervalSince(startedAt) * 1000), 1)
+                return .reachable(ms: ms)
+            case .failed(_, let statusCode):
+                return .failed(statusCode: statusCode)
+            }
+        }
+        return .failed(statusCode: nil)
     }
 
     // MARK: - 纯逻辑辅助（可直接单测）
@@ -268,7 +306,7 @@ enum PlayURLPreResolver {
     private enum HopOutcome {
         case redirect(URL)
         case response(contentType: String?)
-        case failed(retryable: Bool)
+        case failed(retryable: Bool, statusCode: Int? = nil)
     }
 
     /// 遇到源站瞬时断连/超时（如 nginx 5s 空断开）极速重试 1 次，其余立即返回。
@@ -276,7 +314,7 @@ enum PlayURLPreResolver {
                                           headers: [String: String],
                                           timeout: TimeInterval) async -> HopOutcome {
         let first = await probeSingleHop(url: url, headers: headers, timeout: timeout)
-        if case .failed(let retryable) = first, retryable {
+        if case .failed(let retryable, _) = first, retryable {
             return await probeSingleHop(url: url, headers: headers, timeout: min(timeout, 2.0))
         }
         return first
@@ -370,6 +408,8 @@ enum PlayURLPreResolver {
                     complete(.response(contentType: ct))
                     return
                 }
+                complete(.failed(retryable: false, statusCode: http.statusCode))
+                return
             }
             complete(.failed(retryable: false))
         }

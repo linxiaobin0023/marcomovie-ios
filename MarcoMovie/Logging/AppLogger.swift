@@ -22,10 +22,14 @@ final class AppLogger: ObservableObject {
     private var ringHead = 0
     private var ringCount = 0
 
-    // 后台批量写盘缓冲（告别每行 fsync）。
+    // 后台批量写盘缓冲（告别每行 fsync）；Release 版压到 2MB×2 控制真机空间占用。
     private var handle: FileHandle?
     private var currentFileSize: UInt64 = 0
-    private let maxFileBytes: UInt64 = 5 * 1024 * 1024 // 5 MB 轮转
+    #if DEBUG
+    private let maxFileBytes: UInt64 = 5 * 1024 * 1024 // Debug 5 MB 轮转
+    #else
+    private let maxFileBytes: UInt64 = 2 * 1024 * 1024 // Release 2 MB 轮转（总上限 4 MB）
+    #endif
     private var pendingData = Data()
     private let flushBytesThreshold = 8 * 1024
     private var flushTimerScheduled = false

@@ -73,6 +73,12 @@ struct DetailView: View {
     @State private var lineFailoverTried: Set<String> = []
     @State private var lineFailoverCount = 0
     @State private var inlineAutoLineNotice: String? = nil
+    /// 线路并发测速结果（key=line.name）与进行中任务（点播/离页自动取消不抢带宽）。
+    @State private var lineSpeeds: [String: PlayURLPreResolver.LineProbeResult] = [:]
+    @State private var isTestingLineSpeeds = false
+    @State private var lineSpeedTask: Task<Void, Never>? = nil
+    /// 小窗已触发末尾预缓冲的当前集标识（防重复触发）。
+    @State private var inlinePrebufferedNextForEpisodeId: String? = nil
 
     private struct InlinePlayback: Identifiable {
         /// 全屏返回同步剧集时沿用同一 id，小窗视图不重建（重建会
@@ -384,6 +390,9 @@ struct DetailView: View {
             prebufferGate.invalidate()
             preloadTasks.values.forEach { $0.cancel() }
             preloadTasks.removeAll()
+            lineSpeedTask?.cancel()
+            lineSpeedTask = nil
+            isTestingLineSpeeds = false
             playerSession.stopAll()
         }
     }
@@ -581,6 +590,7 @@ struct DetailView: View {
                             store.updateHistoryProgress(itemId: displayItem.id, sourceId: source.id,
                                                         episodeTitle: inline.episode.title,
                                                         positionSeconds: position, durationSeconds: duration)
+                            maybePrebufferNextFromInline(inline: inline, position: position, duration: duration)
                         },
                         onFirstFrameConfirmed: {
                             inlineAutoLineNotice = nil
@@ -858,7 +868,32 @@ struct DetailView: View {
 
     private func linesPicker(_ detail: MediaDetail) -> some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("清晰度 / 线路").font(.system(size: 17, weight: .semibold)).foregroundColor(.white).padding(.horizontal, MMDesign.Space.page)
+            HStack {
+                Text("清晰度 / 线路").font(.system(size: 17, weight: .semibold)).foregroundColor(.white)
+                Spacer()
+                if detail.lines.count > 1 {
+                    Button {
+                        runLineSpeedTest(detail.lines)
+                    } label: {
+                        HStack(spacing: 5) {
+                            if isTestingLineSpeeds {
+                                ProgressView().tint(.white).scaleEffect(0.65)
+                            } else {
+                                Image(systemName: "speedometer").font(.system(size: 12, weight: .semibold))
+                            }
+                            Text(isTestingLineSpeeds ? "测速中…" : (lineSpeeds.isEmpty ? "测速" : "重测"))
+                                .font(.system(size: 12, weight: .semibold))
+                        }
+                        .foregroundColor(.white.opacity(0.88))
+                        .padding(.horizontal, 10).frame(height: 28)
+                        .background(.white.opacity(0.12), in: Capsule())
+                    }
+                    .buttonStyle(MMPressStyle(scale: 0.95))
+                    .disabled(isTestingLineSpeeds)
+                    .accessibilityLabel("测试各线路延迟")
+                }
+            }
+            .padding(.horizontal, MMDesign.Space.page)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
                     ForEach(Array(detail.lines.enumerated()), id: \.offset) { index, line in
@@ -872,6 +907,9 @@ struct DetailView: View {
                                 }
                                 Text(line.name)
                                     .font(.system(size: 13, weight: .semibold))
+                                if let probe = lineSpeeds[line.name] {
+                                    speedBadge(probe, selected: selectedLineIndex == index)
+                                }
                                 if index == Self.recommendedLineIndex(detail.lines) {
                                     Text("推荐")
                                         .font(.system(size: 10.5, weight: .heavy))
@@ -1608,10 +1646,105 @@ struct DetailView: View {
         }
     }
 
+    /// 线路延迟徽章：绿 < 600ms / 黄 600~1800ms / 红 失败或超时。
+    @ViewBuilder
+    private func speedBadge(_ probe: PlayURLPreResolver.LineProbeResult, selected: Bool) -> some View {
+        switch probe {
+        case .reachable(let ms):
+            let color: Color = ms < 600 ? MMDesign.success
+                : (ms < 1800 ? Color(red: 0.95, green: 0.72, blue: 0.22) : Color(red: 0.95, green: 0.42, blue: 0.38))
+            Text("\(ms)ms")
+                .font(.system(size: 10.5, weight: .bold).monospacedDigit())
+                .foregroundColor(selected ? color : color)
+                .padding(.horizontal, 5).frame(height: 17)
+                .background(color.opacity(selected ? 0.16 : 0.18), in: Capsule())
+        case .failed(let code):
+            let text = code.map { "\($0)" } ?? "超时"
+            let red = Color(red: 0.95, green: 0.36, blue: 0.34)
+            Text(text)
+                .font(.system(size: 10.5, weight: .bold).monospacedDigit())
+                .foregroundColor(red)
+                .padding(.horizontal, 5).frame(height: 17)
+                .background(red.opacity(0.18), in: Capsule())
+        }
+    }
+
+    /// 并发测速（最多 4 并发，每线 2.5s 超时，仅读响应头不拉视频体，点播或离页自动取消）。
+    private func runLineSpeedTest(_ lines: [PlayLine]) {
+        lineSpeedTask?.cancel()
+        lineSpeeds = [:]
+        isTestingLineSpeeds = true
+        let source = self.source
+        let targets = lines.compactMap { line -> (String, PlayEpisode)? in
+            guard let ep = line.episodes.first else { return nil }
+            return (line.name, ep)
+        }
+        lineSpeedTask = Task {
+            defer {
+                Task { @MainActor in isTestingLineSpeeds = false }
+            }
+            let engine = EngineRegistry.shared.engine(for: source)
+            let batchSize = 4
+            for batchStart in stride(from: 0, to: targets.count, by: batchSize) {
+                guard !Task.isCancelled else { return }
+                let batch = targets[batchStart..<min(batchStart + batchSize, targets.count)]
+                await withTaskGroup(of: (String, PlayURLPreResolver.LineProbeResult).self) { group in
+                    for (lineName, ep) in batch {
+                        group.addTask {
+                            guard !Task.isCancelled else { return (lineName, .failed(statusCode: nil)) }
+                            do {
+                                let playRes = try await engine.play(config: source, episode: ep)
+                                let probe = await PlayURLPreResolver.probeFirstByteLatency(result: playRes, timeout: 2.5)
+                                return (lineName, probe)
+                            } catch {
+                                return (lineName, .failed(statusCode: nil))
+                            }
+                        }
+                    }
+                    for await (lineName, probe) in group {
+                        guard !Task.isCancelled else { return }
+                        await MainActor.run {
+                            lineSpeeds[lineName] = probe
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// 小窗播到最后 35s 时触发下一集真预缓冲（排入 AVQueuePlayer）。
+    private func maybePrebufferNextFromInline(inline: InlinePlayback, position: Double, duration: Double) {
+        guard inlinePrebufferedNextForEpisodeId != inline.episode.id,
+              playerSession.kind(for: inline.result) == .avPlayer,
+              PlaybackSignals.shouldPrebufferNextEpisode(currentTime: position, duration: duration, outroStart: 0),
+              let detail,
+              let line = detail.lines.first(where: { $0.name == inline.lineName }),
+              let idx = line.episodes.firstIndex(where: { $0.id == inline.episode.id || $0.title == inline.episode.title }),
+              idx + 1 < line.episodes.count else { return }
+        inlinePrebufferedNextForEpisodeId = inline.episode.id
+        let nextEp = line.episodes[idx + 1]
+        let expectedId = inline.episode.id
+        Task {
+            guard let nextRes = try? await resolveEpisodeWithPreload(line: line, episode: nextEp),
+                  !Task.isCancelled else { return }
+            await MainActor.run {
+                guard self.inline?.episode.id == expectedId,
+                      self.playerSession.kind(for: inline.result) == .avPlayer,
+                      PlayerEngineSelection.preferredKind(for: nextRes) == .avPlayer else { return }
+                self.sharedEngine.prebufferNext(result: nextRes)
+            }
+        }
+    }
+
     /// 点播入口：同步（同帧）置解析状态让浮层立即出现，再起异步任务。
     /// 此前状态在 Task 里才置，任务调度+0.28s 淡入，感知为没反应。
     private func beginPlay(_ episode: PlayEpisode, lineName: String,
                            isAutoLineFailover: Bool = false) {
+        // 开始播放立刻停止线路测速，绝不与起播抢带宽。
+        lineSpeedTask?.cancel()
+        lineSpeedTask = nil
+        isTestingLineSpeeds = false
+        inlinePrebufferedNextForEpisodeId = nil
         if !isAutoLineFailover {
             lineFailoverTried.removeAll()
             lineFailoverCount = 0
@@ -1621,10 +1754,15 @@ struct DetailView: View {
         let generation = playGeneration
         resolvingEpisodeId = episode.id
         resolvingSince = Date()
-        // 切集/换线即时响应：彻底停掉旧集网络拉流（避免旧集抢新集带宽）+ 小窗显示
-        // 「正在切换到…」，不等解析回来才有动静；解析失败在 play() 里恢复旧集播放。
+        // 切集/换线即时响应：若目标正好已在 AVQueuePlayer 末尾预缓冲队列中，保留队列仅暂停旧集以实现零重载接管；
+        // 其余情况彻底停掉旧集网络拉流，避免旧集抢新集带宽。
         if let inline, inline.episode.id != episode.id || inline.lineName != lineName {
-            playerSession.stopAll()
+            let cachedTargetURL = validPreloaded(preloadKey(episode, lineName: lineName))?.url
+            if let cachedTargetURL, sharedEngine.queuedNextURL == cachedTargetURL {
+                sharedEngine.pause()
+            } else {
+                playerSession.stopAll()
+            }
         }
         inlineDidAutoFallback = false
         Task { await play(episode, lineName: lineName, generation: generation,

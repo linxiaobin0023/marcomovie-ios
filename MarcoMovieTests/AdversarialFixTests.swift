@@ -288,4 +288,174 @@ final class AdversarialFixTests: XCTestCase {
         XCTAssertTrue(fm.fileExists(atPath: freshZero.path))
         XCTAssertTrue(fm.fileExists(atPath: oldOther.path))
     }
+
+    // MARK: - 下一集末尾 35s 真预缓冲窗口 + AVQueuePlayer 零重载接管
+
+    func testShouldPrebufferNextEpisodeWindow() {
+        // 45 分钟正片：剩余 40s 不触发，剩余 35s 及以内触发。
+        XCTAssertFalse(PlaybackSignals.shouldPrebufferNextEpisode(
+            currentTime: 2660, duration: 2700, outroStart: 0))
+        XCTAssertTrue(PlaybackSignals.shouldPrebufferNextEpisode(
+            currentTime: 2665, duration: 2700, outroStart: 0))
+        // 设了片尾跳过点（2580s）：按片尾点前 35s 提前触发。
+        XCTAssertFalse(PlaybackSignals.shouldPrebufferNextEpisode(
+            currentTime: 2540, duration: 2700, outroStart: 2580))
+        XCTAssertTrue(PlaybackSignals.shouldPrebufferNextEpisode(
+            currentTime: 2550, duration: 2700, outroStart: 2580))
+        // 短视频（15s）：播过半（剩余 <= 7.5s）触发。
+        XCTAssertFalse(PlaybackSignals.shouldPrebufferNextEpisode(
+            currentTime: 6, duration: 15, outroStart: 0))
+        XCTAssertTrue(PlaybackSignals.shouldPrebufferNextEpisode(
+            currentTime: 8, duration: 15, outroStart: 0))
+        // 未起播或极短/未知时长不触发。
+        XCTAssertFalse(PlaybackSignals.shouldPrebufferNextEpisode(
+            currentTime: 0, duration: 2700, outroStart: 0))
+        XCTAssertFalse(PlaybackSignals.shouldPrebufferNextEpisode(
+            currentTime: 5, duration: 8, outroStart: 0))
+    }
+
+    @MainActor
+    func testAVPlayerEngineQueuePrebufferAndAdvance() {
+        let engine = AVPlayerEngine()
+        defer { engine.stop() }
+        let ep1 = PlayResult(url: "https://example.com/ep1.mp4", headers: [:], format: "mp4")
+        let ep2 = PlayResult(url: "https://example.com/ep2.mp4", headers: [:], format: "mp4")
+
+        engine.load(result: ep1, startAt: 0)
+        XCTAssertEqual(engine.player.actionAtItemEnd, .pause)
+        XCTAssertEqual(engine.player.items().count, 1)
+
+        // 排入下一集预缓冲队列。
+        engine.prebufferNext(result: ep2)
+        XCTAssertEqual(engine.queuedNextURL, ep2.url)
+        XCTAssertEqual(engine.player.items().count, 2)
+        let queuedItem = engine.player.items().last
+
+        // 切到 ep2（startAt=0）：零重载 advanceToNextItem 直接复用同一个 AVPlayerItem 实例！
+        engine.load(result: ep2, startAt: 0)
+        XCTAssertNil(engine.queuedNextURL)
+        XCTAssertEqual(engine.loadedURL, ep2.url)
+        XCTAssertTrue(engine.player.currentItem === queuedItem)
+
+        // stop() 彻底清空队列与预缓冲。
+        engine.prebufferNext(result: ep1)
+        XCTAssertEqual(engine.queuedNextURL, ep1.url)
+        engine.stop()
+        XCTAssertNil(engine.queuedNextURL)
+        XCTAssertTrue(engine.player.items().isEmpty)
+    }
+
+    // MARK: - 线路并发测速探针（200 / 302 / 502）
+
+    func testLineProbeFirstByteLatency() async {
+        // 无效地址直接返回失败。
+        let invalid = await PlayURLPreResolver.probeFirstByteLatency(
+            result: PlayResult(url: "not-a-url", headers: [:], format: nil),
+            timeout: 1.0)
+        XCTAssertEqual(invalid, .failed(statusCode: nil))
+
+        // 真实回环 HTTP 服务：覆盖 200 可达、302->200 跳转可达、502 失败码识别。
+        guard let server = LocalProbeStubServer.start() else {
+            XCTFail("本地测速测试服务启动失败")
+            return
+        }
+        defer { server.stop() }
+
+        let ok = await PlayURLPreResolver.probeFirstByteLatency(
+            result: PlayResult(url: "http://127.0.0.1:\(server.port)/ok.mp4", headers: [:], format: "mp4"),
+            timeout: 2.0)
+        if case .reachable(let ms) = ok {
+            XCTAssertGreaterThan(ms, 0)
+            XCTAssertLessThan(ms, 2000)
+        } else {
+            XCTFail("期望 reachable，实际 \(ok)")
+        }
+
+        let redir = await PlayURLPreResolver.probeFirstByteLatency(
+            result: PlayResult(url: "http://127.0.0.1:\(server.port)/redir.mp4", headers: [:], format: "mp4"),
+            timeout: 2.0)
+        if case .reachable(let ms) = redir {
+            XCTAssertGreaterThan(ms, 0)
+        } else {
+            XCTFail("期望 302 跳转 reachable，实际 \(redir)")
+        }
+
+        let bad = await PlayURLPreResolver.probeFirstByteLatency(
+            result: PlayResult(url: "http://127.0.0.1:\(server.port)/bad.mp4", headers: [:], format: "mp4"),
+            timeout: 2.0)
+        XCTAssertEqual(bad, .failed(statusCode: 502))
+    }
+}
+
+/// 极简本地 POSIX Socket HTTP 桩（零外部依赖，仅单测测速探针用）。
+private final class LocalProbeStubServer {
+    let port: UInt16
+    private let listenFD: Int32
+    private var running = true
+
+    private init(port: UInt16, listenFD: Int32) {
+        self.port = port
+        self.listenFD = listenFD
+    }
+
+    static func start() -> LocalProbeStubServer? {
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return nil }
+        var yes: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        let bound = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bound == 0, Darwin.listen(fd, 8) == 0 else { Darwin.close(fd); return nil }
+        var assigned = sockaddr_in()
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &assigned) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.getsockname(fd, $0, &len)
+            }
+        }
+        let port = UInt16(bigEndian: assigned.sin_port)
+        let server = LocalProbeStubServer(port: port, listenFD: fd)
+        DispatchQueue.global(qos: .userInitiated).async { server.loop() }
+        return server
+    }
+
+    private func loop() {
+        while running {
+            var clientAddr = sockaddr_in()
+            var clientLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let cfd = withUnsafeMutablePointer(to: &clientAddr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.accept(listenFD, $0, &clientLen)
+                }
+            }
+            if cfd < 0 { break }
+            var buf = [UInt8](repeating: 0, count: 1024)
+            let n = Darwin.read(cfd, &buf, buf.count)
+            let req = n > 0 ? String(decoding: buf.prefix(n), as: UTF8.self) : ""
+            let response: String
+            if req.contains("GET /redir.mp4") {
+                response = "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:\(port)/ok.mp4\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            } else if req.contains("GET /bad.mp4") {
+                response = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            } else {
+                response = "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nContent-Range: bytes 0-1/100\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK"
+            }
+            _ = response.withCString { Darwin.write(cfd, $0, strlen($0)) }
+            Darwin.close(cfd)
+        }
+    }
+
+    func stop() {
+        running = false
+        Darwin.shutdown(listenFD, SHUT_RDWR)
+        Darwin.close(listenFD)
+    }
 }

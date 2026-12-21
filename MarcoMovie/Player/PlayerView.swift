@@ -114,6 +114,8 @@ struct PlayerView: View {
     @State private var didLoad = false
     @State private var didAutoFallback = false
     @State private var didPreloadNextForEpisode = false
+    @State private var didPrebufferNextForEpisode = false
+    @State private var nextPrebufferTask: Task<Void, Never>?
     @State private var fallbackWatchdog: Task<Void, Never>?
     /// 中途卡顿看门狗：首帧后缓冲超 20s 且进度未推进时提示。
     @State private var stallWatchdog: Task<Void, Never>?
@@ -637,6 +639,8 @@ struct PlayerView: View {
             cancelPendingSwitch()
             danmakuTask?.cancel()
             danmakuTask = nil
+            nextPrebufferTask?.cancel()
+            nextPrebufferTask = nil
             OrientationManager.restorePortrait()
             isViewVisible = false
             selectGeneration += 1
@@ -669,6 +673,7 @@ struct PlayerView: View {
             if isPlaying {
                 reportProgress()
                 checkSkipMarks()
+                maybePrebufferNextEpisode()
                 updateNowPlaying()
             }
         }
@@ -804,6 +809,35 @@ struct PlayerView: View {
               lines.indices.contains(currentLineIndex) else { return }
         didPreloadNextForEpisode = true
         onPreloadNextEpisode?(lines[currentLineIndex], next)
+    }
+
+    /// 末尾 35s 触发下一集真预缓冲：重新拿有效直链并排入 AVQueuePlayer（仅前 3s），
+    /// 自动连播或点「下一集」时零重载接管，告别切集再等 2~6s。
+    private func maybePrebufferNextEpisode() {
+        guard !didPrebufferNextForEpisode,
+              kind == .avPlayer,
+              let onResolveEpisode,
+              let next = nextEpisode,
+              lines.indices.contains(currentLineIndex),
+              PlaybackSignals.shouldPrebufferNextEpisode(
+                currentTime: currentTime,
+                duration: duration,
+                outroStart: skipMarks.outroStart
+              ) else { return }
+        didPrebufferNextForEpisode = true
+        let line = lines[currentLineIndex]
+        let expectedEp = currentEpisodeTitle
+        nextPrebufferTask?.cancel()
+        nextPrebufferTask = Task {
+            guard let nextResult = try? await onResolveEpisode(line, next),
+                  !Task.isCancelled else { return }
+            await MainActor.run {
+                guard isViewVisible, kind == .avPlayer,
+                      currentEpisodeTitle == expectedEp,
+                      PlayerEngineSelection.preferredKind(for: nextResult) == .avPlayer else { return }
+                avEngine.prebufferNext(result: nextResult)
+            }
+        }
     }
 
     private func playCurrent() {
@@ -1268,6 +1302,9 @@ struct PlayerView: View {
                 title = "\(mediaTitle) \(episode.title)"
                 didAutoFallback = false
                 didPreloadNextForEpisode = false
+                didPrebufferNextForEpisode = false
+                nextPrebufferTask?.cancel()
+                nextPrebufferTask = nil
                 endedHandled = false
                 // 抽屉切集清旧集超时卡/stall：此前 timeoutMessage
                 // 残留，新集已在加载仍盖着旧集失败卡且看门狗被挡。

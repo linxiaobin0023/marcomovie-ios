@@ -39,8 +39,9 @@ import UIKit
 /// 线程约定：所有公开方法在主线程调用；KVO 回调统一切回主线程更新
 /// `@Published` 状态。
 final class AVPlayerEngine: ObservableObject, PlayerEngine {
-    /// 底层播放器，供 `AVPlayerViewController` 挂载。
-    let player = AVPlayer()
+    /// 底层队列播放器（AVQueuePlayer 为 AVPlayer 子类，完全兼容 AVPlayerViewController/Layer），
+    /// actionAtItemEnd = .pause 保持原播放结束语义，同时支持末尾 35s 排队预缓冲下一集实现近 0ms 无缝连播。
+    let player = AVQueuePlayer()
 
     @Published private(set) var isPlaying = false
     @Published private(set) var currentTime: Double = 0
@@ -60,6 +61,10 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
     @Published private(set) var hasFirstFrame = false
     /// 当前已加载的直链（小窗→全屏共享引擎时据此免重加载/重缓冲）。
     private(set) var loadedURL: String?
+    /// 末尾预缓冲队列中的下一集直链（用于去重与单测验证）。
+    private(set) var queuedNextURL: String?
+    private var queuedNextItem: AVPlayerItem?
+    private var queuedNextResult: PlayResult?
     /// 本次 load 已耗时（秒）：预缓冲 item 进小窗前已卡很久时，
     /// 上层看门狗据此缩短等待，不再从零计 8s。
     var secondsSinceLoad: TimeInterval {
@@ -136,6 +141,8 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
     init() {
         // 秒播核心：不等系统攒够防卡顿缓冲，有数据就播（配合 playImmediately）。
         player.automaticallyWaitsToMinimizeStalling = false
+        // 保持播完自动停住触发 DidPlayToEndTime，由上层 PlayerView 统一更新集名/历史/弹幕后再推进队列。
+        player.actionAtItemEnd = .pause
         playerObservation = player.observe(\.timeControlStatus, options: [.new]) { [weak self] player, _ in
             let status = player.timeControlStatus
             DispatchQueue.main.async {
@@ -224,6 +231,7 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
         }
         seekWatchdog?.cancel()
         bufferRestoreWork?.cancel()
+        clearQueuedNext()
         player.pause()
     }
 
@@ -285,6 +293,49 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
         }
     }
 
+    /// 在当前集末尾（剩余 ≤ 35s）将下一集排入 AVQueuePlayer 轻量预缓冲（仅前 3s），
+    /// 切下一集或自动连播时直接 advanceToNextItem() 零重载接管，实现近 0ms 切集。
+    func prebufferNext(result: PlayResult) {
+        guard let currentItem = player.currentItem,
+              result.url != loadedURL,
+              result.url != queuedNextURL,
+              let url = URL(string: result.url),
+              ["http", "https", "file"].contains(url.scheme ?? "") else { return }
+        clearQueuedNext()
+        let asset = Self.cachedAsset(for: result, url: url)
+        let nextItem = AVPlayerItem(asset: asset)
+        nextItem.preferredForwardBufferDuration = 3
+        nextItem.canUseNetworkResourcesForLiveStreamingWhilePaused = true
+        let formatHint = result.format?.lowercased() ?? ""
+        let isHLS = formatHint.contains("m3u8") || formatHint.contains("hls")
+            || url.pathExtension.lowercased() == "m3u8"
+            || url.absoluteString.lowercased().contains(".m3u8")
+        if isHLS {
+            nextItem.preferredPeakBitRate = Self.initialPeakBitRate
+        }
+        guard player.canInsert(nextItem, after: currentItem) else { return }
+        player.insert(nextItem, after: currentItem)
+        queuedNextItem = nextItem
+        queuedNextResult = result
+        queuedNextURL = result.url
+        AppLogger.shared.log("PLAYER", "下一集排队预缓冲 host=\(url.host ?? "local") format=\(result.format ?? "未知")")
+    }
+
+    /// 清空并中止排队中的下一集预缓冲（切别的集/停止/离页时防僵尸下载）。
+    func clearQueuedNext() {
+        guard let qItem = queuedNextItem else { return }
+        let qResult = queuedNextResult
+        queuedNextItem = nil
+        queuedNextResult = nil
+        queuedNextURL = nil
+        qItem.cancelPendingSeeks()
+        qItem.asset.cancelLoading()
+        player.remove(qItem)
+        if let qResult, qResult.url != loadedURL {
+            Self.evictCachedAsset(for: qResult)
+        }
+    }
+
     /// 加载并从续播点开始（startAt<=0 等同普通 load）。
     func load(result: PlayResult, startAt: Double, forceFreshAsset: Bool = false) {
         let previousItem = player.currentItem
@@ -320,6 +371,7 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
         guard let url = URL(string: result.url),
               ["http", "https", "file"].contains(url.scheme ?? "") else {
             // 非法地址也要停旧 item 并取消其底层拉流，否则错误卡下旧集继续出声/占带宽。
+            clearQueuedNext()
             player.pause()
             player.replaceCurrentItem(with: nil)
             previousItem?.cancelPendingSeeks()
@@ -337,6 +389,63 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
         state = .loading
         loadedURL = result.url
 
+        let formatHint = result.format?.lowercased() ?? ""
+        let isHLS = formatHint.contains("m3u8") || formatHint.contains("hls")
+            || url.pathExtension.lowercased() == "m3u8"
+            || url.absoluteString.lowercased().contains(".m3u8")
+
+        // 零重载连播快路：目标正好是排队预缓冲好的下一集且状态健康，直接 advanceToNextItem 接管已缓冲数据。
+        if !forceFreshAsset, pendingStartAt == 0,
+           let qItem = queuedNextItem, queuedNextURL == result.url,
+           qItem.status != .failed,
+           player.items().contains(where: { $0 === qItem }) {
+            queuedNextItem = nil
+            queuedNextResult = nil
+            queuedNextURL = nil
+            if let previousItem, previousItem !== qItem {
+                previousItem.cancelPendingSeeks()
+                previousItem.asset.cancelLoading()
+                if let previousResult, previousResult.url != result.url {
+                    Self.evictCachedAsset(for: previousResult)
+                }
+            }
+            if isHLS {
+                qItem.preferredPeakBitRate = Self.initialPeakBitRate
+                peakBitRateCapped = true
+            }
+            qItem.preferredForwardBufferDuration = Self.initialForwardBuffer
+            observe(item: qItem)
+            player.advanceToNextItem()
+            if player.currentItem !== qItem {
+                player.replaceCurrentItem(with: qItem)
+            }
+            let alreadyReady = qItem.status == .readyToPlay
+            if alreadyReady {
+                readyLogged = true
+                state = .ready
+                if qItem.duration.seconds.isFinite { duration = qItem.duration.seconds }
+                let size = qItem.presentationSize
+                if size.width > 0, size.height > 0 { videoSize = size }
+                if let r = qItem.loadedTimeRanges.last?.timeRangeValue {
+                    let end = (r.start + r.duration).seconds
+                    if end.isFinite, end >= 0 { bufferedTime = end }
+                }
+            }
+            if wantsToPlay {
+                player.playImmediately(atRate: rate)
+                if alreadyReady, player.timeControlStatus == .playing, canConfirmVideoFrame(for: qItem) {
+                    isBuffering = false
+                    markFirstFrame()
+                }
+            }
+            AppLogger.shared.log(
+                "PLAYER",
+                "命中下一集预缓冲队列 host=\(url.host ?? "local") ready=\(alreadyReady) buffered=\(String(format: "%.1f", bufferedTime))s"
+            )
+            return
+        }
+
+        clearQueuedNext()
         let asset = Self.cachedAsset(for: result, url: url, forceFresh: forceFreshAsset)
         if let previousItem, previousItem.asset !== asset {
             // 切集/切线路/切预缓冲时立刻中止旧 AVURLAsset 底层网络任务，防止旧预缓冲流与新点播流抢占同一限速代理。
@@ -356,10 +465,6 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
         item.preferredForwardBufferDuration = Self.initialForwardBuffer
         item.canUseNetworkResourcesForLiveStreamingWhilePaused = true
         // HLS 首帧低码率抢出画，首帧后放开让 ABR 升档；MP4 等直链不适用。
-        let formatHint = result.format?.lowercased() ?? ""
-        let isHLS = formatHint.contains("m3u8") || formatHint.contains("hls")
-            || url.pathExtension.lowercased() == "m3u8"
-            || url.absoluteString.lowercased().contains(".m3u8")
         if isHLS {
             item.preferredPeakBitRate = Self.initialPeakBitRate
             peakBitRateCapped = true
@@ -428,8 +533,9 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
         }
         let stoppedItem = player.currentItem
         let stoppedResult = lastResult
+        clearQueuedNext()
         player.pause()
-        player.replaceCurrentItem(with: nil)
+        player.removeAllItems()
         // 关键：仅 replaceCurrentItem(nil) 时若 assetCache 仍强持有 AVURLAsset，
         // CoreMedia SEGPUMP 仍会继续在后台拉流 10s+；显式 cancelLoading 并淘汰缓存彻底断流。
         stoppedItem?.cancelPendingSeeks()
