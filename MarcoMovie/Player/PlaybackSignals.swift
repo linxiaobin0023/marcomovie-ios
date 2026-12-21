@@ -137,6 +137,19 @@ final class LatestTokenGate {
 enum LineFailoverPolicy {
     static let maxAutoSwitches = 2
 
+    /// 在目标线路中查找与当前集对应的剧集：精确集名优先，其次按集序号（0-based）兜底，最后落首集。
+    static func matchingEpisode(in line: PlayLine,
+                                episodeTitle: String,
+                                episodeIndex: Int?) -> PlayEpisode? {
+        if let exact = line.episodes.first(where: { $0.title == episodeTitle }) {
+            return exact
+        }
+        if let episodeIndex, line.episodes.indices.contains(episodeIndex) {
+            return line.episodes[episodeIndex]
+        }
+        return line.episodes.first
+    }
+
     static func nextCandidate(lines: [PlayLine],
                               currentLineIndex: Int,
                               episodeTitle: String,

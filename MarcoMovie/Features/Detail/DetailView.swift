@@ -79,6 +79,8 @@ struct DetailView: View {
     @State private var lineSpeedTask: Task<Void, Never>? = nil
     /// 小窗已触发末尾预缓冲的当前集标识（防重复触发）。
     @State private var inlinePrebufferedNextForEpisodeId: String? = nil
+    /// 小窗切换中展示的明确文案（同集换线路也能即时反馈，不受 episode.id 相同影响）。
+    @State private var switchingLabel: String? = nil
 
     private struct InlinePlayback: Identifiable {
         /// 全屏返回同步剧集时沿用同一 id，小窗视图不重建（重建会
@@ -131,10 +133,11 @@ struct DetailView: View {
             || (historyRecord != nil && inline == nil && detail == nil)
     }
 
-    /// 小窗内正在切换到的集名（点选集同帧就有状态，不等解析回来）。
+    /// 小窗内正在切换到的集/线路名（点选集或切线路同帧就有状态，不等解析回来）。
     private var switchingEpisodeTitle: String? {
-        guard let resolvingEpisodeId, let inline,
-              resolvingEpisodeId != inline.episode.id else { return nil }
+        guard inline != nil else { return nil }
+        if let switchingLabel { return switchingLabel }
+        guard let resolvingEpisodeId, resolvingEpisodeId != inline?.episode.id else { return nil }
         return detail?.lines.flatMap { $0.episodes }
             .first(where: { $0.id == resolvingEpisodeId })?.title
     }
@@ -143,67 +146,57 @@ struct DetailView: View {
     private var isFavorite: Bool { store.isFavorite(item: item, sourceId: source.id) }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: Theme.spacingL) {
-                header
-                if let tmdb = tmdb {
-                    tmdbSection(tmdb)
-                }
-                if isLoading && detail == nil {
-                    LoadingView(message: "加载详情…")
-                        .frame(minHeight: 200)
-                } else if let detail = detail {
-                    if detail.lines.isEmpty {
-                        EmptyStateView(title: "暂无播放线路",
-                                       message: "该条目没有返回可播放的线路。",
-                                       systemImage: "play.slash")
+        ZStack(alignment: .topLeading) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: Theme.spacingL) {
+                    header
+                    if let tmdb = tmdb {
+                        tmdbSection(tmdb)
+                    }
+                    if isLoading && detail == nil {
+                        LoadingView(message: "加载详情…")
                             .frame(minHeight: 200)
-                    } else {
-                        linesPicker(detail)
-                        if detail.lines.indices.contains(selectedLineIndex) {
-                            lineSection(detail.lines[selectedLineIndex])
+                    } else if let detail = detail {
+                        if detail.lines.isEmpty {
+                            EmptyStateView(title: "暂无播放线路",
+                                           message: "该条目没有返回可播放的线路。",
+                                           systemImage: "play.slash")
+                                .frame(minHeight: 200)
+                        } else {
+                            linesPicker(detail)
+                            if detail.lines.indices.contains(selectedLineIndex) {
+                                lineSection(detail.lines[selectedLineIndex])
+                            }
                         }
                     }
                 }
+                .padding(.bottom, 110)
             }
-            .padding(.bottom, 110)
+            .ignoresSafeArea(edges: .top)
+
+            // 返回键不走 toolbar：ScrollView ignoresSafeArea(.top) 后 Hero 海报与
+            // 渐变层顶到屏幕最上方；外层 ZStack 位于安全区内，返回键直接落在状态栏
+            // 下方 6pt（原生导航栏返回键标准位），彻底避免 GeometryReader 双重安全区偏移。
+            backButton
+                .background(GeometryReader { buttonGeo in
+                    Color.clear
+                        .onAppear { backButtonFrame = buttonGeo.frame(in: .global) }
+                        .onChange(of: buttonGeo.frame(in: .global)) { frame in
+                            backButtonFrame = frame
+                        }
+                })
+                .opacity(backButtonObscured ? 0 : 1)
+                .allowsHitTesting(!backButtonObscured)
+                .accessibilityHidden(backButtonObscured)
+                .animation(.easeOut(duration: 0.18), value: backButtonObscured)
+                .padding(.leading, MMDesign.Space.page)
+                .padding(.top, 6)
         }
-        .ignoresSafeArea(edges: .top)
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
-        // 返回键不走 toolbar：ScrollView ignoresSafeArea(.top) 后 Hero 海报与
-        // 渐变层顶到屏幕最上方、压在透明导航栏之下，toolbar 里的玻璃键点击
-        // 被沉浸层吞掉（且首页 navigationBarHidden 状态会传染推入页）。
-        // 改为整页隐藏导航栏，返回键用 overlay 固定左上、层级最高，独立于
-        // 滚动内容，44pt 热区 + contentShape 确保可点。
         .toolbar(.hidden, for: .navigationBar)
         .navigationBarBackButtonHidden(true)
         .background { posterBackground.ignoresSafeArea() }
-        .overlay(alignment: .topLeading) {
-            // 按安全区定位：overlay 撑到屏幕顶时 safeAreaInsets.top 为
-            // 状态栏高、已在安全区内时为 0，两种情况返回键都落在
-            // 安全区下方 6pt；此前固定 padding 6 不读安全区。
-            // 固定 overlay 与滚动内容相交时（小窗滚到左上压住返回键）
-            // 淡出并禁用点击，让小窗控件可点、画面不叠影。
-            GeometryReader { geo in
-                backButton
-                    .background(GeometryReader { buttonGeo in
-                        Color.clear
-                            .onAppear { backButtonFrame = buttonGeo.frame(in: .global) }
-                            .onChange(of: buttonGeo.frame(in: .global)) { frame in
-                                backButtonFrame = frame
-                            }
-                    })
-                    .opacity(backButtonObscured ? 0 : 1)
-                    .allowsHitTesting(!backButtonObscured)
-                    .accessibilityHidden(backButtonObscured)
-                    .animation(.easeOut(duration: 0.18), value: backButtonObscured)
-                    .padding(.leading, geo.safeAreaInsets.leading + MMDesign.Space.page)
-                    .padding(.top, geo.safeAreaInsets.top + 6)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity,
-                           alignment: .topLeading)
-            }
-        }
         .onChange(of: inline == nil) { gone in
             if gone { backButtonObscured = false }
         }
@@ -375,7 +368,7 @@ struct DetailView: View {
                 suppressNextLinePreload = false
                 return
             }
-            // 小窗在播时切 pill 仅浏览线路，不预缓冲新线路抢占当前播放带宽。
+            // 小窗或全屏已激活时由对应切换入口接管，不额外触发默认首集预缓冲抢占带宽。
             guard inline == nil, presentation == nil else { return }
             // 切线路后预解析新线路首集（已有缓存/进行中则跳过）。
             guard let detail, detail.lines.indices.contains(selectedLineIndex),
@@ -652,7 +645,7 @@ struct DetailView: View {
                         Menu {
                             ForEach(Array(detail.lines.enumerated()), id: \.offset) { index, line in
                                 Button {
-                                    withMMAnimation(MMDesign.Motion.snappy) { selectedLineIndex = index }
+                                    selectLineByUser(at: index)
                                 } label: {
                                     if index == selectedLineIndex {
                                         Label(line.name, systemImage: "checkmark")
@@ -726,20 +719,7 @@ struct DetailView: View {
                             return
                         }
                         let nextIndex = (selectedLineIndex + 1) % detail.lines.count
-                        withMMAnimation(MMDesign.Motion.snappy) {
-                            selectedLineIndex = nextIndex
-                        }
-                        let nextLine = detail.lines[nextIndex]
-                        // 小窗在播时真换源：同名集在新线路重解析播放，
-                        // 不是只切 pill 让旧线路继续播的假反馈。
-                        if let inline,
-                           let same = nextLine.episodes.first(
-                               where: { $0.title == inline.episode.title }) {
-                            noticeMessage = nil
-                            beginPlay(same, lineName: nextLine.name)
-                        } else {
-                            noticeMessage = "已切换到线路「\(nextLine.name)」，点剧集开始播放。"
-                        }
+                        selectLineByUser(at: nextIndex, showNoticeIfIdle: true)
                     }
                     smallAction("arrow.down.circle", "下载") {
                         if let episode = currentEpisode() {
@@ -898,7 +878,7 @@ struct DetailView: View {
                 HStack(spacing: 8) {
                     ForEach(Array(detail.lines.enumerated()), id: \.offset) { index, line in
                         Button {
-                            withMMAnimation(MMDesign.Motion.snappy) { selectedLineIndex = index }
+                            selectLineByUser(at: index)
                         } label: {
                             HStack(spacing: 7) {
                                 if selectedLineIndex != index {
@@ -1286,9 +1266,15 @@ struct DetailView: View {
             : "继续 \(record.episodeTitle)"
     }
 
-    /// 在全部线路里按集名找集（继续观看用，取第一条命中的线路）。
+    /// 在全部线路里按集名找集（继续观看用，优先命中当前选中线路，再回落其余线路）。
     private func episode(matchingTitle title: String) -> (line: PlayLine, episode: PlayEpisode)? {
         guard let detail else { return nil }
+        if detail.lines.indices.contains(selectedLineIndex) {
+            let current = detail.lines[selectedLineIndex]
+            if let ep = current.episodes.first(where: { $0.title == title }) {
+                return (current, ep)
+            }
+        }
         for line in detail.lines {
             if let episode = line.episodes.first(where: { $0.title == title }) {
                 return (line, episode)
@@ -1736,10 +1722,96 @@ struct DetailView: View {
         }
     }
 
+    /// 用户手动切换线路统一入口（清晰度/线路栏、顶栏下拉菜单、换源钮共用）：
+    /// - 小窗已打开（在播/加载中/出错）时，自动匹配新线路对应集并保留当前进度立刻切换加载，无需再手动点集；
+    /// - 小窗未打开时，立即预缓冲新线路对应集（有历史优先历史集，否则首集）。
+    private func selectLineByUser(at index: Int, showNoticeIfIdle: Bool = false) {
+        guard let detail, detail.lines.indices.contains(index) else { return }
+        let newLine = detail.lines[index]
+        if index == selectedLineIndex, inline == nil || inline?.lineName == newLine.name {
+            return
+        }
+        if index != selectedLineIndex {
+            suppressNextLinePreload = true
+            withMMAnimation(MMDesign.Motion.snappy) {
+                selectedLineIndex = index
+            }
+        }
+        if let inline, presentation == nil {
+            let oldLine = detail.lines.first(where: { $0.name == inline.lineName })
+            let oldEpIdx = oldLine?.episodes.firstIndex(where: {
+                $0.id == inline.episode.id || $0.title == inline.episode.title
+            })
+            guard let target = LineFailoverPolicy.matchingEpisode(
+                in: newLine, episodeTitle: inline.episode.title, episodeIndex: oldEpIdx
+            ) else { return }
+            let activeKind = playerSession.kind(for: inline.result)
+            let livePos = activeKind == .mpv
+                ? playerSession.mpvEngine.currentTime : sharedEngine.currentTime
+            let liveDur = activeKind == .mpv
+                ? playerSession.mpvEngine.duration : sharedEngine.duration
+            let preservedPos = livePos > 5 ? livePos : inline.resume
+            if preservedPos > 0 {
+                store.updateHistoryProgress(itemId: displayItem.id, sourceId: source.id,
+                                            episodeTitle: target.title,
+                                            positionSeconds: preservedPos,
+                                            durationSeconds: liveDur)
+            }
+            noticeMessage = nil
+            AppLogger.shared.log(
+                "DETAIL",
+                "用户切线路自动续播: \(inline.lineName) -> \(newLine.name) \(target.title) at=\(Int(preservedPos))s"
+            )
+            beginPlay(target, lineName: newLine.name, overrideResume: preservedPos)
+            return
+        }
+        if presentation == nil, resolvingEpisodeId != nil || pendingPlayIntent {
+            // 首次起播或历史快路仍在解析中就切线路：直接接管到新线路对应集，避免旧线路晚到劫持。
+            let resolvingMatch: (title: String, index: Int?)? = detail.lines.compactMap { line in
+                guard let epIdx = line.episodes.firstIndex(where: { $0.id == resolvingEpisodeId }) else {
+                    return nil
+                }
+                return (line.episodes[epIdx].title, epIdx)
+            }.first
+            let targetEp = resolvingMatch.flatMap {
+                LineFailoverPolicy.matchingEpisode(in: newLine, episodeTitle: $0.title, episodeIndex: $0.index)
+            } ?? historyRecord.flatMap {
+                LineFailoverPolicy.matchingEpisode(in: newLine, episodeTitle: $0.episodeTitle, episodeIndex: nil)
+            } ?? newLine.episodes.first
+            if let targetEp {
+                pendingPlayIntent = false
+                noticeMessage = nil
+                AppLogger.shared.log(
+                    "DETAIL",
+                    "起播解析中切线路接管: -> \(newLine.name) \(targetEp.title)"
+                )
+                beginPlay(targetEp, lineName: newLine.name)
+                return
+            }
+        }
+        if presentation == nil {
+            let targetEp: PlayEpisode?
+            if let record = historyRecord {
+                targetEp = LineFailoverPolicy.matchingEpisode(
+                    in: newLine, episodeTitle: record.episodeTitle, episodeIndex: nil
+                )
+            } else {
+                targetEp = newLine.episodes.first
+            }
+            if let targetEp {
+                startPreload(targetEp, lineName: newLine.name, prebuffer: true)
+            }
+            if showNoticeIfIdle {
+                noticeMessage = "已切换到线路「\(newLine.name)」，点剧集开始播放。"
+            }
+        }
+    }
+
     /// 点播入口：同步（同帧）置解析状态让浮层立即出现，再起异步任务。
     /// 此前状态在 Task 里才置，任务调度+0.28s 淡入，感知为没反应。
     private func beginPlay(_ episode: PlayEpisode, lineName: String,
-                           isAutoLineFailover: Bool = false) {
+                           isAutoLineFailover: Bool = false,
+                           overrideResume: Double? = nil) {
         // 开始播放立刻停止线路测速，绝不与起播抢带宽。
         lineSpeedTask?.cancel()
         lineSpeedTask = nil
@@ -1754,9 +1826,9 @@ struct DetailView: View {
         let generation = playGeneration
         resolvingEpisodeId = episode.id
         resolvingSince = Date()
-        // 切集/换线即时响应：若目标正好已在 AVQueuePlayer 末尾预缓冲队列中，保留队列仅暂停旧集以实现零重载接管；
-        // 其余情况彻底停掉旧集网络拉流，避免旧集抢新集带宽。
         if let inline, inline.episode.id != episode.id || inline.lineName != lineName {
+            switchingLabel = inline.lineName != lineName
+                ? "\(lineName) · \(episode.title)" : episode.title
             let cachedTargetURL = validPreloaded(preloadKey(episode, lineName: lineName))?.url
             if let cachedTargetURL, sharedEngine.queuedNextURL == cachedTargetURL {
                 sharedEngine.pause()
@@ -1766,7 +1838,8 @@ struct DetailView: View {
         }
         inlineDidAutoFallback = false
         Task { await play(episode, lineName: lineName, generation: generation,
-                          isAutoLineFailover: isAutoLineFailover) }
+                          isAutoLineFailover: isAutoLineFailover,
+                          overrideResume: overrideResume) }
     }
 
     /// 死线自动顺延换线：当前线路双引擎均失败且未出画时自动尝试下一条线路（最多 2 次）。
@@ -1790,8 +1863,10 @@ struct DetailView: View {
         }
         lineFailoverTried = tried
         lineFailoverCount += 1
-        suppressNextLinePreload = true
-        selectedLineIndex = candidate.lineIndex
+        if candidate.lineIndex != selectedLineIndex {
+            suppressNextLinePreload = true
+            selectedLineIndex = candidate.lineIndex
+        }
         inlineAutoLineNotice = "原线路不可用，已自动切换至 \(candidate.line.name)…"
         AppLogger.shared.log(
             "DETAIL",
@@ -1813,7 +1888,8 @@ struct DetailView: View {
 
     private func play(_ episode: PlayEpisode, lineName: String,
                       generation requestedGeneration: Int? = nil,
-                      isAutoLineFailover: Bool = false) async {
+                      isAutoLineFailover: Bool = false,
+                      overrideResume: Double? = nil) async {
         let generation: Int
         if let requestedGeneration {
             generation = requestedGeneration
@@ -1831,13 +1907,15 @@ struct DetailView: View {
             if generation == playGeneration {
                 resolvingEpisodeId = nil
                 resolvingSince = nil
+                switchingLabel = nil
             }
         }
         let key = preloadKey(episode, lineName: lineName)
         // 秒播命中：预解析结果直接进小窗（引擎多半已预缓冲），不等引擎。
         if let cached = validPreloaded(key) {
             AppLogger.shared.log("DETAIL", "秒播命中预加载: \(episode.title) 点播→进小窗=\(Int(Date().timeIntervalSince(tapAt) * 1000))ms")
-            await present(cached, episode: episode, lineName: lineName, generation: generation)
+            await present(cached, episode: episode, lineName: lineName,
+                          generation: generation, overrideResume: overrideResume)
             return
         }
         // 同一集正在预解析：等它完成复用结果，不重复打引擎。
@@ -1846,7 +1924,8 @@ struct DetailView: View {
             guard generation == playGeneration else { return }
             if let cached = validPreloaded(key) {
                 AppLogger.shared.log("DETAIL", "等预解析完成: \(episode.title) 点播→进小窗=\(Int(Date().timeIntervalSince(tapAt) * 1000))ms")
-                await present(cached, episode: episode, lineName: lineName, generation: generation)
+                await present(cached, episode: episode, lineName: lineName,
+                              generation: generation, overrideResume: overrideResume)
                 return
             }
         }
@@ -1866,7 +1945,8 @@ struct DetailView: View {
             // 已被更新的点击接管：结果留缓存，但不切小窗。
             guard generation == playGeneration else { return }
             AppLogger.shared.log("DETAIL", "解析播放地址成功: \(displayItem.title) \(episode.title) 点播→解析=\(Int(Date().timeIntervalSince(tapAt) * 1000))ms -> \(result.url)")
-            await present(result, episode: episode, lineName: lineName, generation: generation)
+            await present(result, episode: episode, lineName: lineName,
+                          generation: generation, overrideResume: overrideResume)
         } catch {
             guard generation == playGeneration else { return }
             AppLogger.shared.log("DETAIL", "解析播放地址失败 \(episode.title): \(error.localizedDescription)")
@@ -1882,7 +1962,8 @@ struct DetailView: View {
 
     /// 解析结果进小窗（磁力先入 BT 队列等边下边播直链）。
     private func present(_ rawResult: PlayResult, episode: PlayEpisode,
-                         lineName: String, generation: Int) async {
+                         lineName: String, generation: Int,
+                         overrideResume: Double? = nil) async {
         var result = rawResult
         if TorrentMagnet.isMagnet(result.url) {
             // 磁力源：入 BT 队列，等元数据后边下边播。
@@ -1909,7 +1990,7 @@ struct DetailView: View {
             result = PlayResult(url: streamURL.absoluteString)
         }
         guard generation == playGeneration else { return }
-        let resume = resumePosition(forEpisodeTitle: episode.title)
+        let resume = overrideResume ?? resumePosition(forEpisodeTitle: episode.title)
         // 全屏已呈现时解析回来：不能在 cover 下换 inline 劫持共享引擎
         // （全屏标题/进度全错位）。排队到返回时由 syncInlineAfterFullscreen 应用。
         if presentation != nil {
@@ -2096,7 +2177,9 @@ private struct InlineMiniPlayer: View {
             } else {
                 MPVRenderView(engine: mpvEngine)
             }
-            if let error = timeoutMessage ?? activeErrorMessage {
+            if let switchingTitle {
+                PlayerLoadingOverlay(title: "正在切换到 \(switchingTitle)…")
+            } else if let error = timeoutMessage ?? activeErrorMessage {
                 VStack(spacing: 10) {
                     Image(systemName: "exclamationmark.triangle")
                         .font(.system(size: 24)).foregroundColor(.white.opacity(0.9))
@@ -2119,8 +2202,6 @@ private struct InlineMiniPlayer: View {
                     .padding(.horizontal, 22).frame(height: 36)
                     .background(.white, in: Capsule())
                 }
-            } else if let switchingTitle {
-                PlayerLoadingOverlay(title: "正在切换到 \(switchingTitle)…")
             } else if (isBuffering || !surfaceFrameReady)
                 && activeErrorMessage == nil && wantsToPlay {
                 // 浮层以表面出画为准：引擎 isPlaying 但表面黑屏时

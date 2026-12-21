@@ -256,6 +256,24 @@ final class AdversarialFixTests: XCTestCase {
         XCTAssertNil(LineFailoverPolicy.nextCandidate(
             lines: [lines[0]], currentLineIndex: 0, episodeTitle: "第1集",
             episodeIndex: 0, triedLineNames: ["L0"], switchesSoFar: 0))
+
+        // 手动切换线路匹配对应集（精确集名 > 集序号兜底 > 首集）。
+        let lineNumeric = PlayLine(id: "n", name: "LN", episodes: [
+            PlayEpisode(id: "n1", title: "第01集", urlHint: "u1"),
+            PlayEpisode(id: "n2", title: "第02集", urlHint: "u2"),
+        ])
+        XCTAssertEqual(
+            LineFailoverPolicy.matchingEpisode(in: lineNumeric, episodeTitle: "第02集", episodeIndex: 0)?.id,
+            "n2"
+        )
+        XCTAssertEqual(
+            LineFailoverPolicy.matchingEpisode(in: lineNumeric, episodeTitle: "第2集", episodeIndex: 1)?.id,
+            "n2"
+        )
+        XCTAssertEqual(
+            LineFailoverPolicy.matchingEpisode(in: lineNumeric, episodeTitle: "番外", episodeIndex: 99)?.id,
+            "n1"
+        )
     }
 
     // MARK: - 过期临时目录后台清理
