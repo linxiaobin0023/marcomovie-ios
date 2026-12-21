@@ -11,14 +11,10 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         ConfigTestRunner.startIfRequested()
         // CSP JVM 自测：仅启动参数带 -MMCspTest 时动作。
         CspTestRunner.startIfRequested()
-        // 仅当存在历史 BT 或进行中 HTTP 下载任务时才在首帧后唤醒下载/BT 管理器；无任务冷启零触碰。
-        let downloads = AppStore.shared.downloads
-        let hasTorrents = downloads.contains(where: \.isTorrent)
-        let hasActiveHTTP = downloads.contains { !$0.isTorrent && ($0.state == "downloading" || $0.state == "pending") }
-        if hasTorrents || hasActiveHTTP {
+        // 仅当存在历史 BT 任务时才在首帧后初始化 libtorrent Session；无 BT 任务冷启零触碰。
+        if AppStore.shared.downloads.contains(where: \.isTorrent) {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-                if hasActiveHTTP { _ = DownloadManager.shared }
-                if hasTorrents { TorrentManager.shared.restoreOnLaunch() }
+                TorrentManager.shared.restoreOnLaunch()
             }
         }
         return true
@@ -91,6 +87,35 @@ enum OrientationManager {
     static func allowLandscape() {
         mask = [.portrait, .landscapeLeft, .landscapeRight]
         windowScene?.keyWindow?.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
+    }
+
+    /// 全屏目标方向（按影片宽高比决定）：横版横屏、竖版竖屏。
+    /// 调用时机必须是 cover 已无动画呈现上屏之后（PlayerView
+    /// onAppear）：呈现前收窄 mask 会让详情页因竖屏不再被支持而
+    /// 先自己旋转、cover 滑入动画随后才来，双重动画叠出旋转
+    /// 残影（「已转横屏动画才出来」）。上屏后收窄 mask 并发单次
+    /// 几何旋转请求，整窗只转一次。
+    /// requestRotation=false 仅收窄 mask 不请求（竖版影片保持
+    /// 竖屏等场景）；true 立即请求旋转。
+    static func prepareFullscreen(landscape: Bool, requestRotation: Bool = false) {
+        mask = landscape ? .landscape : .portrait
+        // 刷新呈现链让新 mask 生效（不触发旋转本身）。
+        var vc = windowScene?.keyWindow?.rootViewController
+        while let current = vc {
+            current.setNeedsUpdateOfSupportedInterfaceOrientations()
+            vc = current.presentedViewController
+        }
+        if requestRotation {
+            apply(landscape ? .landscapeRight : .portrait)
+        }
+        // 兜底：0.9s 后仍未转到目标方向（host 吞旋转等）再请求；
+        // 已转过去则不发，避免打断/重复旋转动画。
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
+            guard mask == (landscape ? .landscape : .portrait),
+                  windowScene?.interfaceOrientation.isLandscape != landscape
+            else { return }
+            apply(landscape ? .landscapeRight : .portrait)
+        }
     }
 
     /// 强制横屏（进全屏播放页）：mask 只留横屏再请求旋转，

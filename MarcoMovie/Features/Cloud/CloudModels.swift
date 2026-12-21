@@ -60,25 +60,8 @@ struct CloudAccount: Identifiable, Codable, Equatable {
     var serverURL: String
     var username: String
     /// 凭据字典：password / token / refreshToken / cookie / userId / driveId …
-    /// 冷启动解码只保留密文字符串（零 Keychain IPC），首次访问按需解密解析；落盘整体加密。
-    private var _secretsRaw: String
-    private var _secretsOverride: [String: String]?
-
-    var secrets: [String: String] {
-        get {
-            if let override = _secretsOverride { return override }
-            guard !_secretsRaw.isEmpty else { return [:] }
-            let plain = SecretVault.decryptCached(_secretsRaw)
-            guard let data = plain.data(using: .utf8),
-                  let dict = try? JSONDecoder().decode([String: String].self, from: data)
-            else { return [:] }
-            return dict
-        }
-        set {
-            _secretsOverride = newValue
-            _secretsRaw = ""
-        }
-    }
+    /// 内存明文，落盘整体加密。
+    var secrets: [String: String]
     var createdAt: Date
 
     init(id: UUID = UUID(),
@@ -93,23 +76,8 @@ struct CloudAccount: Identifiable, Codable, Equatable {
         self.name = name
         self.serverURL = serverURL
         self.username = username
-        self._secretsRaw = ""
-        self._secretsOverride = secrets
+        self.secrets = secrets
         self.createdAt = createdAt
-    }
-
-    static func == (lhs: CloudAccount, rhs: CloudAccount) -> Bool {
-        guard lhs.id == rhs.id,
-              lhs.kind == rhs.kind,
-              lhs.name == rhs.name,
-              lhs.serverURL == rhs.serverURL,
-              lhs.username == rhs.username,
-              lhs.createdAt == rhs.createdAt
-        else { return false }
-        if lhs._secretsOverride == nil && rhs._secretsOverride == nil && lhs._secretsRaw == rhs._secretsRaw {
-            return true
-        }
-        return lhs.secrets == rhs.secrets
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -124,8 +92,14 @@ struct CloudAccount: Identifiable, Codable, Equatable {
         serverURL = try c.decodeIfPresent(String.self, forKey: .serverURL) ?? ""
         username = try c.decodeIfPresent(String.self, forKey: .username) ?? ""
         createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
-        _secretsRaw = try c.decodeIfPresent(String.self, forKey: .secrets) ?? ""
-        _secretsOverride = nil
+        let stored = try c.decodeIfPresent(String.self, forKey: .secrets) ?? ""
+        let plain = SecretVault.decrypt(stored)
+        if let data = plain.data(using: .utf8),
+           let dict = try? JSONDecoder().decode([String: String].self, from: data) {
+            secrets = dict
+        } else {
+            secrets = [:]
+        }
     }
 
     func encode(to encoder: Encoder) throws {
@@ -136,18 +110,11 @@ struct CloudAccount: Identifiable, Codable, Equatable {
         try c.encode(serverURL, forKey: .serverURL)
         try c.encode(username, forKey: .username)
         try c.encode(createdAt, forKey: .createdAt)
-        if _secretsOverride == nil {
-            if _secretsRaw.isEmpty || SecretVault.isEncrypted(_secretsRaw) {
-                try c.encode(_secretsRaw, forKey: .secrets)
-                return
-            }
-        }
-        let dict = secrets
-        let jsonEncoder = JSONEncoder()
-        jsonEncoder.outputFormatting = .sortedKeys
-        let json = (try? jsonEncoder.encode(dict))
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        let json = (try? encoder.encode(secrets))
             .flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
-        try c.encode(dict.isEmpty ? "" : SecretVault.encryptCached(json), forKey: .secrets)
+        try c.encode(secrets.isEmpty ? "" : SecretVault.encryptCached(json), forKey: .secrets)
     }
 }
 

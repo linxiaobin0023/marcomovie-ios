@@ -1,205 +1,9 @@
 import Foundation
 #if MM_BT_ENGINE
-import Darwin
+import LibTorrent
 #endif
 
-#if MM_BT_ENGINE
-/// BTRuntime.framework 动态加载器：
-/// 将 LibTorrent.framework（3.04MB，334 个 C++ 静态构造器）与 OpenSSL.framework（4.56MB）
-/// 移出宿主 `otool -L`，冷启动零映射；仅在首次解析 .torrent 或启动 BT 任务时按需 `dlopen`。
-final class BTRuntimeAPI {
-    typealias FreeStrFn = @convention(c) (UnsafeMutablePointer<CChar>?) -> Void
-    typealias ParseTorrentDataFn = @convention(c) (UnsafePointer<UInt8>?, Int32) -> UnsafeMutablePointer<CChar>?
-    typealias UpdateCallback = @convention(c) () -> Void
-    typealias LogCallback = @convention(c) (UnsafePointer<CChar>?) -> Void
-    typealias SessionCreateFn = @convention(c) (
-        UnsafePointer<CChar>?,
-        UnsafePointer<CChar>?,
-        UnsafePointer<CChar>?,
-        UpdateCallback?,
-        LogCallback?
-    ) -> Int64
-    typealias SessionFindOrAddFn = @convention(c) (Int64, UnsafePointer<CChar>?, UnsafePointer<CChar>?, Int32) -> Int64
-    typealias HandleVoidFn = @convention(c) (Int64) -> Void
-    typealias HandleConfigureStreamingFn = @convention(c) (Int64, Int32) -> Void
-    typealias SessionRemoveHandleFn = @convention(c) (Int64, Int64, Int32) -> Void
-    typealias HandleSnapshotJsonFn = @convention(c) (Int64) -> UnsafeMutablePointer<CChar>?
-    typealias HandleIsRangeAvailableFn = @convention(c) (Int64, Int32, Int64, Int64, Int32, Int32, Int64, Int64) -> Int32
-
-    let freeStr: FreeStrFn
-    let parseTorrentData: ParseTorrentDataFn
-    let sessionCreate: SessionCreateFn
-    let sessionFindOrAdd: SessionFindOrAddFn
-    let handleResume: HandleVoidFn
-    let handlePause: HandleVoidFn
-    let handleConfigureStreaming: HandleConfigureStreamingFn
-    let sessionRemoveHandle: SessionRemoveHandleFn
-    let handleSnapshotJson: HandleSnapshotJsonFn
-    let handleIsRangeAvailable: HandleIsRangeAvailableFn
-
-    private static let lock = NSLock()
-    private static var cached: BTRuntimeAPI?
-    private static var lastError: String?
-
-    static var isLoaded: Bool {
-        lock.withLock { cached != nil }
-    }
-
-    static var loadError: String? {
-        lock.withLock { lastError }
-    }
-
-    static func load() -> BTRuntimeAPI? {
-        lock.lock()
-        if let cached {
-            lock.unlock()
-            return cached
-        }
-        lock.unlock()
-
-        let start = CFAbsoluteTimeGetCurrent()
-        var candidates = ["@rpath/BTRuntime.framework/BTRuntime"]
-        if let fwDir = Bundle.main.privateFrameworksURL {
-            candidates.append(fwDir.appendingPathComponent("BTRuntime.framework/BTRuntime").path)
-        }
-        var handle: UnsafeMutableRawPointer?
-        var errMsg = ""
-        for path in candidates {
-            if let h = dlopen(path, RTLD_NOW | RTLD_LOCAL) {
-                handle = h
-                break
-            }
-            if let cErr = dlerror() {
-                errMsg = String(cString: cErr)
-            }
-        }
-        guard let handle else {
-            let message = "BTRuntime.framework 加载失败：\(errMsg)"
-            lock.withLock { lastError = message }
-            AppLogger.shared.log("BT", message)
-            return nil
-        }
-
-        func sym<T>(_ name: String) -> T? {
-            guard let ptr = dlsym(handle, name) else { return nil }
-            return unsafeBitCast(ptr, to: T.self)
-        }
-
-        guard let freeStr: FreeStrFn = sym("mm_bt_free_str"),
-              let parseTorrentData: ParseTorrentDataFn = sym("mm_bt_parse_torrent_data"),
-              let sessionCreate: SessionCreateFn = sym("mm_bt_session_create"),
-              let sessionFindOrAdd: SessionFindOrAddFn = sym("mm_bt_session_find_or_add"),
-              let handleResume: HandleVoidFn = sym("mm_bt_handle_resume"),
-              let handlePause: HandleVoidFn = sym("mm_bt_handle_pause"),
-              let handleConfigureStreaming: HandleConfigureStreamingFn = sym("mm_bt_handle_configure_streaming"),
-              let sessionRemoveHandle: SessionRemoveHandleFn = sym("mm_bt_session_remove_handle"),
-              let handleSnapshotJson: HandleSnapshotJsonFn = sym("mm_bt_handle_snapshot_json"),
-              let handleIsRangeAvailable: HandleIsRangeAvailableFn = sym("mm_bt_handle_is_range_available")
-        else {
-            let message = "BTRuntime.framework 符号缺失"
-            lock.withLock { lastError = message }
-            AppLogger.shared.log("BT", message)
-            return nil
-        }
-
-        let api = BTRuntimeAPI(
-            freeStr: freeStr,
-            parseTorrentData: parseTorrentData,
-            sessionCreate: sessionCreate,
-            sessionFindOrAdd: sessionFindOrAdd,
-            handleResume: handleResume,
-            handlePause: handlePause,
-            handleConfigureStreaming: handleConfigureStreaming,
-            sessionRemoveHandle: sessionRemoveHandle,
-            handleSnapshotJson: handleSnapshotJson,
-            handleIsRangeAvailable: handleIsRangeAvailable
-        )
-        let ms = Int((CFAbsoluteTimeGetCurrent() - start) * 1000)
-        AppLogger.shared.log("BT", "BTRuntime.framework（含 LibTorrent/OpenSSL）按需 dlopen 就绪 耗时=\(ms)ms")
-        return lock.withLock {
-            if let existing = cached { return existing }
-            cached = api
-            lastError = nil
-            return api
-        }
-    }
-
-    private init(
-        freeStr: @escaping FreeStrFn,
-        parseTorrentData: @escaping ParseTorrentDataFn,
-        sessionCreate: @escaping SessionCreateFn,
-        sessionFindOrAdd: @escaping SessionFindOrAddFn,
-        handleResume: @escaping HandleVoidFn,
-        handlePause: @escaping HandleVoidFn,
-        handleConfigureStreaming: @escaping HandleConfigureStreamingFn,
-        sessionRemoveHandle: @escaping SessionRemoveHandleFn,
-        handleSnapshotJson: @escaping HandleSnapshotJsonFn,
-        handleIsRangeAvailable: @escaping HandleIsRangeAvailableFn
-    ) {
-        self.freeStr = freeStr
-        self.parseTorrentData = parseTorrentData
-        self.sessionCreate = sessionCreate
-        self.sessionFindOrAdd = sessionFindOrAdd
-        self.handleResume = handleResume
-        self.handlePause = handlePause
-        self.handleConfigureStreaming = handleConfigureStreaming
-        self.sessionRemoveHandle = sessionRemoveHandle
-        self.handleSnapshotJson = handleSnapshotJson
-        self.handleIsRangeAvailable = handleIsRangeAvailable
-    }
-
-    struct ParsedTorrent: Decodable {
-        let hash: String
-        let name: String
-    }
-
-    struct SnapshotFile: Decodable {
-        let index: Int
-        let path: String
-        let size: Int64
-        let downloaded: Int64
-        let begin: Int
-        let end: Int
-    }
-
-    struct Snapshot: Decodable {
-        let hasMetadata: Bool
-        let isFinished: Bool
-        let isSeed: Bool
-        let state: Int
-        let name: String
-        let progressWanted: Double
-        let total: Int64
-        let totalWanted: Int64
-        let totalWantedDone: Int64
-        let downloadRate: Int64
-        let uploadRate: Int64
-        let peers: Int
-        let seeds: Int
-        let piecesCount: Int
-        let files: [SnapshotFile]
-    }
-
-    func decodeCString<T: Decodable>(_ ptr: UnsafeMutablePointer<CChar>?, as type: T.Type) -> T? {
-        guard let ptr else { return nil }
-        defer { freeStr(ptr) }
-        guard let data = String(cString: ptr).data(using: .utf8) else { return nil }
-        return try? JSONDecoder().decode(type, from: data)
-    }
-}
-
-private let btSessionUpdateCallback: @convention(c) () -> Void = {
-    // 立刻唤醒正在等分片落盘的边下边播连接（消除 250ms 盲轮询延迟）。
-    TorrentStreamServer.shared.notifyDataAvailable()
-}
-
-private let btSessionLogCallback: @convention(c) (UnsafePointer<CChar>?) -> Void = { msg in
-    guard let msg else { return }
-    AppLogger.shared.log("BT", String(cString: msg))
-}
-#endif
-
-/// BT/磁力下载管理（libtorrent，经 BTRuntime.framework 按需 dlopen 加载）。
+/// BT/磁力下载管理（libtorrent，经 XITRIX/LibTorrent-Swift 封装）。
 ///
 /// - 纯本地：Session 数据在 Documents/Downloads（文件）、
 ///   Application Support/MarcoMovie/torrents（.torrent 缓存）与
@@ -226,9 +30,8 @@ final class TorrentManager: NSObject, ObservableObject {
     @Published private(set) var liveInfo: [UUID: LiveInfo] = [:]
 
     #if MM_BT_ENGINE
-    private var api: BTRuntimeAPI?
-    private var sessionId: Int64 = 0
-    private var handles: [UUID: Int64] = [:]
+    private var session: Session?
+    private var handles: [UUID: TorrentHandle] = [:]
     #endif
     private var pollTimer: Timer?
     private var keepAliveOwnedByTorrents = false
@@ -241,47 +44,10 @@ final class TorrentManager: NSObject, ObservableObject {
         #endif
     }
 
-    /// 供单元测试调用：真实执行 BTRuntime.framework（含 LibTorrent/OpenSSL）按需 dlopen + 校验 + Session 创建。
-    static func runRuntimeSelfTest() -> (ok: Bool, loadMs: Double, detail: String)? {
-        #if MM_BT_ENGINE
-        let t0 = CFAbsoluteTimeGetCurrent()
-        guard let api = BTRuntimeAPI.load() else {
-            return (false, 0, BTRuntimeAPI.loadError ?? "load failed")
-        }
-        let loadMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
-        let junk = Data("not-a-torrent".utf8)
-        let parsed: BTRuntimeAPI.ParsedTorrent? = junk.withUnsafeBytes { raw in
-            guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return nil }
-            return api.decodeCString(api.parseTorrentData(ptr, Int32(junk.count)), as: BTRuntimeAPI.ParsedTorrent.self)
-        }
-        guard parsed == nil else {
-            return (false, loadMs, "invalid torrent unexpectedly parsed")
-        }
-        let base = FileManager.default.temporaryDirectory
-            .appendingPathComponent("bt-dlopen-\(UUID().uuidString)", isDirectory: true)
-        let dlDir = base.appendingPathComponent("downloads", isDirectory: true)
-        let torDir = base.appendingPathComponent("torrents", isDirectory: true)
-        let frDir = base.appendingPathComponent("fast-resume", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dlDir, withIntermediateDirectories: true)
-        try? FileManager.default.createDirectory(at: torDir, withIntermediateDirectories: true)
-        try? FileManager.default.createDirectory(at: frDir, withIntermediateDirectories: true)
-        let sid: Int64 = dlDir.path.withCString { dl in
-            torDir.path.withCString { tor in
-                frDir.path.withCString { fr in
-                    api.sessionCreate(dl, tor, fr, nil, nil)
-                }
-            }
-        }
-        return (sid > 0, loadMs, "sid=\(sid)")
-        #else
-        return nil
-        #endif
-    }
-
     private override init() {
         super.init()
         #if MM_BT_ENGINE
-        // 延迟到首次使用再 dlopen BTRuntime + 建 Session，避免无 BT 任务时映射库或起 DHT 线程。
+        // 延迟到首次使用再建 Session，避免无 BT 任务时也起 DHT 线程。
         #endif
     }
 
@@ -331,22 +97,11 @@ final class TorrentManager: NSObject, ObservableObject {
     @discardableResult
     func enqueueTorrentFile(data: Data, title: String? = nil) -> DownloadRecord? {
         #if MM_BT_ENGINE
-        guard let runtime = ensureAPI() else {
-            AppLogger.shared.log("BT", BTRuntimeAPI.loadError ?? "BTRuntime 加载失败")
-            return nil
-        }
-        let parsed: BTRuntimeAPI.ParsedTorrent? = data.withUnsafeBytes { raw in
-            guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return nil }
-            return runtime.decodeCString(
-                runtime.parseTorrentData(ptr, Int32(data.count)),
-                as: BTRuntimeAPI.ParsedTorrent.self
-            )
-        }
-        guard let file = parsed else {
+        guard let file = TorrentFile(with: data) else {
             AppLogger.shared.log("BT", ".torrent 文件无效")
             return nil
         }
-        let hash = file.hash.lowercased()
+        let hash = file.infoHashes.best.hex.lowercased()
         if let existing = AppStore.shared.downloads.first(where: {
             $0.isTorrent && $0.infoHash == hash
         }) {
@@ -392,29 +147,37 @@ final class TorrentManager: NSObject, ObservableObject {
 
     func start(_ record: DownloadRecord) {
         #if MM_BT_ENGINE
-        if let existingHandle = handles[record.id], let runtime = api {
-            runtime.handleResume(existingHandle)
+        guard handles[record.id] == nil else {
+            handles[record.id]?.resume()
             update(record.id) { $0.state = "downloading"; $0.errorMessage = nil }
             refreshKeepAlive()
             return
         }
-        guard let (runtime, sid) = ensureSession() else {
+        guard let session = ensureSession() else {
             update(record.id) {
                 $0.state = "failed"
                 $0.errorMessage = "BT 引擎初始化失败"
             }
             return
         }
-        let isMagnet: Int32 = TorrentMagnet.isMagnet(record.url) ? 1 : 0
-        let handleId: Int64 = record.url.withCString { urlCStr in
-            if let hash = record.infoHash {
-                return hash.withCString { hashCStr in
-                    runtime.sessionFindOrAdd(sid, hashCStr, urlCStr, isMagnet)
-                }
-            }
-            return runtime.sessionFindOrAdd(sid, nil, urlCStr, isMagnet)
+        // restoreSession 可能已恢复该种子（重启后），先按 infohash 认领。
+        if let hash = record.infoHash,
+           let restored = session.torrents.first(where: { handle in
+               handle.infoHashes.best.hex.lowercased() == hash
+                   || handle.infoHashes.v1.hex.lowercased() == hash
+           }) {
+            adopt(restored, for: record)
+            return
         }
-        guard handleId != 0 else {
+        let downloadable: (any Downloadable)?
+        if TorrentMagnet.isMagnet(record.url) {
+            downloadable = URL(string: record.url).flatMap { MagnetURI(with: $0) }
+        } else if let data = try? Data(contentsOf: URL(fileURLWithPath: record.url)) {
+            downloadable = TorrentFile(with: data)
+        } else {
+            downloadable = nil
+        }
+        guard let downloadable, let handle = session.addTorrent(downloadable) else {
             update(record.id) {
                 $0.state = "failed"
                 $0.errorMessage = "添加种子失败（链接或文件无效）"
@@ -422,7 +185,7 @@ final class TorrentManager: NSObject, ObservableObject {
             AppLogger.shared.log("BT", "添加种子失败 \(record.title)")
             return
         }
-        adopt(handleId, runtime: runtime, for: record)
+        adopt(handle, for: record)
         #else
         update(record.id) {
             $0.state = "failed"
@@ -433,9 +196,7 @@ final class TorrentManager: NSObject, ObservableObject {
 
     func pause(_ record: DownloadRecord) {
         #if MM_BT_ENGINE
-        if let handleId = handles[record.id], let runtime = api {
-            runtime.handlePause(handleId)
-        }
+        handles[record.id]?.pause()
         #endif
         update(record.id) { $0.state = "paused" }
         refreshKeepAlive()
@@ -454,14 +215,19 @@ final class TorrentManager: NSObject, ObservableObject {
     /// 删除记录：移除种子并删已下载文件与 fast-resume。
     func delete(_ record: DownloadRecord) {
         #if MM_BT_ENGINE
-        if let handleId = handles[record.id], let runtime = api, sessionId != 0 {
-            runtime.sessionRemoveHandle(sessionId, handleId, 1)
+        if let handle = handles[record.id] {
+            session?.removeTorrent(handle, deleteFiles: true)
             handles[record.id] = nil
         }
         if let hash = record.infoHash {
             TorrentStreamServer.shared.unregister(token: hash)
-            try? FileManager.default.removeItem(
-                at: torrentsDirectory.appendingPathComponent("\(hash).torrent"))
+            // infoHash 只允许 hex，防 ../ 路径穿越删任意 .torrent 外文件。
+            let safeHash = hash.lowercased()
+            if !safeHash.isEmpty,
+               safeHash.allSatisfy({ $0.isHexDigit }) {
+                try? FileManager.default.removeItem(
+                    at: torrentsDirectory.appendingPathComponent("\(safeHash).torrent"))
+            }
         }
         #endif
         liveInfo[record.id] = nil
@@ -478,37 +244,43 @@ final class TorrentManager: NSObject, ObservableObject {
     }
 
     /// 边下边播：元数据到达且主视频文件已选定时返回本地 Range 播放 URL。
-    /// 闭包按区间实时查询 libtorrent 活跃分片位图，支持尾部 moov 原子与任意拖动。
+    /// 修复快照冻结 bug：闭包按区间实时查询 libtorrent 活跃分片位图，支持尾部 moov 原子与任意拖动。
     func streamingURL(for record: DownloadRecord) -> URL? {
         #if MM_BT_ENGINE
-        guard let handleId = handles[record.id],
-              let runtime = api,
-              let snapshot = runtime.decodeCString(runtime.handleSnapshotJson(handleId), as: BTRuntimeAPI.Snapshot.self),
-              snapshot.hasMetadata,
+        guard let handle = handles[record.id] else { return nil }
+        handle.updateSnapshot()
+        let snapshot = handle.snapshot
+        guard snapshot.hasMetadata,
               let file = mainVideoFile(in: snapshot, preferredIndex: record.fileIndex)
         else { return nil }
-
         // 多文件种子优先把带宽集中到当前播放的视频文件，同时开启顺序 + 首尾片优先。
-        let priorityTarget: Int32 = snapshot.files.count > 1 ? Int32(file.index) : -1
-        runtime.handleConfigureStreaming(handleId, priorityTarget)
+        if snapshot.files.count > 1 {
+            handle.setAllFilesPriority(.lowPriority)
+            handle.setFilePriority(.topPriority, at: Int(file.index))
+        }
+        handle.setSequentialDownload(true)
+        handle.setFirstLastPriorityDownload(true)
 
         let fileURL = DownloadManager.downloadsDirectory
             .appendingPathComponent(file.path)
-        let begin = Int32(file.begin)
-        let end = Int32(file.end)
-        let fileSize = file.size
-        let targetFileIndex = Int32(file.index)
+        let begin = Int(file.begin_idx)
+        let end = Int(file.end_idx)
+        let fileSize = Int64(file.size)
+        let targetFileIndex = file.index
 
         // 计算目标文件在整个种子字节流里的精确偏移与标准分片长度。
         var fileByteOffset: Int64 = 0
         for entry in snapshot.files {
-            if entry.index == file.index { break }
-            fileByteOffset += entry.size
+            if entry.index == targetFileIndex { break }
+            fileByteOffset += Int64(entry.size)
         }
-        let pieceLength = Self.inferPieceLength(totalBytes: snapshot.total,
-                                                totalPieces: snapshot.piecesCount,
+        let totalPieces = snapshot.pieces?.count ?? 0
+        let pieceLength = Self.inferPieceLength(totalBytes: Int64(snapshot.total),
+                                                totalPieces: totalPieces,
                                                 fallbackFileSize: fileSize,
-                                                filePieceCount: max(1, file.end - file.begin + 1))
+                                                filePieceCount: max(1, end - begin + 1))
+        let snapshotLock = NSLock()
+        var lastRefresh = Date()
 
         return TorrentStreamServer.shared.register(
             token: record.infoHash ?? record.id.uuidString,
@@ -516,17 +288,32 @@ final class TorrentManager: NSObject, ObservableObject {
                 fileURL: fileURL,
                 fileSize: fileSize,
                 contentType: Self.contentType(for: file.path),
-                isRangeAvailable: { start, endInclusive in
-                    runtime.handleIsRangeAvailable(
-                        handleId,
-                        targetFileIndex,
-                        fileByteOffset,
-                        pieceLength,
-                        begin,
-                        end,
-                        start,
-                        endInclusive
-                    ) != 0
+                isRangeAvailable: { [weak handle] start, endInclusive in
+                    guard let handle else { return false }
+                    // 节流刷新快照（最多 ~10Hz），确保边下边播能实时看到新落盘的分片。
+                    snapshotLock.withLock {
+                        let now = Date()
+                        if now.timeIntervalSince(lastRefresh) >= 0.1 {
+                            lastRefresh = now
+                            handle.updateSnapshot()
+                        }
+                    }
+                    let live = handle.snapshot
+                    if live.isFinished || live.isSeed { return true }
+                    guard let livePieces = live.pieces, !livePieces.isEmpty else {
+                        if let liveFile = live.files.first(where: { $0.index == targetFileIndex }) {
+                            return Int64(liveFile.downloaded) > endInclusive
+                        }
+                        return false
+                    }
+                    guard pieceLength > 0 else { return false }
+                    let firstPiece = max(begin, min(end, Int((fileByteOffset + start) / pieceLength)))
+                    let lastPiece = max(begin, min(end, Int((fileByteOffset + endInclusive) / pieceLength)))
+                    guard firstPiece <= lastPiece, lastPiece < livePieces.count else { return false }
+                    for idx in firstPiece...lastPiece {
+                        if !livePieces[idx].boolValue { return false }
+                    }
+                    return true
                 }))
         #else
         return nil
@@ -568,44 +355,52 @@ final class TorrentManager: NSObject, ObservableObject {
     // MARK: - 内部
 
     #if MM_BT_ENGINE
-    private func ensureAPI() -> BTRuntimeAPI? {
-        if let api { return api }
-        guard let loaded = BTRuntimeAPI.load() else { return nil }
-        api = loaded
-        return loaded
+    private func ensureSession() -> Session? {
+        if let session { return session }
+        let settings = Session.Settings()
+        settings.agentName = "MarcoMovie/0.1.0 libtorrent"
+        settings.peerFingerprint = "-MM0100-"
+        // 上游默认值多为 0/false，必须显式给（否则 active_limit=0 不下载）。
+        settings.maxActiveTorrents = 8
+        settings.maxDownloadingTorrents = 4
+        settings.maxUploadingTorrents = 4
+        settings.maxDownloadSpeed = 0 // 不限速
+        settings.maxUploadSpeed = 0
+        settings.isDhtEnabled = true
+        settings.isLsdEnabled = true
+        settings.isUtpEnabled = true
+        settings.isUpnpEnabled = true
+        settings.isNatEnabled = true
+        settings.preallocateStorage = false
+        let session = Session(
+            DownloadManager.downloadsDirectory,
+            torrentsPath: torrentsDirectory,
+            fastResumePath: fastResumeDirectory,
+            settings: settings,
+            storages: [:])
+        session.add(self)
+        self.session = session
+        AppLogger.shared.log("BT", "libtorrent Session 已创建，恢复种子 \(session.torrents.count) 个")
+        return session
     }
 
-    private func ensureSession() -> (BTRuntimeAPI, Int64)? {
-        guard let runtime = ensureAPI() else { return nil }
-        if sessionId != 0 { return (runtime, sessionId) }
-        let sid: Int64 = DownloadManager.downloadsDirectory.path.withCString { dl in
-            torrentsDirectory.path.withCString { tor in
-                fastResumeDirectory.path.withCString { fr in
-                    runtime.sessionCreate(dl, tor, fr, btSessionUpdateCallback, btSessionLogCallback)
-                }
-            }
-        }
-        guard sid != 0 else { return nil }
-        sessionId = sid
-        return (runtime, sid)
-    }
-
-    private func adopt(_ handleId: Int64, runtime: BTRuntimeAPI, for record: DownloadRecord) {
-        handles[record.id] = handleId
+    private func adopt(_ handle: TorrentHandle, for record: DownloadRecord) {
+        handles[record.id] = handle
         // 边下边播配置：顺序下载 + 首尾片优先（起播与拖动尾部索引）。
-        runtime.handleConfigureStreaming(handleId, -1)
-        runtime.handleResume(handleId)
+        handle.setSequentialDownload(true)
+        handle.setFirstLastPriorityDownload(true)
+        handle.resume()
         update(record.id) { $0.state = "downloading"; $0.errorMessage = nil }
         startPolling()
         refreshKeepAlive()
         AppLogger.shared.log("BT", "开始下载 \(record.title) hash=\(record.infoHash?.prefix(8) ?? "-")")
     }
 
-    private func mainVideoFile(in snapshot: BTRuntimeAPI.Snapshot,
-                               preferredIndex: Int?) -> BTRuntimeAPI.SnapshotFile? {
+    private func mainVideoFile(in snapshot: TorrentHandle.Snapshot,
+                               preferredIndex: Int?) -> FileEntry? {
         let files = snapshot.files
         if let preferredIndex,
-           let preferred = files.first(where: { $0.index == preferredIndex }) {
+           let preferred = files.first(where: { Int($0.index) == preferredIndex }) {
             return preferred
         }
         let videos = files.filter {
@@ -624,33 +419,33 @@ final class TorrentManager: NSObject, ObservableObject {
     }
 
     private func poll() {
-        guard let runtime = api else { return }
         var anyActive = false
-        for (id, handleId) in handles {
-            guard let record = AppStore.shared.downloads.first(where: { $0.id == id }),
-                  let snapshot = runtime.decodeCString(runtime.handleSnapshotJson(handleId), as: BTRuntimeAPI.Snapshot.self)
+        for (id, handle) in handles {
+            guard let record = AppStore.shared.downloads.first(where: { $0.id == id })
             else { continue }
+            handle.updateSnapshot()
+            let snapshot = handle.snapshot
             liveInfo[id] = LiveInfo(
-                downloadRate: snapshot.downloadRate,
-                uploadRate: snapshot.uploadRate,
-                peers: snapshot.peers,
-                seeds: snapshot.seeds,
+                downloadRate: Int64(snapshot.downloadRate),
+                uploadRate: Int64(snapshot.uploadRate),
+                peers: Int(snapshot.numberOfPeers),
+                seeds: Int(snapshot.numberOfSeeds),
                 stateText: Self.stateText(snapshot.state),
                 hasMetadata: snapshot.hasMetadata)
             if record.state == "downloading" { anyActive = true }
 
             let finished = snapshot.isFinished || snapshot.isSeed
-                || snapshot.state == 3 || snapshot.state == 4
+                || snapshot.state == .finished || snapshot.state == .seeding
             update(id) { r in
                 if snapshot.hasMetadata, !snapshot.name.isEmpty,
                    r.title.hasPrefix("磁力 ") {
                     r.title = snapshot.name
                 }
                 r.progress = snapshot.progressWanted
-                r.downloadedBytes = snapshot.totalWantedDone
-                r.totalBytes = snapshot.totalWanted
+                r.downloadedBytes = Int64(snapshot.totalWantedDone)
+                r.totalBytes = Int64(snapshot.totalWanted)
                 if let file = self.mainVideoFile(in: snapshot, preferredIndex: r.fileIndex) {
-                    r.fileIndex = file.index
+                    r.fileIndex = Int(file.index)
                     r.fileName = file.path
                 }
                 if finished {
@@ -672,17 +467,17 @@ final class TorrentManager: NSObject, ObservableObject {
         refreshKeepAlive()
     }
 
-    private static func stateText(_ state: Int) -> String {
+    private static func stateText(_ state: TorrentHandle.State) -> String {
         switch state {
-        case 0: return "校验文件中"
-        case 1: return "获取元数据中"
-        case 2: return "下载中"
-        case 3: return "已完成"
-        case 4: return "做种中"
-        case 5: return "校验续传数据"
-        case 6: return "已暂停"
-        case 7: return "存储错误"
-        default: return "下载中"
+        case .checkingFiles: return "校验文件中"
+        case .downloadingMetadata: return "获取元数据中"
+        case .downloading: return "下载中"
+        case .finished: return "已完成"
+        case .seeding: return "做种中"
+        case .checkingResumeData: return "校验续传数据"
+        case .paused: return "已暂停"
+        case .storageError: return "存储错误"
+        @unknown default: return "下载中"
         }
     }
     #endif
@@ -702,12 +497,17 @@ final class TorrentManager: NSObject, ObservableObject {
         AppStore.shared.updateDownload(record)
     }
 
-    /// 有活跃 BT 下载且设置允许时开静音保活；无活跃时关掉自己开的。
-    private func refreshKeepAlive() {
+    /// 有活跃 BT 下载且设置允许时开静音保活；无活跃或设置关闭时
+    /// 立即关掉自己开的。设置页切换开关时也会调用，语义即时生效。
+    func refreshKeepAlive() {
         let hasActive = AppStore.shared.downloads.contains {
             $0.isTorrent && $0.state == "downloading"
         }
-        if hasActive, AppStore.shared.settings.keepAliveEnabled,
+        if !AppStore.shared.settings.keepAliveEnabled, keepAliveOwnedByTorrents {
+            KeepAliveManager.shared.setKeepAlive(false)
+            keepAliveOwnedByTorrents = false
+            AppLogger.shared.log("BT", "保活设置已关闭，停止静音保活")
+        } else if hasActive, AppStore.shared.settings.keepAliveEnabled,
            !KeepAliveManager.shared.keepAliveOn {
             KeepAliveManager.shared.setKeepAlive(true)
             keepAliveOwnedByTorrents = true
@@ -719,3 +519,26 @@ final class TorrentManager: NSObject, ObservableObject {
         }
     }
 }
+
+#if MM_BT_ENGINE
+extension TorrentManager: SessionDelegate {
+    func torrentManager(_ manager: Session, didAddTorrent torrent: TorrentHandle) {
+        AppLogger.shared.log("BT", "种子已添加 hash=\(torrent.infoHashes.best.hex.prefix(8))")
+    }
+
+    func torrentManager(_ manager: Session,
+                        didRemoveTorrentWithHash hashesData: TorrentHashes) {
+        AppLogger.shared.log("BT", "种子已移除 hash=\(hashesData.best.hex.prefix(8))")
+    }
+
+    func torrentManager(_ manager: Session,
+                        didReceiveUpdateForTorrent torrent: TorrentHandle) {
+        // 立刻唤醒正在等分片落盘的边下边播连接（消除 250ms 盲轮询延迟）。
+        TorrentStreamServer.shared.notifyDataAvailable()
+    }
+
+    func torrentManager(_ manager: Session, didErrorOccur error: Error) {
+        AppLogger.shared.log("BT", "Session 错误: \(error.localizedDescription)")
+    }
+}
+#endif

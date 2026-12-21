@@ -38,7 +38,7 @@ struct ProfileView: View {
                     }
                     MMFormSection(title: "关于") {
                         HStack {
-                            Text("BingTV")
+                            Text("缤果TV BingTV")
                             Spacer()
                             Text(versionText)
                                 .foregroundColor(MMDesign.textSecondary)
@@ -55,14 +55,14 @@ struct ProfileView: View {
                     }
                     MMFormSection(title: "作者声明") {
                         VStack(alignment: .leading, spacing: 14) {
-                            declarationText("BingTV 由 Bing 独立开发，仅供个人学习与自用。")
+                            declarationText("缤果TV（BingTV）由 Bing 独立开发，仅供个人学习与自用。")
                             declarationBlock(
                                 title: "版权声明",
                                 body: "© 2026 Bing，保留所有权利。未经作者许可，不得复制、分发或用于商业用途。本应用所含第三方开源组件的版权归其各自权利方所有，并遵循相应开源许可。"
                             )
                             declarationBlock(
                                 title: "免责声明",
-                                body: "BingTV 为纯本地工具，不内置、不提供、不存储任何影视内容及内容源；所有内容均来自用户自行导入的第三方源，其版权归相应权利方所有。用户应确保使用行为符合所在地法律法规；因使用第三方内容源产生的任何争议或责任，由用户自行承担，与作者无关。"
+                                body: "缤果TV（BingTV）为纯本地工具，不内置、不提供、不存储任何影视内容及内容源；所有内容均来自用户自行导入的第三方源，其版权归相应权利方所有。用户应确保使用行为符合所在地法律法规；因使用第三方内容源产生的任何争议或责任，由用户自行承担，与作者无关。"
                             )
                         }
                         .padding(16)

@@ -37,6 +37,8 @@ struct ScreenshotModeView: View {
                 DownloadsView()
             } else if mode == "favorites" {
                 FavoritesView()
+            } else if mode == "history" {
+                FavoritesView(initialSegment: 1)
             } else if mode == "search" {
                 SearchView()
             } else if mode == "home" {
@@ -103,7 +105,20 @@ struct ScreenshotModeView: View {
         do {
             let engine = EngineRegistry.shared.engine(for: src)
             let home = try await engine.home(config: src)
-            guard let first = home.items.first else { error = "home 无条目"; return }
+            // 验收选片：-MMDetailCategory <分类名子串> 取该分类首条
+            // （如短剧验竖版）；-MMDetailIndex <n> 取首页第 n 条。
+            var picked: MediaItem? = nil
+            if let catName = AcceptanceMode.arg("-MMDetailCategory"),
+               let cat = home.categories.first(where: { $0.name.contains(catName) }) {
+                let catItems = try await engine.category(config: src, categoryId: cat.id, page: 1)
+                let idx = AcceptanceMode.arg("-MMDetailIndex").flatMap(Int.init) ?? 0
+                picked = catItems.indices.contains(idx) ? catItems[idx] : catItems.first
+                if picked == nil { error = "分类 \(cat.name) 无条目"; return }
+            } else if let idxText = AcceptanceMode.arg("-MMDetailIndex"),
+                      let idx = Int(idxText), home.items.indices.contains(idx) {
+                picked = home.items[idx]
+            }
+            guard let first = picked ?? home.items.first else { error = "home 无条目"; return }
             item = first
             if mode == "player" {
                 let detail = try await engine.detail(config: src, itemId: first.id)

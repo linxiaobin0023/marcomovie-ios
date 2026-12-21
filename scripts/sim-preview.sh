@@ -31,7 +31,7 @@ EOF
   trap 'rm -f "$SSH_WRAPPER"' EXIT
   echo "== rsync -> $MAC_USER@$MAC_HOST:~/$REMOTE_DIR =="
   rsync -az --delete \
-    --exclude .git --exclude Vendor --exclude build --exclude MarcoMovie.ipa \
+    --exclude .git --exclude Vendor --exclude build --exclude BingTV.ipa \
     --exclude '*.log' --exclude sim-screenshot.png --exclude MarcoMovie.xcodeproj \
     -e "$SSH_WRAPPER" ./ "$MAC_USER@$MAC_HOST:$REMOTE_DIR/" || exit 1
   echo "== Mac 模拟器构建+安装 =="

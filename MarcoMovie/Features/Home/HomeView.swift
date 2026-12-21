@@ -12,35 +12,50 @@ final class HomeDataCache {
     }
 
     var sourceId: UUID?
+    /// 内存快照的配置指纹：源 id 相同但配置已改时快照作废。
+    var fingerprint: String?
     var categories: [MediaCategory] = []
     var items: [MediaItem] = []
 
-    func lookupHome(sourceId: UUID) -> CacheLookup<HomeSnapshot> {
-        LocalCache.shared.lookup(namespace: "home", key: sourceId.uuidString, as: HomeSnapshot.self)
+    func matches(_ source: SourceConfig) -> Bool {
+        sourceId == source.id && fingerprint == source.configFingerprint
     }
 
-    func storeHome(sourceId: UUID, categories: [MediaCategory], items: [MediaItem]) {
-        self.sourceId = sourceId
+    // 缓存键 = 源 id + 配置指纹（+ 分类）：配置被编辑/订阅刷新改掉后
+    // 旧缓存键自然失效，不会把旧配置内容冒充新配置展示（旧键只有 id）。
+    private func homeKey(_ source: SourceConfig) -> String {
+        "\(source.id.uuidString)#\(source.configFingerprint)"
+    }
+
+    func lookupHome(source: SourceConfig) -> CacheLookup<HomeSnapshot> {
+        LocalCache.shared.lookup(namespace: "home", key: homeKey(source), as: HomeSnapshot.self)
+    }
+
+    func storeHome(source: SourceConfig, categories: [MediaCategory], items: [MediaItem]) {
+        self.sourceId = source.id
+        self.fingerprint = source.configFingerprint
         self.categories = categories
         self.items = items
         LocalCache.shared.store(
             HomeSnapshot(categories: categories, items: items),
             namespace: "home",
-            key: sourceId.uuidString,
+            key: homeKey(source),
             ttl: 300,
             staleTTL: 86400 * 7
         )
     }
 
-    func lookupCategory(sourceId: UUID, categoryId: String) -> CacheLookup<[MediaItem]> {
-        LocalCache.shared.lookup(namespace: "category", key: "\(sourceId.uuidString)#\(categoryId)", as: [MediaItem].self)
+    func lookupCategory(source: SourceConfig, categoryId: String) -> CacheLookup<[MediaItem]> {
+        LocalCache.shared.lookup(namespace: "category",
+                                 key: "\(homeKey(source))#\(categoryId)",
+                                 as: [MediaItem].self)
     }
 
-    func storeCategory(sourceId: UUID, categoryId: String, items: [MediaItem]) {
+    func storeCategory(source: SourceConfig, categoryId: String, items: [MediaItem]) {
         LocalCache.shared.store(
             items,
             namespace: "category",
-            key: "\(sourceId.uuidString)#\(categoryId)",
+            key: "\(homeKey(source))#\(categoryId)",
             ttl: 180,
             staleTTL: 86400
         )
@@ -64,6 +79,10 @@ struct HomeView: View {
     @State private var showAIRecommend = false
     @State private var showSourceSwitcher = false
     @State private var heroIndex = 0
+    /// Hero 自动轮播：手动滑动后暂停至此时刻再恢复；不可见时不轮播。
+    @State private var heroAutoPauseUntil: Date? = nil
+    @State private var heroVisible = false
+    @State private var heroAutoAdvancing = false
     @State private var categoryPage = 1
     @State private var categoryHasMore = false
     @State private var isLoadingMore = false
@@ -72,12 +91,105 @@ struct HomeView: View {
     @State private var categoryTask: Task<Void, Never>? = nil
     @State private var recommendHasMore = true
     @State private var loadMoreFailed = false
+    /// 条目来源戳：MediaItem 本身不带来源，在屏条目必须与戳绑定——
+    /// 戳 = 源 id + 配置指纹 + 分类（nil=推荐）。渲染只认戳与当前
+    /// 上下文一致的条目，旧源/旧分类/旧配置内容一律不上屏、不串片。
+    private struct ContentStamp: Equatable {
+        let sourceId: UUID
+        let fingerprint: String
+        let categoryId: String?
+    }
+    @State private var homeStamp: ContentStamp? = nil
+    @State private var itemsStamp: ContentStamp? = nil
+    /// 加载代际：切源/切分类/刷新/回推荐都推进，旧请求与旧上拉
+    /// 晚到时凭代际+戳双校验丢弃，不覆盖新上下文。
+    @State private var loadGeneration = 0
+    /// 上拉令牌：旧上拉结束时不误清新上拉的 isLoadingMore。
+    @State private var loadMoreToken = 0
+    /// 加载失败单独态（与「暂无内容」空态区分，带重试）。
+    @State private var loadFailure: String? = nil
+
+    private func stamp(for source: SourceConfig, categoryId: String?) -> ContentStamp {
+        ContentStamp(sourceId: source.id,
+                     fingerprint: source.configFingerprint,
+                     categoryId: categoryId)
+    }
+
+    /// 当前上下文戳（当前源 + 当前分类选择）。
+    private var currentStamp: ContentStamp? {
+        store.currentSource.map { stamp(for: $0, categoryId: selectedCategoryId) }
+    }
+
+    private var homeStampIsCurrent: Bool {
+        guard let homeStamp, let source = store.currentSource else { return false }
+        return homeStamp == stamp(for: source, categoryId: nil)
+    }
+
+    /// 只展示戳与当前上下文一致的条目；不一致即视为无内容（骨架/空态）。
+    private var visibleItems: [MediaItem] {
+        itemsStamp != nil && itemsStamp == currentStamp ? items : []
+    }
+
+    private var visibleHomeItems: [MediaItem] {
+        homeStampIsCurrent ? homeItems : []
+    }
+
+    private var visibleCategories: [MediaCategory] {
+        homeStampIsCurrent ? categories : []
+    }
+
+    /// 条目戳对应的源（点开详情用戳源，不用可能已切换的当前源）。
+    private var itemsSource: SourceConfig? {
+        itemsStamp.flatMap { store.source(byId: $0.sourceId) } ?? store.currentSource
+    }
+
+    private var homeSource: SourceConfig? {
+        homeStamp.flatMap { store.source(byId: $0.sourceId) } ?? store.currentSource
+    }
+
+    /// 源身份（id + 配置指纹）：切源或改配都触发 restore+reload。
+    private var sourceIdentity: String {
+        guard let source = store.currentSource else { return "none" }
+        return "\(source.id.uuidString)#\(source.configFingerprint)"
+    }
+
+    private func isStillCurrent(_ source: SourceConfig) -> Bool {
+        guard let current = store.currentSource else { return false }
+        return current.id == source.id
+            && current.configFingerprint == source.configFingerprint
+    }
+
+    /// 切上下文（切源/改配/切分类/刷新）重置上拉态：旧上拉在飞时
+    /// isLoadingMore 若不重置，新上下文上拉被 guard 挡死、页脚
+    /// 假转圈，直到旧请求回来（无超时时可无限挂）。推进令牌使
+    /// 旧上拉结束时不误清新上拉状态。
+    private func resetLoadMore() {
+        loadMoreToken += 1
+        isLoadingMore = false
+        loadMoreFailed = false
+    }
+
+    private func clearContent() {
+        resetLoadMore()
+        categories = []
+        homeItems = []
+        items = []
+        homeStamp = nil
+        itemsStamp = nil
+        selectedCategoryId = nil
+        heroIndex = 0
+        categoryPage = 1
+        categoryHasMore = false
+        recommendPage = 0
+        recommendHasMore = true
+        loadMoreFailed = false
+    }
 
     var body: some View {
         NavigationStack {
-            ScrollView {
+            ScrollView(showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 0) {
-                    if store.currentSource != nil, !homeItems.isEmpty {
+                    if hasHero {
                         heroCarousel
                     } else {
                         greetingHeader
@@ -131,17 +243,26 @@ struct HomeView: View {
                             .padding(.top, 30)
                             .padding(.bottom, 14)
                         categoryBar
-                        if (isLoading || !hasLoaded) && items.isEmpty {
+                        if (isLoading || !hasLoaded) && visibleItems.isEmpty {
                             MMSkeletonGrid().padding(.top, 18)
                                 .transition(.mmStateSwap)
-                        } else if items.isEmpty {
+                        } else if visibleItems.isEmpty, let loadFailure {
+                            EmptyStateView(title: "加载失败",
+                                           message: loadFailure,
+                                           systemImage: "wifi.exclamationmark",
+                                           actionTitle: "重试") {
+                                Task { await retryLoad() }
+                            }
+                            .frame(minHeight: 300)
+                            .transition(.mmStateSwap)
+                        } else if visibleItems.isEmpty {
                             EmptyStateView(title: "暂无内容",
                                            message: "当前源没有返回条目，下拉刷新重试。",
                                            systemImage: "film")
                                 .frame(minHeight: 300)
                                 .transition(.mmStateSwap)
-                        } else if let source = store.currentSource {
-                            MediaGrid(items: items) { item in
+                        } else if let source = itemsSource {
+                            MediaGrid(items: visibleItems) { item in
                                 DetailView(item: item, source: source)
                             }
                             .padding(.top, 18)
@@ -151,13 +272,17 @@ struct HomeView: View {
                     }
                 }
                 .mmAnimation(MMDesign.Motion.fade, value: isLoading)
-                .mmAnimation(MMDesign.Motion.spring, value: items.isEmpty)
+                .mmAnimation(MMDesign.Motion.spring, value: visibleItems.isEmpty)
                 .mmAnimation(MMDesign.Motion.spring, value: selectedCategoryId)
-                .mmAnimation(MMDesign.Motion.spring, value: store.currentSourceId)
+                .mmAnimation(MMDesign.Motion.spring, value: sourceIdentity)
                 .mmAnimation(MMDesign.Motion.spring, value: clipboardURL)
                 .padding(.bottom, 110)
             }
             .refreshable { await reload(force: true) }
+            // Hero 沉浸到屏幕顶端：忽略顶部安全区，海报从状态栏
+            // 之下延伸（状态栏叠加在海报上）；无 Hero 时保留安全区，
+            // 问候头不被状态栏压住。
+            .ignoresSafeArea(edges: hasHero ? .top : [])
             .navigationBarHidden(true)
             .mmPageBackground()
             .alert("出错了", isPresented: errorBinding) {
@@ -165,17 +290,11 @@ struct HomeView: View {
             } message: {
                 Text(errorMessage ?? "")
             }
-            .task(id: store.currentSourceId) {
+            .task(id: sourceIdentity) {
                 restoreCache()
                 await reload()
             }
-            .onAppear {
-                // 延迟到首帧之后再查剪贴板，避免冷启动主线程同步 UIPasteboard IPC。
-                guard store.currentSource == nil else { return }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                    detectClipboard()
-                }
-            }
+            .onAppear { detectClipboard() }
             .sheet(isPresented: $showAIRecommend) {
                 AIRecommendView().environmentObject(store)
             }
@@ -343,10 +462,14 @@ struct HomeView: View {
         .mmCard()
     }
 
+    private var hasHero: Bool {
+        store.currentSource != nil && !visibleHomeItems.isEmpty
+    }
+
     // MARK: - 沉浸 Hero（全屏海报轮播）
 
     private var heroItems: [MediaItem] {
-        Array(homeItems.filter { $0.posterURL != nil }.prefix(6))
+        Array(visibleHomeItems.filter { $0.posterURL != nil }.prefix(6))
     }
 
     private var heroCarousel: some View {
@@ -354,7 +477,7 @@ struct HomeView: View {
             TabView(selection: $heroIndex) {
                 ForEach(Array(heroItems.enumerated()), id: \.element.id) { index, item in
                     NavigationLink {
-                        if let source = store.currentSource {
+                        if let source = homeSource {
                             DetailView(item: item, source: source)
                         }
                     } label: {
@@ -363,29 +486,38 @@ struct HomeView: View {
                                 .frame(maxWidth: .infinity)
                                 .frame(height: 540)
                                 .clipped()
-                            LinearGradient(colors: [.black.opacity(0.25), .clear,
-                                                    .black.opacity(0.55), MMDesign.bgCanvas],
-                                           startPoint: .top, endPoint: .bottom)
+                            // 浅色海报对比度：底部文字区压深黑渐变，
+                            // 只在最底部一小段融回画布色；此前 0.55
+                            // 黑直接融浅色画布，白字在浅海报上看不清。
+                            LinearGradient(stops: [
+                                .init(color: .black.opacity(0.35), location: 0),
+                                .init(color: .clear, location: 0.32),
+                                .init(color: .black.opacity(0.55), location: 0.62),
+                                .init(color: .black.opacity(0.88), location: 0.9),
+                                .init(color: MMDesign.bgCanvas, location: 1),
+                            ], startPoint: .top, endPoint: .bottom)
                                 .frame(height: 540)
                             VStack(alignment: .leading, spacing: 0) {
                                 HeroRatingBadge(item: item)
                                 Text(item.title)
                                     .font(.system(size: 38, weight: .bold)).tracking(-0.7)
                                     .foregroundColor(.white).lineLimit(2)
-                                    .shadow(color: .black.opacity(0.5), radius: 8, y: 2)
+                                    .shadow(color: .black.opacity(0.75), radius: 10, y: 2)
                                     .padding(.top, 10)
                                 let meta = [item.year, item.area, item.typeName]
                                     .compactMap { $0 }.filter { !$0.isEmpty }
                                 if !meta.isEmpty {
                                     Text(meta.joined(separator: " · "))
                                         .font(.system(size: 13.5, weight: .medium))
-                                        .foregroundColor(.white.opacity(0.8))
+                                        .foregroundColor(.white.opacity(0.92))
+                                        .shadow(color: .black.opacity(0.7), radius: 6, y: 1)
                                         .padding(.top, 7)
                                 }
                                 if let description = item.description, !description.isEmpty {
                                     Text(description)
                                         .font(.system(size: 13.5)).lineSpacing(4)
-                                        .foregroundColor(.white.opacity(0.75))
+                                        .foregroundColor(.white.opacity(0.88))
+                                        .shadow(color: .black.opacity(0.7), radius: 6, y: 1)
                                         .lineLimit(2).padding(.top, 8)
                                 }
                             }
@@ -396,9 +528,13 @@ struct HomeView: View {
                     }
                     .buttonStyle(.plain)
                     .tag(index)
+                    // TabView 分页内部会给页面加顶部安全区内缩，
+                    // 页级忽略才能让海报真正贴到屏幕顶端。
+                    .ignoresSafeArea(edges: .top)
                 }
             }
             .tabViewStyle(.page(indexDisplayMode: .never))
+            .ignoresSafeArea(edges: .top)
             .frame(height: 540)
             HStack(spacing: 6) {
                 ForEach(heroItems.indices, id: \.self) { index in
@@ -407,10 +543,47 @@ struct HomeView: View {
                         .frame(width: index == heroIndex ? 18 : 6, height: 6)
                 }
             }
-            .padding(.bottom, 18)
+            .padding(.horizontal, 10).padding(.vertical, 6)
+            .background(.black.opacity(0.28), in: Capsule())
+            .padding(.bottom, 14)
             .mmAnimation(MMDesign.Motion.spring, value: heroIndex)
         }
-        .padding(.top, -8)
+        // 手动滑动 Hero：暂停自动轮播 8s 后恢复（不与用户抢页）。
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 12)
+                .onChanged { _ in
+                    heroAutoPauseUntil = Date().addingTimeInterval(8)
+                })
+        .onChange(of: heroIndex) { _ in
+            // 非自动推进的页码变化（手动滑/点指示）同样暂停一轮。
+            if !heroAutoAdvancing {
+                heroAutoPauseUntil = Date().addingTimeInterval(8)
+            }
+            heroAutoAdvancing = false
+        }
+        .onChange(of: heroItems.count) { count in
+            if heroIndex >= count { heroIndex = max(count - 1, 0) }
+        }
+        .onAppear { heroVisible = true }
+        .onDisappear { heroVisible = false }
+        // 定时自动轮播：4s 一页循环；手动暂停期/不可见/单图/
+        // Reduce Motion 时不推进。task 随 hero 数量变化重启。
+        .task(id: heroItems.count) {
+            guard heroItems.count > 1 else { return }
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 4_000_000_000)
+                guard !Task.isCancelled, heroVisible,
+                      !MMDesign.Motion.reduceMotion,
+                      heroItems.count > 1 else { continue }
+                if let pauseUntil = heroAutoPauseUntil, Date() < pauseUntil {
+                    continue
+                }
+                heroAutoAdvancing = true
+                withMMAnimation(MMDesign.Motion.spring) {
+                    heroIndex = (heroIndex + 1) % heroItems.count
+                }
+            }
+        }
     }
 
     /// 当前源名 + 上下箭头胶囊；源名过长截断，热区整胶囊可点。
@@ -469,7 +642,7 @@ struct HomeView: View {
                              loadFailed: loadMoreFailed) {
                 Task { await loadMoreCategory() }
             }
-        } else if categories.isEmpty {
+        } else if visibleCategories.isEmpty {
             MMLoadMoreFooter(isLoadingMore: false, hasMore: false,
                              endText: "该源首页不支持分页") {}
         } else {
@@ -488,8 +661,8 @@ struct HomeView: View {
                 ForEach(Array(store.cloudAccounts.enumerated()), id: \.element.id) { index, account in
                     NavigationLink { CloudHomeView() } label: {
                         ZStack(alignment: .bottomLeading) {
-                            PosterView(urlString: homeItems.indices.contains(index)
-                                       ? homeItems[index].posterURL : nil, fillFrame: true)
+                            PosterView(urlString: visibleHomeItems.indices.contains(index)
+                                       ? visibleHomeItems[index].posterURL : nil, fillFrame: true)
                                 .frame(width: 168, height: 104)
                                 .clipped()
                             LinearGradient(colors: [.clear, .black.opacity(0.72)],
@@ -588,6 +761,9 @@ struct HomeView: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: Theme.spacingS) {
                 chip(title: "推荐", isSelected: selectedCategoryId == nil) {
+                    categoryTask?.cancel()
+                    loadGeneration += 1
+                    loadFailure = nil
                     withMMAnimation(MMDesign.Motion.spring) {
                         selectedCategoryId = nil
                         categoryPage = 1
@@ -595,10 +771,17 @@ struct HomeView: View {
                         recommendPage = 0
                         recommendHasMore = true
                         loadMoreFailed = false
-                        items = homeItems
+                        // 首页戳不是当前源时不拿旧 homeItems 冒充推荐。
+                        if homeStampIsCurrent {
+                            items = homeItems
+                            itemsStamp = homeStamp
+                        } else {
+                            items = []
+                            itemsStamp = nil
+                        }
                     }
                 }
-                ForEach(categories) { category in
+                ForEach(visibleCategories) { category in
                     chip(title: category.name, isSelected: selectedCategoryId == category.id) {
                         categoryTask?.cancel()
                         categoryTask = Task { await loadCategory(category) }
@@ -615,40 +798,73 @@ struct HomeView: View {
 
     // MARK: - 数据加载
 
+    /// 切源/改配后先清屏再恢复本源缓存：旧实现 restoreCache 不清 items，
+    /// 无缓存的新源会继续挂着旧源条目（点开串片）。缓存命中才上屏并打戳，
+    /// 未命中保持清屏走骨架，绝不留旧内容冒充。
     private func restoreCache() {
+        resetLoadMore()
+        loadGeneration += 1
+        categoryTask?.cancel()
+        loadFailure = nil
         let cache = HomeDataCache.shared
-        guard let source = store.currentSource else { return }
-        if cache.sourceId == source.id, !cache.items.isEmpty {
-            categories = cache.categories
-            homeItems = cache.items
-            if selectedCategoryId == nil { items = cache.items }
+        guard let source = store.currentSource else {
+            clearContent()
             hasLoaded = true
             return
         }
-        if let snap = cache.lookupHome(sourceId: source.id).value, !snap.items.isEmpty {
+        let homeStampValue = stamp(for: source, categoryId: nil)
+        if cache.matches(source), !cache.items.isEmpty {
+            categories = cache.categories
+            homeItems = cache.items
+            homeStamp = homeStampValue
+            selectedCategoryId = nil
+            items = cache.items
+            itemsStamp = homeStampValue
+            hasLoaded = true
+            return
+        }
+        if let snap = cache.lookupHome(source: source).value, !snap.items.isEmpty {
             categories = snap.categories
             homeItems = snap.items
-            if selectedCategoryId == nil { items = snap.items }
+            homeStamp = homeStampValue
+            selectedCategoryId = nil
+            items = snap.items
+            itemsStamp = homeStampValue
             cache.sourceId = source.id
+            cache.fingerprint = source.configFingerprint
             cache.categories = snap.categories
             cache.items = snap.items
             hasLoaded = true
+            return
+        }
+        clearContent()
+        hasLoaded = false
+    }
+
+    /// 失败态重试：分类模式重拉该分类，推荐模式强制刷新首页。
+    private func retryLoad() async {
+        if let categoryId = selectedCategoryId,
+           let category = visibleCategories.first(where: { $0.id == categoryId }) {
+            await loadCategory(category)
+        } else {
+            await reload(force: true)
         }
     }
 
     private func reload(force: Bool = false) async {
+        resetLoadMore()
         categoryTask?.cancel()
+        loadGeneration += 1
+        let generation = loadGeneration
         guard let source = store.currentSource else {
-            categories = []
-            homeItems = []
-            items = []
+            clearContent()
             hasLoaded = true
             return
         }
-        // SWR 二级缓存：fresh 直接秒出零网络；stale 先秒出再静默后台刷新。
+        // SWR 二级缓存（键带配置指纹）：fresh 秒出零网络；stale 先秒出再静默刷新。
         var hasDisplayedCache = false
         if !force {
-            switch HomeDataCache.shared.lookupHome(sourceId: source.id) {
+            switch HomeDataCache.shared.lookupHome(source: source) {
             case .fresh(let snap) where !snap.items.isEmpty:
                 applyHomeResult(source: source, categories: snap.categories, items: snap.items, persist: false)
                 hasLoaded = true
@@ -661,17 +877,32 @@ struct HomeView: View {
                 break
             }
         }
+        // 在屏内容不是本源本配置的（切源/改配后无缓存）：先清再载，
+        // 旧内容不挂新源名下。stale 已上屏时戳已是本源，不误清。
+        if !homeStampIsCurrent {
+            clearContent()
+        }
         if !hasDisplayedCache { isLoading = true }
-        defer { isLoading = false; hasLoaded = true }
+        defer {
+            if generation == loadGeneration {
+                isLoading = false
+                hasLoaded = true
+            }
+        }
         let start = CFAbsoluteTimeGetCurrent()
         do {
             let engine = EngineRegistry.shared.engine(for: source)
-            let result = try await engine.home(config: source)
+            // 首页 25s 超时：无超时时源站挂起首页无限转圈。
+            let result = try await AsyncTimeout.run(seconds: 25) {
+                try await engine.home(config: source)
+            }
             let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000
             SourceHealthTracker.shared.record(sourceId: source.id, elapsedMs: elapsedMs, succeeded: !result.items.isEmpty)
-            guard store.currentSource?.id == source.id else { return }
-            if result.items.isEmpty, !homeItems.isEmpty,
-               HomeDataCache.shared.sourceId == source.id {
+            // 代际+源+指纹三校验：切源/改配/新刷新后旧结果整批丢弃。
+            guard generation == loadGeneration, isStillCurrent(source) else { return }
+            // 空结果不覆盖已有海报（源站偶发空返回 != 真没内容）。
+            if result.items.isEmpty, !visibleHomeItems.isEmpty {
+                loadFailure = nil
                 return
             }
             applyHomeResult(source: source, categories: result.categories, items: result.items, persist: true)
@@ -680,9 +911,11 @@ struct HomeView: View {
         } catch {
             let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000
             SourceHealthTracker.shared.record(sourceId: source.id, elapsedMs: elapsedMs, succeeded: false)
+            guard generation == loadGeneration, isStillCurrent(source) else { return }
             AppLogger.shared.log("HOME", "源 \(source.name) 首页加载失败: \(error.localizedDescription)")
+            // 失败单独态（带重试），不与「暂无内容」混同；有缓存上屏时静默。
             if !hasDisplayedCache {
-                errorMessage = error.localizedDescription
+                loadFailure = error.localizedDescription
             }
         }
     }
@@ -691,19 +924,24 @@ struct HomeView: View {
                                  categories newCategories: [MediaCategory],
                                  items newItems: [MediaItem],
                                  persist: Bool) {
+        guard isStillCurrent(source) else { return }
         categories = newCategories
         homeItems = newItems
+        homeStamp = stamp(for: source, categoryId: nil)
         selectedCategoryId = nil
         categoryPage = 1
         categoryHasMore = false
         recommendPage = 0
         recommendHasMore = true
-        loadMoreFailed = false
+        resetLoadMore()
+        loadFailure = nil
         items = newItems
+        itemsStamp = homeStamp
         if persist {
-            HomeDataCache.shared.storeHome(sourceId: source.id, categories: newCategories, items: newItems)
+            HomeDataCache.shared.storeHome(source: source, categories: newCategories, items: newItems)
         } else {
             HomeDataCache.shared.sourceId = source.id
+            HomeDataCache.shared.fingerprint = source.configFingerprint
             HomeDataCache.shared.categories = newCategories
             HomeDataCache.shared.items = newItems
         }
@@ -711,89 +949,144 @@ struct HomeView: View {
 
     private func loadCategory(_ category: MediaCategory) async {
         guard let source = store.currentSource else { return }
+        loadGeneration += 1
+        let generation = loadGeneration
+        let categoryStamp = stamp(for: source, categoryId: category.id)
+        resetLoadMore()
         withMMAnimation(MMDesign.Motion.spring) { selectedCategoryId = category.id }
         categoryPage = 1
         categoryHasMore = false
+        loadMoreFailed = false
+        loadFailure = nil
 
         var hasDisplayedCache = false
-        switch HomeDataCache.shared.lookupCategory(sourceId: source.id, categoryId: category.id) {
+        switch HomeDataCache.shared.lookupCategory(source: source, categoryId: category.id) {
         case .fresh(let cached) where !cached.isEmpty:
             items = cached
+            itemsStamp = categoryStamp
             categoryHasMore = true
             isLoading = false
             return
         case .stale(let cached) where !cached.isEmpty:
             items = cached
+            itemsStamp = categoryStamp
             categoryHasMore = true
             hasDisplayedCache = true
         default:
-            break
+            // 切分类先清屏：无本分类缓存时不留上一分类内容冒充。
+            items = []
+            itemsStamp = nil
         }
 
         if !hasDisplayedCache { isLoading = true }
         defer {
-            if selectedCategoryId == category.id { isLoading = false }
+            if generation == loadGeneration { isLoading = false }
         }
         let start = CFAbsoluteTimeGetCurrent()
         do {
             let engine = EngineRegistry.shared.engine(for: source)
-            let fetched = try await engine.category(config: source, categoryId: category.id, page: 1)
+            let fetched = try await AsyncTimeout.run(seconds: 20) {
+                try await engine.category(config: source, categoryId: category.id, page: 1)
+            }
             let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000
             SourceHealthTracker.shared.record(sourceId: source.id, elapsedMs: elapsedMs, succeeded: !fetched.isEmpty)
-            guard !Task.isCancelled, selectedCategoryId == category.id else { return }
+            // 切分类/切源/改配后旧请求晚到不覆盖新上下文。
+            guard !Task.isCancelled, generation == loadGeneration,
+                  selectedCategoryId == category.id,
+                  isStillCurrent(source) else { return }
             if !fetched.isEmpty {
-                HomeDataCache.shared.storeCategory(sourceId: source.id, categoryId: category.id, items: fetched)
+                HomeDataCache.shared.storeCategory(source: source, categoryId: category.id, items: fetched)
                 PosterImageLoader.shared.prefetch(urls: fetched.prefix(12).map(\.posterURL))
             }
-            if !fetched.isEmpty || items.isEmpty { withMMAnimation(MMDesign.Motion.spring) { items = fetched } }
+            // 空分类显示空态，不能留上一分类内容冒充；仅当已上屏的是
+            // 本分类 stale 缓存时保留（SWR 静默刷新不闪空）。
+            if !fetched.isEmpty || !hasDisplayedCache {
+                withMMAnimation(MMDesign.Motion.spring) {
+                    items = fetched
+                    itemsStamp = categoryStamp
+                }
+            }
             categoryHasMore = !fetched.isEmpty
+            loadFailure = nil
         } catch {
-            guard !Task.isCancelled, selectedCategoryId == category.id else { return }
+            guard !Task.isCancelled, generation == loadGeneration,
+                  selectedCategoryId == category.id,
+                  isStillCurrent(source) else { return }
             AppLogger.shared.log("HOME", "分类 \(category.name) 加载失败: \(error.localizedDescription)")
             if !hasDisplayedCache {
-                errorMessage = error.localizedDescription
+                items = []
+                itemsStamp = nil
+                loadFailure = error.localizedDescription
             }
         }
     }
 
-    /// 上拉加载分类下一页。
+    /// 上拉加载分类下一页（捕获上下文戳+代际，串源/串分类结果丢弃）。
     private func loadMoreCategory() async {
-        guard let categoryId = selectedCategoryId, categoryHasMore else { return }
+        guard let categoryId = selectedCategoryId, categoryHasMore,
+              let context = currentStamp, context.categoryId == categoryId,
+              itemsStamp == context else { return }
+        let generation = loadGeneration
         let result = await loadMore(categoryId: categoryId, page: categoryPage,
-                                    hasMore: categoryHasMore) { selectedCategoryId == categoryId }
+                                    hasMore: categoryHasMore,
+                                    context: context, generation: generation)
+        guard generation == loadGeneration, currentStamp == context else { return }
         categoryPage = result.page
         categoryHasMore = result.hasMore
     }
 
     /// 推荐模式上拉：home 无分页，用首个分类从第 1 页续（与首页条目去重）。
     private func loadMoreRecommend() async {
-        guard selectedCategoryId == nil, recommendHasMore,
-              let first = categories.first else { return }
+        guard selectedCategoryId == nil, recommendHasMore, homeStampIsCurrent,
+              let first = visibleCategories.first,
+              let context = currentStamp, itemsStamp == context else { return }
+        let generation = loadGeneration
         let result = await loadMore(categoryId: first.id, page: recommendPage,
-                                    hasMore: recommendHasMore) { selectedCategoryId == nil }
+                                    hasMore: recommendHasMore,
+                                    context: context, generation: generation)
+        guard generation == loadGeneration, currentStamp == context else { return }
         recommendPage = result.page
         recommendHasMore = result.hasMore
     }
 
     /// 翻页核心：去重追加。整页都是已显示条目时不误判到底——推进页码继续
     /// 试下一页（最多连试 3 页），只有源站真返回空页才判定到底。
-    /// 旧实现 fresh 为空即 hasMore=false，推荐续页/源站重复页会一页就死。
+    /// 上下文校验：旧实现只校验分类，切源/改配/刷新后上拉结果仍追加到
+    /// 新列表（串源）；现每页返回后校验代际+戳（源/指纹/分类）+在屏戳，
+    /// 任一变化整页丢弃，且不误置 loadMoreFailed / 不误清新上拉状态。
     private func loadMore(categoryId: String, page startPage: Int,
                           hasMore startHasMore: Bool,
-                          stillCurrent: () -> Bool) async -> (page: Int, hasMore: Bool) {
+                          context: ContentStamp,
+                          generation: Int) async -> (page: Int, hasMore: Bool) {
         var page = startPage
         var hasMore = startHasMore
         guard let source = store.currentSource,
+              source.id == context.sourceId,
+              source.configFingerprint == context.fingerprint,
+              itemsStamp == context,
               hasMore, !isLoading, !isLoadingMore else { return (page, hasMore) }
+        loadMoreToken += 1
+        let token = loadMoreToken
         isLoadingMore = true
         loadMoreFailed = false
-        defer { isLoadingMore = false }
+        defer { if token == loadMoreToken { isLoadingMore = false } }
+        func stillCurrent() -> Bool {
+            generation == loadGeneration
+                && currentStamp == context
+                && itemsStamp == context
+                && isStillCurrent(source)
+        }
         let engine = EngineRegistry.shared.engine(for: source)
         for _ in 0..<3 {
             let nextPage = page + 1
             do {
-                let fetched = try await engine.category(config: source,
-                                                        categoryId: categoryId, page: nextPage)
+                // 上拉 20s 超时：源站挂起时 isLoadingMore 不再无限
+                // 占用，超时走失败态（页脚可点重试）。
+                let fetched = try await AsyncTimeout.run(seconds: 20) {
+                    try await engine.category(config: source,
+                                              categoryId: categoryId,
+                                              page: nextPage)
+                }
                 guard stillCurrent() else { return (page, hasMore) }
                 if fetched.isEmpty {
                     hasMore = false
@@ -816,7 +1109,8 @@ struct HomeView: View {
                 return (page, hasMore)
             }
         }
-        return (page, hasMore)
+        // 连试 3 页全重复：源站忽略 page 参数，判定到底防页脚无限续触发打源站。
+        return (page, false)
     }
 }
 

@@ -348,7 +348,8 @@ final class NativeMediaProxyServer {
             let reason = HTTPURLResponse.localizedString(forStatusCode: status)
             var out = "HTTP/1.1 \(status) \(reason)\r\n"
             out += "Connection: close\r\n"
-            out += "Access-Control-Allow-Origin: *\r\n"
+            // 不发 CORS *：stream URL 带 token，任意网页不得跨域读流；
+            // AVPlayer/mpv 原生客户端不需要 CORS。
 
             var hasContentType = false
             var hasContentLength = false
@@ -357,7 +358,8 @@ final class NativeMediaProxyServer {
                     let k = String(describing: rawKey)
                     let lower = k.lowercased()
                     if lower == "transfer-encoding" || lower == "connection"
-                        || lower == "content-encoding" || lower == "keep-alive" {
+                        || lower == "content-encoding" || lower == "keep-alive"
+                        || lower.hasPrefix("access-control-") {
                         continue
                     }
                     if lower == "content-type" { hasContentType = true }

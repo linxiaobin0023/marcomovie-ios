@@ -5,7 +5,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
-	<string>BingTV</string>
+	<string>缤果TV</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -57,7 +57,7 @@
 	</array>
 	<!-- DLNA 单播扫描需要本地网络权限 -->
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>BingTV 需要访问局域网以发现 DLNA 投屏设备</string>
+	<string>缤果TV 需要访问局域网以连接媒体服务器、投屏设备与本地服务</string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_airplay._tcp</string>
@@ -65,8 +65,10 @@
 		<string>_dlna._tcp</string>
 	</array>
 	<!-- 扫码添加源 -->
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>缤果TV 需要将播放截图保存到相册</string>
 	<key>NSCameraUsageDescription</key>
-	<string>BingTV 需要使用相机扫描二维码以添加内容源</string>
+	<string>缤果TV 需要使用相机扫描二维码以添加内容源</string>
 	<!-- ATS 放行：内容源大量为明文 HTTP -->
 	<key>NSAppTransportSecurity</key>
 	<dict>

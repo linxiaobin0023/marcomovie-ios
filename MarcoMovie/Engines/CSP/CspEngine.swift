@@ -160,10 +160,15 @@ final class CspEngine: SourceEngine {
             return cached
         }
 
-        // 2. 无 ;md5; 时查本地 URL 索引（6 小时内校验过且本地文件完好则零下载秒复用）
+        // 2. 查本地 URL 索引（6 小时内校验过且本地文件完好则零下载秒复用）；
+        // 配置带 ;md5; 时索引 md5 必须与期望一致，否则不许用
+        // 同 URL 的旧/异版 jar 冒充期望版本。
         if let idx = LocalCache.shared.lookup(
             namespace: "csp_jarurl", key: jarURLString, as: CachedJarIndexEntry.self
-        ).value, let cached = loadReadyLocalJar(md5: idx.md5, fallbackEntry: idx) {
+        ).value,
+           config.jarMD5 == nil
+            || idx.md5.lowercased() == config.jarMD5?.lowercased(),
+           let cached = loadReadyLocalJar(md5: idx.md5, fallbackEntry: idx) {
             setState(.ready(needsNative: cached.manifest.needsNative), md5: idx.md5)
             return cached
         }
@@ -175,7 +180,7 @@ final class CspEngine: SourceEngine {
             }
             let created = Task<(URL, CspJarManifest), Error> { [weak self] in
                 guard let self else { throw CancellationError() }
-                return try await self.downloadAndStageJar(jarURLString: jarURLString, jarURL: jarURL)
+                return try await self.downloadAndStageJar(jarURLString: jarURLString, jarURL: jarURL, expectedMD5: config.jarMD5?.lowercased())
             }
             inFlightPreparations[jarURLString] = created
             return created
@@ -205,15 +210,49 @@ final class CspEngine: SourceEngine {
             return nil
         }
 
+        // 旧版缓存的 spider.jar 是未解壳的守卫壳原包（真类在加密 assets 里），
+        // LazyDex 直接加载会 ClassNotFound *Guard。命中缓存时探查并原地解壳。
+        var unwrappedManifest: CspJarManifest?
+        if let raw = try? Data(contentsOf: spiderJar),
+           let probed = try? DexConversionPipeline.probeManifest(jarData: raw),
+           !probed.guardEntries.isEmpty {
+            if hasConverted {
+                // converted.jar 内是解壳后的真类（无 Guard 后缀），
+                // 旧 meta 无 wasGuardUnwrapped 字段时靠探查补标记，
+                // 否则 createSpider 按 *Guard 找类必 ClassNotFound。
+                var m = probed
+                m.wasGuardUnwrapped = true
+                unwrappedManifest = m
+            }
+            let unwrapped: Data? = hasConverted ? nil : {
+                do { return try GuardDecryptor.unwrapGuardJar(jarData: raw, manifest: probed) }
+                catch { return nil }
+            }()
+            if let unwrapped {
+                try? unwrapped.write(to: spiderJar, options: .atomic)
+                var m = (try? DexConversionPipeline.probeManifest(jarData: unwrapped)) ?? probed
+                m.wasGuardUnwrapped = true
+                unwrappedManifest = m
+                AppLogger.shared.log("CSP", "缓存守卫壳原地解壳 md5=\(md5) 真jar=\(unwrapped.count)字节")
+            }
+        }
+
         if let metaData = try? Data(contentsOf: dir.appendingPathComponent("meta.json")),
-           let meta = try? JSONDecoder().decode(CspJarMeta.self, from: metaData) {
-            var manifest = CspJarManifest(
+           let meta = try? JSONDecoder().decode(CspJarMeta.self, from: metaData),
+           // meta 记录的 md5 必须与目录 md5 一致，防缓存被替换后
+           // 仍按期望版本加载异版 jar。
+           meta.md5.lowercased() == md5.lowercased() {
+            var manifest = unwrappedManifest ?? CspJarManifest(
                 dexEntries: meta.dexEntries,
                 nativeLibraries: meta.nativeLibraries,
                 hasAssets: meta.hasAssets
             )
-            manifest.wasGuardUnwrapped = fallbackEntry?.wasGuardUnwrapped ?? meta.wasGuardUnwrapped ?? false
+            manifest.wasGuardUnwrapped = unwrappedManifest?.wasGuardUnwrapped
+                ?? fallbackEntry?.wasGuardUnwrapped ?? meta.wasGuardUnwrapped ?? false
             return (targetJar, manifest)
+        }
+        if let unwrappedManifest {
+            return (targetJar, unwrappedManifest)
         }
         if let fallbackEntry {
             var manifest = CspJarManifest(
@@ -227,7 +266,7 @@ final class CspEngine: SourceEngine {
         return nil
     }
 
-    private func downloadAndStageJar(jarURLString: String, jarURL: URL) async throws -> (URL, CspJarManifest) {
+    private func downloadAndStageJar(jarURLString: String, jarURL: URL, expectedMD5: String? = nil) async throws -> (URL, CspJarManifest) {
         CspConversionCenter.shared.update(md5: jarURLString, state: .downloading)
         let data: Data
         do {
@@ -244,6 +283,13 @@ final class CspEngine: SourceEngine {
         }
 
         let md5 = DexConversionPipeline.md5Hex(of: data)
+        // ;md5; 强校验：下载内容与配置期望不一致（源站换包/
+        // 中间人/截断）直接拒绝，不落盘、不写索引、不加载。
+        if let expectedMD5, !expectedMD5.isEmpty, md5 != expectedMD5 {
+            CspConversionCenter.shared.update(md5: jarURLString, state: .notStarted)
+            AppLogger.shared.log("CSP", "jar md5 校验失败 期望=\(expectedMD5) 实际=\(md5)，拒绝加载")
+            throw EngineError.network("jar 校验失败：下载内容 md5 与订阅配置不一致，已拒绝加载。")
+        }
         CspConversionCenter.shared.update(md5: jarURLString, state: .notStarted)
         var manifest = try DexConversionPipeline.probeManifest(jarData: data)
         var jarData = data
@@ -366,17 +412,31 @@ final class CspEngine: SourceEngine {
             AppLogger.shared.log(
                 "CSP", "jar 含 .so \(manifest.nativeLibraries)，走纯 Java 与内置 native shim 兼容路径")
         }
+        // 守卫壳真类无 Guard 后缀（壳桩类从不加载）；缓存命中时
+        // wasGuardUnwrapped 可能缺失（旧 meta/已解壳 spider.jar），
+        // 故 Guard 后缀默认剥离，剥离后找不到再回退原名重试。
         var api = config.api
-        if manifest.wasGuardUnwrapped, api.hasSuffix("Guard") {
+        if api.hasSuffix("Guard") {
             api = String(api.dropLast("Guard".count))
         }
         let className = Self.spiderClassName(api: api)
         let ext = config.ext
         // 统一经 CspWorker.run 异步派发到 64MB 大栈线程，严禁在 Swift 协作线程池同步阻塞 semaphore.wait。
-        let handle = try await CspWorker.run(timeout: 60, stage: "「\(config.name)」createSpider") { [runtime] in
-            CspCrashGuard.begin(api: config.api, name: config.name, method: "createSpider")
-            defer { CspCrashGuard.end() }
-            return try runtime.createSpider(convertedJar: jarURL, className: className, ext: ext)
+        let handle: String
+        do {
+            handle = try await CspWorker.run(timeout: 60, stage: "「\(config.name)」createSpider") { [runtime] in
+                CspCrashGuard.begin(api: config.api, name: config.name, method: "createSpider")
+                defer { CspCrashGuard.end() }
+                return try runtime.createSpider(convertedJar: jarURL, className: className, ext: ext)
+            }
+        } catch {
+            guard api != config.api else { throw error }
+            let originalClass = Self.spiderClassName(api: config.api)
+            handle = try await CspWorker.run(timeout: 60, stage: "「\(config.name)」createSpider") { [runtime] in
+                CspCrashGuard.begin(api: config.api, name: config.name, method: "createSpider")
+                defer { CspCrashGuard.end() }
+                return try runtime.createSpider(convertedJar: jarURL, className: originalClass, ext: ext)
+            }
         }
         var evicted: [String] = []
         lock.withLock {

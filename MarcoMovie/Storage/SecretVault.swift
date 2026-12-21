@@ -11,9 +11,6 @@ enum SecretVault {
     private static let keychainAccount = "aes256gcm"
     private static let lock = NSLock()
     private static var cipherCache: [String: String] = [:]
-    private static var plainCache: [String: String] = [:]
-    /// 仅供单测/诊断观测：统计实际发生的 AES 解密次数（验证冷启动解码零解密/零 Keychain IPC）。
-    private(set) static var decryptOperationCount: Int = 0
 
     // MARK: - 对外接口
 
@@ -21,22 +18,49 @@ enum SecretVault {
         value.hasPrefix(prefix)
     }
 
-    /// 加密；空串保持空串（未配置语义）。每次调用生成随机 nonce，加密失败回落明文。
-    static func encrypt(_ plaintext: String) -> String {
+    enum VaultError: LocalizedError {
+        case encryptionFailed(String)
+        case keyUnavailable(String)
+        var errorDescription: String? {
+            switch self {
+            case .encryptionFailed(let detail):
+                return "凭据加密失败（\(detail)），已中止，未导出任何明文凭据。"
+            case .keyUnavailable(let detail):
+                return "凭据密钥暂不可用（\(detail)），已中止，未覆盖现有密钥。"
+            }
+        }
+    }
+
+    /// 加密（抛错版）；空串保持空串。导出等离开本机的路径必须用这个：
+    /// 加密失败直接中止，绝不回落明文。
+    static func encryptOrThrow(_ plaintext: String) throws -> String {
         guard !plaintext.isEmpty, !isEncrypted(plaintext) else { return plaintext }
         do {
-            let sealed = try AES.GCM.seal(Data(plaintext.utf8), using: key())
-            guard let combined = sealed.combined else { return plaintext }
+            let sealed = try AES.GCM.seal(Data(plaintext.utf8), using: try key())
+            guard let combined = sealed.combined else {
+                throw VaultError.encryptionFailed("密文组装失败")
+            }
             let encoded = prefix + combined.base64EncodedString()
             lock.lock()
             if cipherCache.count > 128 { cipherCache.removeAll(keepingCapacity: true) }
-            if plainCache.count > 128 { plainCache.removeAll(keepingCapacity: true) }
             cipherCache[plaintext] = encoded
-            plainCache[encoded] = plaintext
             lock.unlock()
             return encoded
+        } catch let error as VaultError {
+            throw error
         } catch {
-            AppLogger.shared.log("VAULT", "加密失败，回落明文: \(error.localizedDescription)")
+            throw VaultError.encryptionFailed(error.localizedDescription)
+        }
+    }
+
+    /// 加密；空串保持空串（未配置语义）。每次调用生成随机 nonce。
+    /// 仅供本机落盘：失败回落明文以免丢凭据（下次保存重试加密）；
+    /// 导出/WebDAV 等外发路径禁止用这个，见 encryptOrThrow。
+    static func encrypt(_ plaintext: String) -> String {
+        do {
+            return try encryptOrThrow(plaintext)
+        } catch {
+            AppLogger.shared.log("VAULT", "加密失败，回落明文（仅本机落盘）: \(error.localizedDescription)")
             return plaintext
         }
     }
@@ -52,82 +76,78 @@ enum SecretVault {
         return encrypt(plaintext)
     }
 
-    /// 懒解密专用缓存读取：未加密原样返回；同一密文在进程内只解密一次（零重复 Keychain/AES）。
-    static func decryptCached(_ stored: String) -> String {
-        guard isEncrypted(stored) else { return stored }
-        lock.lock()
-        let hit = plainCache[stored]
-        lock.unlock()
-        if let hit { return hit }
-        return decrypt(stored)
-    }
-
     /// 解密；非密文格式原样返回（旧明文兼容）。解密失败返回空串并记日志。
     static func decrypt(_ stored: String) -> String {
         guard isEncrypted(stored) else { return stored }
         let b64 = String(stored.dropFirst(prefix.count))
         guard let combined = Data(base64Encoded: b64) else {
-            AppLogger.shared.log("VAULT", "密文 base64 无效")
-            return ""
+            AppLogger.shared.log("VAULT", "密文 base64 无效，保留原密文不覆盖")
+            return stored
         }
         do {
             let box = try AES.GCM.SealedBox(combined: combined)
-            let data = try AES.GCM.open(box, using: key())
-            let plain = String(data: data, encoding: .utf8) ?? ""
-            lock.lock()
-            decryptOperationCount += 1
+            let data = try AES.GCM.open(box, using: try key())
+            // UTF-8 解码失败回落原密文（不覆盖凭据）；成功则填密文缓存。
+            guard let plain = String(data: data, encoding: .utf8) else { return stored }
             if !plain.isEmpty {
+                lock.lock()
                 if cipherCache.count > 128 { cipherCache.removeAll(keepingCapacity: true) }
-                if plainCache.count > 128 { plainCache.removeAll(keepingCapacity: true) }
                 cipherCache[plain] = stored
-                plainCache[stored] = plain
+                lock.unlock()
             }
-            lock.unlock()
             return plain
         } catch {
-            AppLogger.shared.log("VAULT", "解密失败（密钥变更？）: \(error.localizedDescription)")
-            return ""
+            // 解密失败保留原密文：返回空串会在下次 save 时永久抹掉凭据；
+            // 保留密文则 encrypt() 见 enc: 前缀原样写回，密钥恢复后可再解。
+            AppLogger.shared.log("VAULT", "解密失败（密钥变更？），保留原密文: \(error.localizedDescription)")
+            return stored
         }
     }
 
     // MARK: - 密钥管理
 
     private static var cachedKey: SymmetricKey?
+    /// 密钥解析专用锁：全程串行 load/generate/store。此前只锁
+    /// cachedKey 读写，两线程可同时生成两把不同密钥并互相覆盖
+    /// Keychain，重启后密文解不开；Keychain 瞬时错误（锁屏
+    /// errSecInteractionNotAllowed 等）被当作无密钥生成新钥覆盖
+    /// 旧钥，同样永久丢凭据。现：瞬时错误抛错，绝不生成/覆盖。
+    private static let keyLock = NSLock()
 
-    private static func key() -> SymmetricKey {
-        lock.lock()
-        if let cachedKey = cachedKey {
-            lock.unlock()
-            return cachedKey
-        }
-        lock.unlock()
+    private static func key() throws -> SymmetricKey {
+        keyLock.lock()
+        defer { keyLock.unlock() }
+        if let cachedKey { return cachedKey }
 
-        let resolved: SymmetricKey
-        if let data = keychainLoad(), data.count == 32 {
-            resolved = SymmetricKey(data: data)
-        } else if let data = fileLoad(), data.count == 32 {
-            resolved = SymmetricKey(data: data)
-            keychainStore(data)
-        } else {
-            let k = SymmetricKey(size: .bits256)
-            let data = k.withUnsafeBytes { Data($0) }
-            if !keychainStore(data) {
-                fileStore(data)
-            }
-            AppLogger.shared.log("VAULT", "已生成新加密密钥")
-            resolved = k
-        }
-
-        lock.lock()
-        if cachedKey == nil {
+        let (keychainData, status) = keychainLoad()
+        if let keychainData, keychainData.count == 32 {
+            let resolved = SymmetricKey(data: keychainData)
             cachedKey = resolved
+            return resolved
         }
-        let finalKey = cachedKey!
-        lock.unlock()
-        return finalKey
+        if let data = fileLoad(), data.count == 32 {
+            let resolved = SymmetricKey(data: data)
+            cachedKey = resolved
+            if status == errSecItemNotFound {
+                keychainStore(data)
+            }
+            return resolved
+        }
+        // Keychain 有条目但读失败/长度异常：瞬时错误，不生成新钥。
+        guard status == errSecItemNotFound else {
+            throw VaultError.keyUnavailable("Keychain 状态 \(status)")
+        }
+        let k = SymmetricKey(size: .bits256)
+        let data = k.withUnsafeBytes { Data($0) }
+        if !keychainStore(data) {
+            fileStore(data)
+        }
+        AppLogger.shared.log("VAULT", "已生成新加密密钥")
+        cachedKey = k
+        return k
     }
 
-    private static func keychainLoad() -> Data? {
+    private static func keychainLoad() -> (Data?, OSStatus) {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: keychainService,
@@ -136,8 +156,9 @@ enum SecretVault {
             kSecMatchLimit as String: kSecMatchLimitOne,
         ]
         var item: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess else { return nil }
-        return item as? Data
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        guard status == errSecSuccess else { return (nil, status) }
+        return (item as? Data, status)
     }
 
     @discardableResult
@@ -147,7 +168,11 @@ enum SecretVault {
             kSecAttrService as String: keychainService,
             kSecAttrAccount as String: keychainAccount,
         ]
-        SecItemDelete(query as CFDictionary)
+        // 先 update 后 add，绝不先删旧密钥（Add 失败会丢密钥）。
+        let update: [String: Any] = [kSecValueData as String: data]
+        if SecItemUpdate(query as CFDictionary, update as CFDictionary) == errSecSuccess {
+            return true
+        }
         var attrs = query
         attrs[kSecValueData as String] = data
         attrs[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock

@@ -41,12 +41,34 @@ final class AppStore: ObservableObject {
     private var favoriteKeySet: Set<String> = []
     private var historyByKey: [String: HistoryRecord] = [:]
 
-    /// 当前选中的源（currentSourceId 失效时回落到第一个启用的源）。
+    /// 当前选中的源（currentSourceId 失效时回落到第一个可用的源）。
+    /// 优先级：当前源（启用+引擎就绪）> 首个启用+就绪 > 当前源（仅启用）
+    /// > 首个启用 > 首个。reconcileCurrentSource() 在每次源变更后把
+    /// currentSourceId 对齐到本计算结果，杜绝「id 指向 A、实际展示 B」
+    /// 的脱节——旧实现下首页 task/守卫按 id 校验、内容按回落源加载，
+    /// 结果被守卫整批丢弃或旧源内容挂在新源名下。
     var currentSource: SourceConfig? {
-        if let id = currentSourceId, let match = sourceById[id] {
+        if let id = currentSourceId, let match = sourceById[id],
+           match.enabled, match.isEngineReady {
+            return match
+        }
+        if let ready = sources.first(where: { $0.enabled && $0.isEngineReady }) {
+            return ready
+        }
+        if let id = currentSourceId, let match = sourceById[id], match.enabled {
             return match
         }
         return sources.first(where: { $0.enabled }) ?? sources.first
+    }
+
+    /// 把 currentSourceId 对齐到 currentSource 的实际回落结果。
+    /// 源被删/停用/引擎待接入/订阅刷新换掉时调用；对齐后 id 与展示源
+    /// 恒一致，首页/搜索的上下文戳校验才有意义。
+    private func reconcileCurrentSource() {
+        let effectiveId = currentSource?.id
+        if currentSourceId != effectiveId {
+            currentSourceId = effectiveId
+        }
     }
 
     // MARK: - 持久化结构
@@ -82,16 +104,28 @@ final class AppStore: ObservableObject {
             self.cloudAccounts = cloudAccounts
         }
 
+        // 缺失字段回落默认值；逐元素 lossy 解码：一条坏记录只丢该条，
+        // 不能让整个 store.json 解码失败而清空全部数据。
+        private struct Lossy<T: Decodable>: Decodable {
+            let value: T?
+            init(from decoder: Decoder) throws {
+                value = try? T(from: decoder)
+            }
+        }
         init(from decoder: Decoder) throws {
             let container = try decoder.container(keyedBy: CodingKeys.self)
+            func lossy<T: Decodable>(_ type: T.Type, _ key: CodingKeys) -> [T] {
+                ((try? container.decodeIfPresent([Lossy<T>].self, forKey: key)) ?? nil)?
+                    .compactMap { $0.value } ?? []
+            }
             version = try container.decodeIfPresent(Int.self, forKey: .version) ?? 1
-            sources = try container.decodeIfPresent([SourceConfig].self, forKey: .sources) ?? []
-            subscriptions = try container.decodeIfPresent([SubscriptionRecord].self, forKey: .subscriptions) ?? []
-            favorites = try container.decodeIfPresent([FavoriteRecord].self, forKey: .favorites) ?? []
-            history = try container.decodeIfPresent([HistoryRecord].self, forKey: .history) ?? []
-            downloads = try container.decodeIfPresent([DownloadRecord].self, forKey: .downloads) ?? []
-            settings = try container.decodeIfPresent(AppSettings.self, forKey: .settings) ?? AppSettings()
-            cloudAccounts = try container.decodeIfPresent([CloudAccount].self, forKey: .cloudAccounts) ?? []
+            sources = lossy(SourceConfig.self, .sources)
+            subscriptions = lossy(SubscriptionRecord.self, .subscriptions)
+            favorites = lossy(FavoriteRecord.self, .favorites)
+            history = lossy(HistoryRecord.self, .history)
+            downloads = lossy(DownloadRecord.self, .downloads)
+            settings = (try? container.decodeIfPresent(AppSettings.self, forKey: .settings)) ?? nil ?? AppSettings()
+            cloudAccounts = lossy(CloudAccount.self, .cloudAccounts)
             currentSourceId = try container.decodeIfPresent(UUID.self, forKey: .currentSourceId)
         }
     }
@@ -111,6 +145,12 @@ final class AppStore: ObservableObject {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         fileURL = dir.appendingPathComponent("store.json")
         load()
+        // 启动必扫凭据桥残留：无论 store 缺失/损坏/账号删空，
+        // 后台 sync 一次清沙盒桥接文件（不阻塞首帧）。
+        let accountsCopy = cloudAccounts
+        Task.detached(priority: .utility) {
+            CspCloudCookieBridge.sync(accounts: accountsCopy)
+        }
 
         let center = NotificationCenter.default
         center.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: nil) { [weak self] _ in
@@ -132,7 +172,15 @@ final class AppStore: ObservableObject {
         do {
             let data = try Data(contentsOf: fileURL)
             let decoder = JSONDecoder()
-            decoder.dateDecodingStrategy = .iso8601
+            decoder.dateDecodingStrategy = .custom { decoder in
+                let text = try decoder.singleValueContainer().decode(String.self)
+                let fractional = ISO8601DateFormatter()
+                fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+                if let date = fractional.date(from: text) { return date }
+                if let date = ISO8601DateFormatter().date(from: text) { return date }
+                throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath,
+                                                       debugDescription: "bad date \(text)"))
+            }
             let file = try decoder.decode(StoreFile.self, from: data)
             sources = file.sources.sorted { $0.order < $1.order }
             subscriptions = file.subscriptions
@@ -142,16 +190,9 @@ final class AppStore: ObservableObject {
             settings = file.settings
             cloudAccounts = file.cloudAccounts
             currentSourceId = file.currentSourceId
+            reconcileCurrentSource()
             AppLogger.shared.log("STORE", "已加载 store.json v\(file.version)：源 \(sources.count) / 收藏 \(favorites.count) / 历史 \(history.count)")
 
-            // 网盘 Cookie 沙盒同步延后到首帧之后在后台执行，不与首帧争抢 CPU/Keychain IPC。
-            if !cloudAccounts.isEmpty {
-                let accountsCopy = cloudAccounts
-                Task.detached(priority: .utility) {
-                    try? await Task.sleep(nanoseconds: 350_000_000)
-                    CspCloudCookieBridge.sync(accounts: accountsCopy)
-                }
-            }
             // 仅对 v1/v2 旧版本做一次明文凭据迁移检测，升级为 v3 后冷启动零正则扫描。
             if file.version < Self.currentVersion {
                 let rawCopy = data
@@ -170,7 +211,11 @@ final class AppStore: ObservableObject {
             let stamp = Int(Date().timeIntervalSince1970)
             let backup = fileURL.deletingLastPathComponent()
                 .appendingPathComponent("store-corrupt-\(stamp).json")
-            try? FileManager.default.moveItem(at: fileURL, to: backup)
+            // 备份失败则保留原件不重置，避免覆盖唯一可手工修复的文件。
+            do { try FileManager.default.moveItem(at: fileURL, to: backup) } catch {
+                AppLogger.shared.log("STORE", "store.json 损坏且备份失败，保留原件不覆盖: \(error.localizedDescription)")
+                return
+            }
             AppLogger.shared.log("STORE", "store.json 损坏，已备份为 \(backup.lastPathComponent) 并重置: \(error.localizedDescription)")
             sources = []
             subscriptions = []
@@ -303,9 +348,9 @@ final class AppStore: ObservableObject {
         sources.sort { $0.order < $1.order }
         if currentSourceId == nil {
             currentSourceId = newSource.id
-        } else {
-            scheduleSave(immediate: true)
         }
+        reconcileCurrentSource()
+        scheduleSave(immediate: true)
         AppLogger.shared.log("STORE", "添加源: \(newSource.name) (\(newSource.kind.rawValue))")
     }
 
@@ -313,22 +358,22 @@ final class AppStore: ObservableObject {
         guard let index = sources.firstIndex(where: { $0.id == source.id }) else { return }
         sources[index] = source
         sources.sort { $0.order < $1.order }
+        reconcileCurrentSource()
         scheduleSave(immediate: true)
         AppLogger.shared.log("STORE", "更新源: \(source.name)")
     }
 
     func deleteSource(id: UUID) {
         sources.removeAll { $0.id == id }
-        if currentSourceId == id {
-            currentSourceId = sources.first?.id
-        } else {
-            scheduleSave(immediate: true)
-        }
+        reconcileCurrentSource()
+        scheduleSave(immediate: true)
         AppLogger.shared.log("STORE", "删除源: \(id.uuidString)")
     }
 
     func setCurrentSource(id: UUID) {
+        guard sourceById[id] != nil else { return }
         currentSourceId = id
+        reconcileCurrentSource()
     }
 
     func source(byId id: UUID) -> SourceConfig? {
@@ -356,31 +401,23 @@ final class AppStore: ObservableObject {
         sources = SubscriptionImporter.merge(existing: sources,
                                              subscriptionId: record.id,
                                              newSites: parsed.sites)
-        if let currentId = currentSourceId,
-           sourceById[currentId] == nil {
-            currentSourceId = sources.first(where: { $0.enabled })?.id ?? sources.first?.id
+        // 订阅刷新可能删掉/停用/改配当前源：统一对齐回落，
+        // 配置指纹变化则首页/搜索按新指纹重载，不吃旧配置缓存。
+        let previousId = currentSourceId
+        reconcileCurrentSource()
+        scheduleSave(immediate: true)
+        if previousId != currentSourceId {
             AppLogger.shared.log("STORE", "订阅应用完成: \(record.name) sites=\(parsed.sites.count)（当前源已回落）")
             return
         }
-        if currentSourceId == nil {
-            currentSourceId = sources.first(where: { $0.enabled && $0.isEngineReady })?.id
-                ?? sources.first?.id
-            AppLogger.shared.log("STORE", "订阅应用完成: \(record.name) sites=\(parsed.sites.count)")
-            return
-        }
-        scheduleSave(immediate: true)
         AppLogger.shared.log("STORE", "订阅应用完成: \(record.name) sites=\(parsed.sites.count)")
     }
 
     func deleteSubscription(id: UUID) {
         subscriptions.removeAll { $0.id == id }
         sources.removeAll { $0.subscriptionId == id }
-        if let currentId = currentSourceId,
-           sourceById[currentId] == nil {
-            currentSourceId = sources.first(where: { $0.enabled })?.id ?? sources.first?.id
-        } else {
-            scheduleSave(immediate: true)
-        }
+        reconcileCurrentSource()
+        scheduleSave(immediate: true)
         AppLogger.shared.log("STORE", "删除订阅: \(id.uuidString)")
     }
 
@@ -402,6 +439,15 @@ final class AppStore: ObservableObject {
         scheduleSave(immediate: true)
         AppLogger.shared.log("STORE", "添加收藏: \(item.title)")
         return true
+    }
+
+    func importSubscription(_ record: SubscriptionRecord) {
+        if let index = subscriptions.firstIndex(where: { $0.id == record.id }) {
+            subscriptions[index] = record
+        } else {
+            subscriptions.append(record)
+        }
+        scheduleSave()
     }
 
     func importFavorite(_ record: FavoriteRecord) {
@@ -431,17 +477,24 @@ final class AppStore: ObservableObject {
     func recordHistory(item: MediaItem,
                        source: SourceConfig,
                        episodeTitle: String,
+                       episode: PlayEpisode? = nil,
+                       lineName: String? = nil,
                        positionSeconds: Double = 0,
                        durationSeconds: Double = 0) {
         let existing = historyRecord(itemId: item.id, sourceId: source.id)
         let keepProgress = existing?.episodeTitle == episodeTitle && positionSeconds == 0
-        let position = keepProgress ? (existing?.positionSeconds ?? 0) : positionSeconds
-        let duration = keepProgress ? (existing?.durationSeconds ?? 0) : durationSeconds
+        let rawPosition = keepProgress ? (existing?.positionSeconds ?? 0) : positionSeconds
+        let rawDuration = keepProgress ? (existing?.durationSeconds ?? 0) : durationSeconds
+        // NaN/Inf 会让 JSONEncoder 每次保存都抛错，毒化整个存储。
+        let position = rawPosition.isFinite ? max(rawPosition, 0) : 0
+        let duration = rawDuration.isFinite ? max(rawDuration, 0) : 0
         history.removeAll { $0.sourceId == source.id && $0.item.id == item.id }
         history.insert(HistoryRecord(sourceId: source.id,
                                      sourceName: source.name,
                                      item: item,
                                      episodeTitle: episodeTitle,
+                                     episode: episode ?? (keepProgress ? existing?.storedEpisode : nil),
+                                     lineName: lineName ?? (keepProgress ? existing?.lineName : nil),
                                      positionSeconds: position,
                                      durationSeconds: duration),
                        at: 0)
@@ -457,12 +510,12 @@ final class AppStore: ObservableObject {
                                episodeTitle: String,
                                positionSeconds: Double,
                                durationSeconds: Double) {
-        guard positionSeconds > 0,
+        guard positionSeconds.isFinite, positionSeconds > 0,
               let index = history.firstIndex(where: {
                   $0.sourceId == sourceId && $0.item.id == itemId && $0.episodeTitle == episodeTitle
               }) else { return }
         history[index].positionSeconds = positionSeconds
-        if durationSeconds > 0 {
+        if durationSeconds.isFinite, durationSeconds > 0 {
             history[index].durationSeconds = durationSeconds
         }
         history[index].updatedAt = Date()
@@ -545,5 +598,40 @@ final class AppStore: ObservableObject {
         Task.detached(priority: .utility) {
             CspCloudCookieBridge.sync(accounts: accountsCopy)
         }
+    }
+}
+
+// MARK: - 源配置指纹（缓存键 / 上下文戳）
+
+extension SourceConfig {
+    /// 配置指纹：决定该源实际产出内容的字段（kind/api/ext/jar/headers 等）
+    /// 的稳定哈希。首页/分类/搜索缓存键与上下文戳都带指纹——源 id 不变
+    /// 但配置被编辑/订阅刷新改掉时，旧配置的缓存与在屏条目立即失效，
+    /// 不会冒充新配置的内容。FNV-1a 跨启动稳定（Hasher 每启动随机，
+    /// 不能用作磁盘缓存键）；不含 name/order/enabled 等不影响内容的字段，
+    /// 改名/排序不误伤缓存。
+    var configFingerprint: String {
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        func mix(_ text: String) {
+            for byte in text.utf8 {
+                hash ^= UInt64(byte)
+                hash &*= 0x0000_0100_0000_01b3
+            }
+            hash ^= 0xff
+            hash &*= 0x0000_0100_0000_01b3
+        }
+        mix(kind.rawValue)
+        mix(api)
+        mix(ext ?? "")
+        mix(jar ?? "")
+        mix(jarMD5 ?? "")
+        mix(siteKey ?? "")
+        mix(siteType.map(String.init) ?? "")
+        mix(searchable.map { $0 ? "1" : "0" } ?? "")
+        for key in headers.keys.sorted() {
+            mix(key)
+            mix(headers[key] ?? "")
+        }
+        return String(hash, radix: 16)
     }
 }

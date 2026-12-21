@@ -4,7 +4,7 @@
 # 用法: bash scripts/mac-build.sh [--sim-tests] [--pull-ipa]
 #   默认只打真机 IPA、不跑模拟器（防弹窗），且不把 IPA 拉回 VM
 #   （经 Tailscale 代理拉 23MB 极慢）；--sim-tests 开单测+配置自测；
-#   --pull-ipa 才把 IPA 拉回 build/MarcoMovie.ipa。
+#   --pull-ipa 才把 IPA 拉回 build/BingTV.ipa。
 # 前置: Mac 已开远程登录、Tailscale 已连、公钥已加入 authorized_keys。
 set -uo pipefail
 cd "$(dirname "$0")/.."
@@ -34,7 +34,7 @@ done
 
 echo "== rsync -> $MAC_USER@$MAC_HOST:~/$REMOTE_DIR =="
 rsync -az --delete \
-  --exclude .git --exclude Vendor --exclude build --exclude MarcoMovie.ipa \
+  --exclude .git --exclude Vendor --exclude build --exclude BingTV.ipa \
   --exclude '*.log' --exclude sim-screenshot.png --exclude MarcoMovie.xcodeproj \
   -e "$SSH_WRAPPER" ./ "$MAC_USER@$MAC_HOST:$REMOTE_DIR/" || exit 1
 echo "[TIMING] rsync=$(( $(date +%s) - T0 ))s"
@@ -66,15 +66,15 @@ fi
 xcodegen --version || { echo "xcodegen unavailable"; exit 1; }
 MM_SIM_TESTS=$MM_SIM_TESTS MM_SERIAL=${MM_SERIAL:-1} MM_CONFIG_ONLY=${MM_CONFIG_ONLY:-} MM_CONFIG_SITE=${MM_CONFIG_SITE:-} MM_SKIP_CSPTEST=${MM_SKIP_CSPTEST:-} bash scripts/ci-build.sh 2>&1 | tee build.log
 rc=${PIPESTATUS[0]}
-ls -lh MarcoMovie.ipa 2>/dev/null
-# 局域网共享目录：手机同 Wi-Fi 下载 http://<Mac局域网IP>:8899/MarcoMovie.ipa
+ls -lh BingTV.ipa 2>/dev/null
+# 局域网共享目录：手机同 Wi-Fi 下载 http://<Mac局域网IP>:8899/BingTV.ipa
 # (launchd com.marcomovie.ipa-share 开机自启，指向 ~/MarcoMovie-IPA)
-if [ $rc -eq 0 ] && [ -f MarcoMovie.ipa ]; then
+if [ $rc -eq 0 ] && [ -f BingTV.ipa ]; then
   mkdir -p ~/MarcoMovie-IPA
-  cp -f MarcoMovie.ipa ~/MarcoMovie-IPA/MarcoMovie.ipa
-  cp -f MarcoMovie.ipa ~/MarcoMovie-IPA/MarcoMovie-$(date +%Y%m%d-%H%M).ipa
-  echo "IPA shared: ~/MarcoMovie-IPA/MarcoMovie.ipa"
-  ls -lh ~/MarcoMovie-IPA/MarcoMovie.ipa
+  cp -f BingTV.ipa ~/MarcoMovie-IPA/BingTV.ipa
+  cp -f BingTV.ipa ~/MarcoMovie-IPA/BingTV-$(date +%Y%m%d-%H%M).ipa
+  echo "IPA shared: ~/MarcoMovie-IPA/BingTV.ipa"
+  ls -lh ~/MarcoMovie-IPA/BingTV.ipa
 fi
 exit $rc
 REMOTE
@@ -84,16 +84,16 @@ echo "[TIMING] remote_build_wall=$(( $(date +%s) - T0 ))s rc=$BUILD_RC"
 # 兜底汇总：直接 ssh 读回 Mac 上 build.log 的关键行（实时流若有遗漏以此为准）
 echo "== build.log 关键行汇总 =="
 "${SSH[@]}" "$MAC_USER@$MAC_HOST" \
-  "grep -E 'CONFIGTEST|CSPTEST|CSPFETCH|UNITTEST|TIMING|BUILDERROR|PYTHONFETCH|CIERROR' ~/$REMOTE_DIR/build.log 2>/dev/null; ls -lh ~/$REMOTE_DIR/MarcoMovie.ipa 2>/dev/null" \
+  "grep -E 'CONFIGTEST|CSPTEST|CSPFETCH|UNITTEST|TIMING|BUILDERROR|PYTHONFETCH|CIERROR' ~/$REMOTE_DIR/build.log 2>/dev/null; ls -lh ~/$REMOTE_DIR/BingTV.ipa 2>/dev/null" \
   || echo "(读回 build.log 失败)"
 
 if [ "$PULL_IPA" = "1" ]; then
   echo "== pull IPA (经代理拉 23MB，可能很慢) =="
   mkdir -p build
-  rsync -az --progress -e "$SSH_WRAPPER" "$MAC_USER@$MAC_HOST:$REMOTE_DIR/MarcoMovie.ipa" build/MarcoMovie.ipa \
-    && ls -lh build/MarcoMovie.ipa || echo "IPA pull failed (build rc=$BUILD_RC)"
+  rsync -az --progress -e "$SSH_WRAPPER" "$MAC_USER@$MAC_HOST:$REMOTE_DIR/BingTV.ipa" build/BingTV.ipa \
+    && ls -lh build/BingTV.ipa || echo "IPA pull failed (build rc=$BUILD_RC)"
 else
-  echo "IPA 留在 Mac 局域网共享目录: ~/MarcoMovie-IPA/MarcoMovie.ipa（手机同 Wi-Fi: http://192.168.5.145:8899/MarcoMovie.ipa；需要拉回 VM 加 --pull-ipa）"
+  echo "IPA 留在 Mac 局域网共享目录: ~/MarcoMovie-IPA/BingTV.ipa（手机同 Wi-Fi: http://192.168.5.145:8899/BingTV.ipa；需要拉回 VM 加 --pull-ipa）"
 fi
 echo "[TIMING] total=$(( $(date +%s) - T0 ))s"
 exit $BUILD_RC

@@ -20,18 +20,16 @@ enum PlayParseResolver {
         lock.unlock()
     }
 
-    /// 获取某源可用的 parses（优先所属订阅，其次其余已保存订阅）。
+    /// 获取某源可用的 parses：只用所属订阅的，绝不跨订阅借用
+    /// （此前回落全部订阅 parses，A 订阅的解析器会收到 B 源的
+    /// 播放页 URL，凭据/隐私跨订阅泄漏）。
     static func parses(for config: SourceConfig) -> [ParseConfig] {
-        if let subId = config.subscriptionId {
-            lock.lock()
-            let ephemeral = ephemeralParses[subId]
-            lock.unlock()
-            if let ephemeral, !ephemeral.isEmpty { return ephemeral }
-            if let stored = AppStore.shared.subscription(byId: subId)?.parses, !stored.isEmpty {
-                return stored
-            }
-        }
-        return AppStore.shared.subscriptions.flatMap(\.parses)
+        guard let subId = config.subscriptionId else { return [] }
+        lock.lock()
+        let ephemeral = ephemeralParses[subId]
+        lock.unlock()
+        if let ephemeral, !ephemeral.isEmpty { return ephemeral }
+        return AppStore.shared.subscription(byId: subId)?.parses ?? []
     }
 
     /// 是否为官方视频平台播放页（直接 WebView 嗅探往往撞登录/下载墙，优先走 parses）。
@@ -59,6 +57,17 @@ enum PlayParseResolver {
             !p.flags.isEmpty && !exact.contains(p)
         }
         return exact + general + others
+    }
+
+    /// Web 解析器排序：上次成功者（健康记忆）排第一，其余保持配置顺序（纯函数，可单测）。
+    static func orderedWebParsers(_ parsers: [ParseConfig],
+                                  preferredURL: String?) -> [ParseConfig] {
+        guard let preferredURL,
+              let idx = parsers.firstIndex(where: { $0.url == preferredURL }), idx > 0
+        else { return parsers }
+        var ordered = parsers
+        ordered.insert(ordered.remove(at: idx), at: 0)
+        return ordered
     }
 
     /// 拼装解析请求 URL（TVBox 惯例：目标 URL 不含 `&` 时直接拼接，含 `&` 时对目标编码防截断）。
@@ -131,19 +140,35 @@ enum PlayParseResolver {
             }
         }
 
-        // 2) 官站且配置了 type=0 Web 解析器（如虾米/云解）：直接嗅探官站页几乎必撞付费/登录墙，
-        //    先走前 2 个 Web 解析页嗅探（每次限 10s，兼容单站 20s 探针预算）。
+        // 2) 官站且配置了 type=0 Web 解析器：直接嗅探官站页几乎必撞付费/登录墙，
+        //    先走 Web 解析页嗅探。真源回归（2026-12-20）证实五配置无 type=1、
+        //    type=0 首位常为已关站解析器、可用者可排第 7，只试前 2 个必挂；
+        //    故扩到前 8 个、每次限 7s（命中链实测约 3.3s），成功者记入
+        //    健康记忆下次排第一，避免每次先陪死解析器等满超时。
         if official && !webParsers.isEmpty {
-            for parser in webParsers.prefix(2) {
+            let host = URL(string: page.url)?.host?.lowercased() ?? ""
+            let ordered = orderedWebParsers(
+                webParsers,
+                preferredURL: host.isEmpty ? nil
+                    : SourceHealthTracker.shared.preferredParserURL(for: host))
+            for parser in ordered.prefix(8) {
                 guard let reqURL = buildParseURL(parserBase: parser.url, targetURL: page.url) else {
                     continue
                 }
-                var headers = page.headers
-                for (k, v) in parser.headers { headers[k] = v }
+                // 不带 page.headers：页面 Cookie/Authorization
+                // 不得发给第三方解析器，只用解析器自带头。
+                let headers = parser.headers
                 AppLogger.shared.log("PARSE", "Web 解析嗅探 源=\(config.name) 解析=\(parser.name)")
                 if var result = try? await WebViewEngine.sniff(
-                    url: reqURL.absoluteString, headers: headers, timeout: 10) {
+                    url: reqURL.absoluteString, headers: headers, timeout: 7),
+                   // 拒绝解析器把官站页原样回吐（冰豆式 base64 回吐）冒充直链。
+                   !(isOfficialPlatformURL(result.url)
+                     && !WebViewSniffLogic.isDirectMediaURL(result.url)) {
                     if result.danmakuURL == nil { result.danmakuURL = page.danmakuURL }
+                    if !host.isEmpty {
+                        SourceHealthTracker.shared.recordPreferredParser(
+                            host: host, parserURL: parser.url)
+                    }
                     return result
                 }
             }
@@ -195,7 +220,9 @@ enum PlayParseResolver {
                         guard (200...299).contains(resp.status), !resp.data.isEmpty else { return nil }
                         if let result = parseJSONResponse(
                             data: resp.data,
-                            baseHeaders: page.headers,
+                            // 结果头不继承 page.headers（防页面凭据
+                            // 随直链扩散），只认解析器响应自带头。
+                            baseHeaders: [:],
                             danmakuURL: page.danmakuURL,
                             originalPageURL: page.url) {
                             return (parser, result)

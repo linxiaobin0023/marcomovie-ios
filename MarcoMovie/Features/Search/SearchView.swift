@@ -13,7 +13,13 @@ struct SearchView: View {
     @State private var page = 1
     @State private var groups: [SearchGroup] = []
     @State private var isLoading = false
-    @State private var hasSearched = false
+    /// 已搜索标记按 scope 独立：旧实现两 scope 共用 hasSearched，
+    /// 聚合搜完切当前源（或反之）会直接显示另一 scope 的假空态。
+    @State private var hasSearchedSingle = false
+    @State private var hasSearchedAggregate = false
+    /// 失败单独态：搜索失败与「没有找到结果」严格区分，带重试。
+    @State private var singleFailure: String? = nil
+    @State private var aggregateFailure: String? = nil
     @State private var failedSourceCount = 0
     @State private var errorMessage: String? = nil
     @State private var aiKeywords: [String] = []
@@ -23,7 +29,72 @@ struct SearchView: View {
     @State private var loadMoreFailed = false
     @State private var aggregatePage = 1
     @State private var aggregateHasMore = false
+    /// 已搜索关键词快照（按 scope 独立）：翻页用快照，改输入框不回车
+    /// 不会把新词结果追加到旧列表；切 scope 时据此判断是否需重搜。
+    @State private var singleKeyword = ""
+    @State private var aggregateKeyword = ""
+    /// 结果来源戳：单源结果绑定源 id + 配置指纹 + 关键词；聚合结果
+    /// 绑定关键词 + 可搜索源集合指纹。戳与当前上下文不一致的旧结果
+    /// 不上屏（切源/改配/换词后旧内容不冒充），上拉凭戳+代际校验。
+    private struct SingleStamp: Equatable {
+        let sourceId: UUID?
+        let fingerprint: String?
+        let keyword: String
+    }
+    private struct AggregateStamp: Equatable {
+        let keyword: String
+        let setFingerprint: String
+    }
+    @State private var resultsStamp: SingleStamp? = nil
+    @State private var aggregateStamp: AggregateStamp? = nil
+    /// 搜索代际：旧搜索/旧上拉晚到不覆盖新上下文（refreshable 直调
+    /// search 不经 activeSearchTask 取消，靠代际兜底；两者并存）。
+    @State private var searchGeneration = 0
     @State private var activeSearchTask: Task<Void, Never>? = nil
+    /// 上拉令牌：旧上拉结束时不误清新上拉的 isLoadingMore。
+    @State private var loadMoreToken = 0
+
+    /// 可搜索源集合指纹（id + 配置指纹，顺序无关）：集合或任一源配置
+    /// 变化即变化，聚合缓存键与聚合戳共用。
+    private var searchableSetFingerprint: String {
+        let parts = searchableSources
+            .map { "\($0.id.uuidString)#\($0.configFingerprint)" }
+            .sorted()
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        for byte in parts.joined(separator: "|").utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 0x0000_0100_0000_01b3
+        }
+        return String(hash, radix: 16)
+    }
+
+    private var currentSourceIdentity: String {
+        guard let source = store.currentSource else { return "none" }
+        return "\(source.id.uuidString)#\(source.configFingerprint)"
+    }
+
+    private func singleStampIsCurrent(_ stamp: SingleStamp?) -> Bool {
+        guard let stamp else { return false }
+        return stamp.sourceId == store.currentSource?.id
+            && stamp.fingerprint == store.currentSource?.configFingerprint
+    }
+
+    /// 只展示戳与当前源一致的单源结果；详情用戳源而非可能已切换的当前源。
+    private var visibleResults: [MediaItem] {
+        singleStampIsCurrent(resultsStamp) ? results : []
+    }
+
+    private var resultsSource: SourceConfig? {
+        resultsStamp?.sourceId.flatMap { store.source(byId: $0) } ?? store.currentSource
+    }
+
+    /// 聚合分组逐组校验：源已删/配置已改的分组整组下屏，不串片。
+    private var visibleGroups: [SearchGroup] {
+        groups.filter { group in
+            store.source(byId: group.source.id)?.configFingerprint
+                == group.source.configFingerprint
+        }
+    }
 
     private struct SearchGroup: Identifiable {
         let source: SourceConfig
@@ -68,13 +139,19 @@ struct SearchView: View {
             .mmPageBackground()
             .mmAnimation(MMDesign.Motion.spring, value: scope)
             .mmAnimation(MMDesign.Motion.fade, value: isLoading)
-            .mmAnimation(MMDesign.Motion.spring, value: hasSearched)
-            .mmAnimation(MMDesign.Motion.spring, value: results.isEmpty)
+            .mmAnimation(MMDesign.Motion.spring, value: hasSearchedSingle)
+            .mmAnimation(MMDesign.Motion.spring, value: hasSearchedAggregate)
+            .mmAnimation(MMDesign.Motion.spring, value: visibleResults.isEmpty)
+            .onChange(of: scope) { _ in handleScopeChange() }
+            .onChange(of: currentSourceIdentity) { _ in handleCurrentSourceChange() }
             .task {
                 if keyword.isEmpty, !initialKeyword.isEmpty {
                     keyword = initialKeyword
                     triggerSearch()
                 }
+            }
+            .task {
+                if AcceptanceMode.scenario == "search" { await runAcceptanceSearch() }
             }
             .onSubmit(of: .search) {
                 triggerSearch()
@@ -153,7 +230,7 @@ struct SearchView: View {
                         ForEach(aiKeywords, id: \.self) { word in
                             MMChip(title: word, isSelected: keyword == word) {
                                 keyword = word
-                                Task { await search() }
+                                triggerSearch()
                             }
                         }
                     }
@@ -172,7 +249,9 @@ struct SearchView: View {
         aiLoading = true
         defer { aiLoading = false }
         do {
-            aiKeywords = try await AIService.interpretSearch(query)
+            aiKeywords = try await AsyncTimeout.run(seconds: 20) {
+                try await AIService.interpretSearch(query)
+            }
             AppLogger.shared.log("AI", "搜索理解「\(query)」-> \(aiKeywords.joined(separator: "/"))")
             if aiKeywords.isEmpty {
                 errorMessage = "AI 没理解出关键词，换个说法试试。"
@@ -188,30 +267,44 @@ struct SearchView: View {
             EmptyStateView(title: "还没有内容源",
                            message: "先添加一个源，再来搜索。",
                            systemImage: "antenna.radiowaves.left.and.right")
-        } else if !hasSearched {
-            EmptyStateView(title: scope == 1 ? "聚合搜索" : "搜索\(store.currentSource?.name ?? "")",
+        } else if scope == 1 {
+            if hasSearchedAggregate {
+                aggregateContent
+            } else {
+                EmptyStateView(title: "聚合搜索",
+                               message: "输入片名关键词开始搜索。",
+                               systemImage: "magnifyingglass")
+            }
+        } else if hasSearchedSingle {
+            singleContent
+        } else {
+            EmptyStateView(title: "搜索\(store.currentSource?.name ?? "")",
                            message: "输入片名关键词开始搜索。",
                            systemImage: "magnifyingglass")
-        } else if scope == 1 {
-            aggregateContent
-        } else {
-            singleContent
         }
     }
 
     @ViewBuilder
     private var singleContent: some View {
-        if isLoading && results.isEmpty {
+        if isLoading && visibleResults.isEmpty {
             LoadingView(message: "搜索中…")
                 .transition(.mmStateSwap)
-        } else if results.isEmpty {
+        } else if let singleFailure, visibleResults.isEmpty {
+            EmptyStateView(title: "搜索失败",
+                           message: singleFailure,
+                           systemImage: "wifi.exclamationmark",
+                           actionTitle: "重试") {
+                triggerSearch()
+            }
+            .transition(.mmStateSwap)
+        } else if visibleResults.isEmpty {
             EmptyStateView(title: "没有找到结果",
                            message: "换个关键词，或切到全部源试试。",
                            systemImage: "film")
-        } else if let source = store.currentSource {
+        } else if let source = resultsSource {
             ScrollView {
                 VStack(spacing: Theme.spacingM) {
-                    MediaGrid(items: results) { item in
+                    MediaGrid(items: visibleResults) { item in
                         DetailView(item: item, source: source)
                     }
                     MMLoadMoreFooter(isLoadingMore: isLoadingMore,
@@ -227,7 +320,15 @@ struct SearchView: View {
 
     @ViewBuilder
     private var aggregateContent: some View {
-        if groups.isEmpty && !isLoading {
+        if let aggregateFailure, visibleGroups.isEmpty, !isLoading {
+            EmptyStateView(title: "搜索失败",
+                           message: aggregateFailure,
+                           systemImage: "wifi.exclamationmark",
+                           actionTitle: "重试") {
+                triggerSearch(forceRefresh: true)
+            }
+            .transition(.mmStateSwap)
+        } else if visibleGroups.isEmpty && !isLoading {
             EmptyStateView(title: "没有找到结果",
                            message: failedSourceCount > 0
                                ? "\(failedSourceCount) 个源搜索失败或超时，换个关键词再试。"
@@ -239,7 +340,7 @@ struct SearchView: View {
                     if isLoading {
                         HStack(spacing: Theme.spacingS) {
                             ProgressView()
-                            Text("正在搜索 \(searchableSources.count) 个源…已出 \(groups.count) 个")
+                            Text("正在搜索 \(searchableSources.count) 个源…已出 \(visibleGroups.count) 个")
                                 .font(Theme.captionFont)
                                 .foregroundColor(Theme.secondaryText)
                         }
@@ -250,7 +351,7 @@ struct SearchView: View {
                             .foregroundColor(Theme.secondaryText)
                             .padding(.horizontal, Theme.spacingL)
                     }
-                    ForEach(groups) { group in
+                    ForEach(visibleGroups) { group in
                         VStack(alignment: .leading, spacing: Theme.spacingS) {
                             SectionHeader(title: group.source.name,
                                           subtitle: "\(group.items.count) 条")
@@ -278,14 +379,165 @@ struct SearchView: View {
                 set: { if !$0 { errorMessage = nil } })
     }
 
+    // MARK: - 复验收驱动（-MMAcceptance search，无参数不动作）
+    /// 路径3：单源搜索（加载中不假空态）→ 上拉中切源（不串源/无旧残留）
+    /// → 新源结果 → 正常上拉翻页。
+    @MainActor
+    private func runAcceptanceSearch() async {
+        func state() -> [String: String] {
+            ["scope": "\(scope)", "isLoading": "\(isLoading)",
+             "hasSearchedSingle": "\(hasSearchedSingle)",
+             "visible": "\(visibleResults.count)",
+             "resultsRaw": "\(results.count)",
+             "page": "\(page)", "hasMore": "\(hasMore)",
+             "isLoadingMore": "\(isLoadingMore)",
+             "failure": singleFailure ?? "",
+             "current": store.currentSource?.name ?? "none",
+             "stampCurrent": "\(singleStampIsCurrent(resultsStamp))",
+             "firstTitle": visibleResults.first?.title ?? ""]
+        }
+        let original = store.currentSource
+        AcceptanceMode.report("searchStart", [
+            "sources": store.sources.map(\.name).joined(separator: ","),
+            "searchable": "\(searchableSources.count)",
+            "current": original?.name ?? "none"])
+        scope = 0
+        keyword = AcceptanceMode.arg("-MMSearchKeyword") ?? "云"
+        await AcceptanceMode.sleep(0.3)
+        triggerSearch()
+        // 加载中即时快照：isLoading 且未 hasSearched → UI 应为加载态非空态。
+        AcceptanceMode.report("searchLoading", state())
+        _ = await AcceptanceMode.waitUntil(timeout: 90) { !isLoading }
+        AcceptanceMode.report("searchDone", state())
+        guard let original,
+              let other = store.sources.first(where: {
+                  $0.id != original.id && $0.enabled && $0.isEngineReady
+              }) else {
+            AcceptanceMode.report("searchDoneAll", ["note": "无第二源，跳过切源"])
+            return
+        }
+        if hasMore {
+            // 上拉在飞时切源：旧上拉结果绝不串入新源列表。
+            let moreTask = Task { await loadMore() }
+            await AcceptanceMode.sleep(0.4)
+            AcceptanceMode.report("loadMoreInFlight", state())
+            store.currentSourceId = other.id
+            await AcceptanceMode.sleep(0.5)
+            AcceptanceMode.report("afterSwitchMidLoadMore", state())
+            await moreTask.value
+            AcceptanceMode.report("loadMoreSettledAfterSwitch", state())
+        } else {
+            store.currentSourceId = other.id
+            await AcceptanceMode.sleep(0.5)
+            AcceptanceMode.report("afterSwitch", state())
+        }
+        _ = await AcceptanceMode.waitUntil(timeout: 90) { !isLoading }
+        await AcceptanceMode.sleep(0.5)
+        AcceptanceMode.report("switchSearchDone", state())
+        if hasMore {
+            await loadMore()
+            AcceptanceMode.report("loadMoreDone", state())
+        } else {
+            AcceptanceMode.report("loadMoreDone", ["note": "新源无更多页"])
+        }
+        store.currentSourceId = original.id
+        AcceptanceMode.report("searchDoneAll")
+    }
+
     private func triggerSearch(forceRefresh: Bool = false) {
         activeSearchTask?.cancel()
         activeSearchTask = Task { await search(forceRefresh: forceRefresh) }
     }
 
+    private func resetSingle() {
+        results = []
+        page = 1
+        hasMore = false
+        hasSearchedSingle = false
+        singleFailure = nil
+        singleKeyword = ""
+        resultsStamp = nil
+    }
+
+    private func resetAggregate() {
+        groups = []
+        aggregatePage = 1
+        aggregateHasMore = false
+        failedSourceCount = 0
+        hasSearchedAggregate = false
+        aggregateFailure = nil
+        aggregateKeyword = ""
+        aggregateStamp = nil
+    }
+
+    /// 切 scope：目标 scope 已有同关键词+同上下文的结果/失败态则保留，
+    /// 否则有关键词就重搜、无关键词就重置为初始态——不再显示假空态。
+    /// 同时取消在飞搜索/上拉并推进代际，旧 scope 结果晚到不串入。
+    private func handleScopeChange() {
+        activeSearchTask?.cancel()
+        searchGeneration += 1
+        isLoading = false
+        loadMoreToken += 1
+        isLoadingMore = false
+        loadMoreFailed = false
+        let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        if scope == 1 {
+            let valid = hasSearchedAggregate
+                && aggregateKeyword == trimmed
+                && aggregateStamp == AggregateStamp(keyword: trimmed,
+                                                   setFingerprint: searchableSetFingerprint)
+            if valid { return }
+            if trimmed.isEmpty {
+                resetAggregate()
+            } else {
+                triggerSearch()
+            }
+        } else {
+            let valid = hasSearchedSingle
+                && singleKeyword == trimmed
+                && singleStampIsCurrent(resultsStamp)
+                && resultsStamp?.keyword == trimmed
+            if valid { return }
+            if trimmed.isEmpty {
+                resetSingle()
+            } else {
+                triggerSearch()
+            }
+        }
+    }
+
+    /// 当前源切换/改配：单源结果戳立即失效。已用当前关键词搜过则
+    /// 按新源重搜，未搜过则重置单源态（聚合靠集合指纹在切 scope 时校验）。
+    private func handleCurrentSourceChange() {
+        // 聚合 scope 不受当前源影响（集合变化靠指纹在切 scope 时校验），
+        // 只失效单源结果，不取消在飞的聚合搜索/上拉。
+        guard scope == 0 else {
+            resetSingle()
+            return
+        }
+        let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        let shouldResearch = hasSearchedSingle
+            && !trimmed.isEmpty && singleKeyword == trimmed
+        activeSearchTask?.cancel()
+        searchGeneration += 1
+        loadMoreToken += 1
+        isLoadingMore = false
+        loadMoreFailed = false
+        isLoading = false
+        resetSingle()
+        if shouldResearch {
+            triggerSearch()
+        }
+    }
+
     private func search(forceRefresh: Bool = false) async {
         let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !trimmed.isEmpty else {
+            // 空关键词提交：重置当前 scope，不留旧结果冒充。
+            if scope == 1 { resetAggregate() } else { resetSingle() }
+            return
+        }
+        searchGeneration += 1
         if scope == 1 {
             await aggregateSearch(keyword: trimmed, forceRefresh: forceRefresh)
         } else {
@@ -294,25 +546,52 @@ struct SearchView: View {
     }
 
     private func singleSearch(keyword trimmed: String) async {
-        guard let source = store.currentSource else { return }
+        let generation = searchGeneration
+        let source = store.currentSource
+        let stamp = SingleStamp(sourceId: source?.id,
+                                fingerprint: source?.configFingerprint,
+                                keyword: trimmed)
+        // 换词/换源/改配先清屏：旧结果不冒充新搜索；同上下文刷新保留旧结果。
+        if resultsStamp != stamp {
+            results = []
+            page = 1
+            hasMore = false
+        }
+        resultsStamp = stamp
+        singleKeyword = trimmed
+        hasSearchedSingle = true
+        singleFailure = nil
+        loadMoreFailed = false
+        guard let source else {
+            results = []
+            hasMore = false
+            singleFailure = "还没有可用的当前源，先添加或启用一个源再搜索。"
+            return
+        }
         isLoading = true
-        defer { isLoading = false }
+        defer { if generation == searchGeneration { isLoading = false } }
         let start = CFAbsoluteTimeGetCurrent()
         do {
             let items = try await Self.searchWithTimeout(source: source, keyword: trimmed, page: 1, timeoutSeconds: 10)
-            guard !Task.isCancelled else { return }
+            guard generation == searchGeneration, !Task.isCancelled,
+                  scope == 0, resultsStamp == stamp,
+                  singleStampIsCurrent(stamp) else { return }
             let elapsed = (CFAbsoluteTimeGetCurrent() - start) * 1000
             SourceHealthTracker.shared.record(sourceId: source.id, elapsedMs: elapsed, succeeded: !items.isEmpty)
             results = Self.dedupe(items)
             page = 1
             hasMore = !results.isEmpty
-            hasSearched = true
+            singleFailure = nil
             AppLogger.shared.log("SEARCH", "源 \(source.name) 搜索「\(trimmed)」: \(results.count) 条 \(Int(elapsed))ms")
         } catch {
-            guard !Task.isCancelled else { return }
+            guard generation == searchGeneration, !Task.isCancelled,
+                  scope == 0, resultsStamp == stamp else { return }
             SourceHealthTracker.shared.record(sourceId: source.id, elapsedMs: (CFAbsoluteTimeGetCurrent() - start) * 1000, succeeded: false)
+            results = []
+            hasMore = false
+            // 失败单独态带重试，不弹 alert、不伪装成「没有找到结果」。
+            singleFailure = error.localizedDescription
             AppLogger.shared.log("SEARCH", "搜索「\(trimmed)」失败: \(error.localizedDescription)")
-            errorMessage = error.localizedDescription
         }
     }
 
@@ -322,8 +601,20 @@ struct SearchView: View {
     /// 3. 单源 8 秒真正可退出的硬超时（不再被不可取消的底层任务拖到 30s）。
     private func aggregateSearch(keyword trimmed: String, forceRefresh: Bool = false) async {
         let rawSources = searchableSources
+        let generation = searchGeneration
+        let stamp = AggregateStamp(keyword: trimmed,
+                                   setFingerprint: searchableSetFingerprint)
+        aggregateStamp = stamp
+        aggregateKeyword = trimmed
+        hasSearchedAggregate = true
+        aggregateFailure = nil
         guard !rawSources.isEmpty else {
-            errorMessage = "没有可搜索的源（引擎待接入的源不参与聚合搜索）。"
+            // 无可搜索源也是失败单独态，不留假空态/不弹 alert。
+            groups = []
+            aggregateHasMore = false
+            failedSourceCount = 0
+            aggregateFailure = "没有可搜索的源（引擎待接入的源不参与聚合搜索）。"
+            isLoading = false
             return
         }
         // 按历史响应速度 + 引擎类型分层排序，确保最快出首批结果。
@@ -332,7 +623,7 @@ struct SearchView: View {
                 < SourceHealthTracker.shared.searchPriorityScore(for: b.element)
         }
 
-        let cacheKey = "agg#\(trimmed.lowercased())#\(rawSources.count)"
+        let cacheKey = "agg#\(trimmed.lowercased())#\(stamp.setFingerprint)"
         if !forceRefresh,
            case .fresh(let cached) = LocalCache.shared.lookup(namespace: "search", key: cacheKey, as: [CachedSearchGroup].self, readDisk: false) {
             let restored = cached.compactMap { entry -> SearchGroup? in
@@ -340,24 +631,23 @@ struct SearchView: View {
                 return SearchGroup(source: src, items: entry.items)
             }
             if !restored.isEmpty {
-                hasSearched = true
                 groups = restored
                 aggregatePage = 1
                 aggregateHasMore = true
                 failedSourceCount = 0
+                aggregateFailure = nil
                 isLoading = false
                 return
             }
         }
 
         isLoading = true
-        hasSearched = true
         groups = []
         failedSourceCount = 0
         aggregatePage = 1
         aggregateHasMore = false
         loadMoreFailed = false
-        defer { isLoading = false }
+        defer { if generation == searchGeneration { isLoading = false } }
 
         let maxConcurrent = 8
         var collected: [(Int, SearchGroup)] = []
@@ -395,7 +685,8 @@ struct SearchView: View {
             }
 
             for await (index, result, failed) in group {
-                if Task.isCancelled {
+                if Task.isCancelled || generation != searchGeneration
+                    || scope != 1 || aggregateStamp != stamp {
                     group.cancelAll()
                     break
                 }
@@ -417,10 +708,16 @@ struct SearchView: View {
             }
         }
 
-        guard !Task.isCancelled else { return }
+        guard generation == searchGeneration, !Task.isCancelled,
+              scope == 1, aggregateStamp == stamp else { return }
         groups = collected.map { $0.1 }
         failedSourceCount = failures
         aggregateHasMore = !groups.isEmpty
+        // 全部源失败 = 失败单独态；部分失败保留结果 + 失败计数横幅；
+        // 全部无结果（无失败）才是真空态。
+        aggregateFailure = groups.isEmpty && failures >= rawSources.count
+            ? "\(rawSources.count) 个源全部搜索失败或超时，检查网络后重试。"
+            : nil
         if !groups.isEmpty {
             let cachedPayload = groups.map { CachedSearchGroup(sourceId: $0.source.id, items: $0.items) }
             LocalCache.shared.store(cachedPayload, namespace: "search", key: cacheKey, ttl: 300, staleTTL: 300, persistToDisk: false)
@@ -515,18 +812,34 @@ struct SearchView: View {
         }
     }
 
+    /// 单源上拉：捕获关键词+来源戳+代际，旧实现只认 searchedKeyword，
+    /// 切源/换词/切 scope 后旧页仍追加到新列表（串源）。现每页返回后
+    /// 校验代际+scope+戳+当前源，任一变化整页丢弃、不误置失败态。
     private func loadMore() async {
-        let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let source = store.currentSource,
+        guard scope == 0, let stamp = resultsStamp,
+              stamp.keyword == singleKeyword, !singleKeyword.isEmpty,
+              singleStampIsCurrent(stamp),
+              let source = store.currentSource,
               hasMore, !isLoading, !isLoadingMore else { return }
+        let trimmed = singleKeyword
+        let generation = searchGeneration
+        loadMoreToken += 1
+        let token = loadMoreToken
         isLoadingMore = true
         loadMoreFailed = false
-        defer { isLoadingMore = false }
-        let engine = EngineRegistry.shared.engine(for: source)
+        defer { if token == loadMoreToken { isLoadingMore = false } }
+        func stillCurrent() -> Bool {
+            generation == searchGeneration && scope == 0
+                && resultsStamp == stamp && singleStampIsCurrent(stamp)
+        }
         // 整页重复不误判到底：推进页码连试最多 3 页，源站真空页才到底。
         for _ in 0..<3 {
             do {
-                let more = try await engine.search(config: source, keyword: trimmed, page: page + 1)
+                // 单源上拉 15s 超时：此前无超时，源站挂起上拉永转。
+                let more = try await Self.searchWithTimeout(
+                    source: source, keyword: trimmed, page: page + 1,
+                    timeoutSeconds: 15)
+                guard stillCurrent() else { return }
                 if more.isEmpty {
                     hasMore = false
                     AppLogger.shared.log("SEARCH", "搜索「\(trimmed)」第 \(page + 1) 页为空，已无更多")
@@ -541,23 +854,39 @@ struct SearchView: View {
                     return
                 }
             } catch {
+                guard stillCurrent() else { return }
                 loadMoreFailed = true
                 AppLogger.shared.log("SEARCH", "搜索加载更多失败: \(error.localizedDescription)")
                 return
             }
         }
+        // 连试 3 页全重复：判定到底，防页脚无限续触发。
+        guard stillCurrent() else { return }
+        hasMore = false
     }
 
     /// 聚合搜索上拉：各命中源并发翻下一页，去重追加到各自分组；
-    /// 任一源有新增则还有下一页，全部空/重复才到底。
+    /// 任一源有新增则还有下一页，全部空/重复才到底。捕获代际+聚合戳，
+    /// 切 scope/换词/源集合变化后旧页整批丢弃，不串入新分组。
     private func loadMoreAggregate() async {
-        let trimmed = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, aggregateHasMore, !isLoading, !isLoadingMore else { return }
+        guard scope == 1, let stamp = aggregateStamp,
+              stamp.keyword == aggregateKeyword, !aggregateKeyword.isEmpty,
+              stamp.setFingerprint == searchableSetFingerprint,
+              aggregateHasMore, !isLoading, !isLoadingMore else { return }
+        let trimmed = aggregateKeyword
+        let generation = searchGeneration
+        loadMoreToken += 1
+        let token = loadMoreToken
         isLoadingMore = true
         loadMoreFailed = false
-        defer { isLoadingMore = false }
+        defer { if token == loadMoreToken { isLoadingMore = false } }
+        func stillCurrent() -> Bool {
+            generation == searchGeneration && scope == 1
+                && aggregateStamp == stamp
+                && stamp.setFingerprint == searchableSetFingerprint
+        }
         let nextPage = aggregatePage + 1
-        let current = groups
+        let current = visibleGroups
         var anyFresh = false
         var anyError = false
         await withTaskGroup(of: (UUID, [MediaItem], Bool).self) { group in
@@ -578,9 +907,15 @@ struct SearchView: View {
             }
             for _ in 0..<min(limit, current.count) { enqueue() }
             for await (sourceId, fetched, failed) in group {
+                guard stillCurrent() else {
+                    group.cancelAll()
+                    break
+                }
                 enqueue()
                 if failed { anyError = true; continue }
-                guard let idx = groups.firstIndex(where: { $0.source.id == sourceId }) else { continue }
+                guard let idx = groups.firstIndex(where: { $0.source.id == sourceId }),
+                      store.source(byId: sourceId)?.configFingerprint
+                        == groups[idx].source.configFingerprint else { continue }
                 let existing = Set(groups[idx].items.map { $0.id })
                 let fresh = Self.dedupe(fetched).filter { !existing.contains($0.id) }
                 if !fresh.isEmpty {
@@ -589,6 +924,7 @@ struct SearchView: View {
                 }
             }
         }
+        guard stillCurrent() else { return }
         aggregatePage = nextPage
         if anyFresh {
             AppLogger.shared.log("SEARCH", "聚合搜索第 \(nextPage) 页有新增")

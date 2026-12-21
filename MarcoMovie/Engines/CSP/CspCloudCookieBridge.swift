@@ -5,7 +5,10 @@ import Foundation
 ///
 /// 安全约束：
 /// - 绝不在日志中输出明文 Cookie / Token，仅记录已同步的网盘类型名；
-/// - 仅在曾经由宿主同步过某 provider 且之后被删除时才清理对应文件/偏好键，避免误抹除插件内自助登录态。
+/// - 启动必扫：每次 sync（含冷启动、账号已删空）都扫描沙盒，
+///   当前账号不存在的 provider 一律删除其桥接文件并向 JVM 发
+///   置空——此前靠内存 syncedProviders 增量清理，删账号后重启
+///   跟踪丢失，残留凭据文件永不清理。
 enum CspCloudCookieBridge {
 
     private static let lock = NSLock()
@@ -41,28 +44,28 @@ enum CspCloudCookieBridge {
         return out
     }
 
-    /// 构造本次增量同步负载（含当前非空凭据 + 之前同步过但现已删除的 provider 置空）。
-    /// 无变更且无非空凭据时返回 nil。
+    /// 全部桥接 provider（含历史 uc 文件名，防旧版残留）。
+    static let allProviders = ["quark", "uc", "baidu", "pan115", "aliyun"]
+
+    /// 构造全量同步负载：当前凭据 + 缺席 provider 一律置空。
+    /// 永远非空——启动必扫靠它清残留，不能因无账号就跳过。
     static func buildDeltaPayload(accounts: [CloudAccount]) -> [String: String]? {
         let current = extractSecrets(from: accounts)
         lock.lock()
         var delta = current
-        for prev in syncedProviders where current[prev] == nil {
-            delta[prev] = ""
+        for provider in allProviders where current[provider] == nil {
+            delta[provider] = ""
         }
         syncedProviders = Set(current.keys)
         lock.unlock()
-        return delta.isEmpty ? nil : delta
+        return delta
     }
 
-    /// 构造全量非空负载 JSON（供 JVM 点火后首次同步）。
+    /// 构造全量负载 JSON（供 JVM 点火后首次同步）：缺席
+    /// provider 置空，清 JVM 偏好里的删账号残留。
     static func initialPayloadJSON(accounts: [CloudAccount]) -> String? {
-        let current = extractSecrets(from: accounts)
-        guard !current.isEmpty else { return nil }
-        lock.lock()
-        syncedProviders.formUnion(current.keys)
-        lock.unlock()
-        return encodeJSON(current)
+        guard let delta = buildDeltaPayload(accounts: accounts) else { return nil }
+        return encodeJSON(delta)
     }
 
     /// 同步网盘凭据到 CSP 沙盒：
@@ -115,11 +118,16 @@ enum CspCloudCookieBridge {
                         }
                     } else {
                         let newData = Data(value.utf8)
-                        // 内容未变时跳过原子写盘，消除重复启动/同步的 25+ 次无效 fsync。
+                        // 内容未变时跳过原子写盘，消除重复启动/同步的无效 fsync；
+                        // 明文凭据文件限本机用户可读（0600）。
                         if let existing = try? Data(contentsOf: fileURL), existing == newData {
+                            try? fm.setAttributes([.posixPermissions: 0o600],
+                                                  ofItemAtPath: fileURL.path)
                             continue
                         }
                         try? newData.write(to: fileURL, options: .atomic)
+                        try? fm.setAttributes([.posixPermissions: 0o600],
+                                              ofItemAtPath: fileURL.path)
                     }
                 }
             }

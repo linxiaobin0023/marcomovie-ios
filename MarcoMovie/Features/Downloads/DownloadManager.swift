@@ -45,6 +45,14 @@ final class DownloadManager: NSObject, ObservableObject {
                     self.tasks[id] = downloadTask
                     AppLogger.shared.log("DOWNLOAD", "重连后台任务 \(id.uuidString.prefix(8)) state=\(downloadTask.state.rawValue)")
                 }
+                // 对账：记录显示下载中/等待但系统已无任务（被清理/回调丢失）
+                // 转 paused 可续传，不能永久卡在「下载中」。
+                for record in AppStore.shared.downloads
+                where (record.state == "downloading" || record.state == "pending")
+                    && self.tasks[record.id] == nil {
+                    self.update(record.id) { $0.state = "paused" }
+                    AppLogger.shared.log("DOWNLOAD", "对账卡死记录转暂停 \(record.title)")
+                }
                 self.refreshKeepAlive()
             }
         }
@@ -59,6 +67,40 @@ final class DownloadManager: NSObject, ObservableObject {
         return dir
     }
 
+    /// 下载目录内安全文件 URL：只取末段并校验标准化路径仍在
+    /// 下载目录内，防 fileName="../../store.json" 路径穿越删除。
+    static func safeDownloadFileURL(fileName: String) -> URL? {
+        let safe = (fileName as NSString).lastPathComponent
+        guard !safe.isEmpty, safe != ".", safe != ".." else { return nil }
+        let dir = downloadsDirectory.standardizedFileURL
+        let url = dir.appendingPathComponent(safe).standardizedFileURL
+        guard url.path.hasPrefix(dir.path + "/") else { return nil }
+        return url
+    }
+
+    /// m3u8 判定：URL 后缀/Content-Type/文件头 #EXTM3U 任一命中。
+    /// 切片流不是单文件，下到播放列表文本不算下载完成。
+    static func isM3U8(url: String, contentType: String? = nil,
+                       headData: Data? = nil) -> Bool {
+        if let parsed = URL(string: url),
+           parsed.pathExtension.lowercased() == "m3u8" {
+            return true
+        }
+        if url.lowercased().contains(".m3u8?") || url.lowercased().hasSuffix(".m3u8") {
+            return true
+        }
+        if let contentType = contentType?.lowercased(),
+           contentType.contains("mpegurl") || contentType.contains("m3u8") {
+            return true
+        }
+        if let headData, !headData.isEmpty {
+            let head = String(decoding: headData.prefix(64), as: UTF8.self)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if head.hasPrefix("#EXTM3U") { return true }
+        }
+        return false
+    }
+
     private var resumeDirectory: URL {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         let dir = support.appendingPathComponent("MarcoMovie/resume", isDirectory: true)
@@ -71,8 +113,9 @@ final class DownloadManager: NSObject, ObservableObject {
     }
 
     func localFileURL(for record: DownloadRecord) -> URL? {
-        guard let fileName = record.fileName else { return nil }
-        let url = Self.downloadsDirectory.appendingPathComponent(fileName)
+        guard let fileName = record.fileName,
+              let url = Self.safeDownloadFileURL(fileName: fileName)
+        else { return nil }
         return FileManager.default.fileExists(atPath: url.path) ? url : nil
     }
 
@@ -87,6 +130,11 @@ final class DownloadManager: NSObject, ObservableObject {
         }
         guard URL(string: url) != nil else {
             AppLogger.shared.log("DOWNLOAD", "URL 无效: \(url)")
+            return nil
+        }
+        // m3u8 切片流拒绝入队：此前下到播放列表文本也标完成。
+        if Self.isM3U8(url: url) {
+            AppLogger.shared.log("DOWNLOAD", "m3u8 切片流不支持单文件下载: \(title)")
             return nil
         }
         let record = DownloadRecord(title: title, url: url, state: "pending",
@@ -162,9 +210,10 @@ final class DownloadManager: NSObject, ObservableObject {
         tasks[record.id] = nil
         speeds[record.id] = nil
         try? FileManager.default.removeItem(at: resumeDataURL(for: record.id))
-        if let fileName = record.fileName {
-            try? FileManager.default.removeItem(
-                at: Self.downloadsDirectory.appendingPathComponent(fileName))
+        if let fileName = record.fileName,
+           let url = Self.safeDownloadFileURL(fileName: fileName) {
+            // 路径净化后才删：fileName 可被备份导入污染为 ../ 串。
+            try? FileManager.default.removeItem(at: url)
         }
         AppStore.shared.deleteDownload(id: record.id)
         refreshKeepAlive()
@@ -188,10 +237,15 @@ final class DownloadManager: NSObject, ObservableObject {
         AppStore.shared.updateDownload(record)
     }
 
-    /// 有活跃下载且设置允许保活时开静音保活；无活跃时关掉自己开的。
-    private func refreshKeepAlive() {
+    /// 有活跃下载且设置允许保活时开静音保活；无活跃或设置关闭时
+    /// 立即关掉自己开的。设置页切换开关时也会调用，语义即时生效。
+    func refreshKeepAlive() {
         let hasActive = !tasks.isEmpty
-        if hasActive, AppStore.shared.settings.keepAliveEnabled,
+        if !AppStore.shared.settings.keepAliveEnabled, keepAliveOwnedByDownloads {
+            KeepAliveManager.shared.setKeepAlive(false)
+            keepAliveOwnedByDownloads = false
+            AppLogger.shared.log("DOWNLOAD", "保活设置已关闭，停止静音保活")
+        } else if hasActive, AppStore.shared.settings.keepAliveEnabled,
            !KeepAliveManager.shared.keepAliveOn {
             KeepAliveManager.shared.setKeepAlive(true)
             keepAliveOwnedByDownloads = true
@@ -206,7 +260,10 @@ final class DownloadManager: NSObject, ObservableObject {
     private func suggestedFileName(for record: DownloadRecord, response: URLResponse?) -> String {
         if let suggested = response?.suggestedFilename, !suggested.isEmpty,
            suggested.contains(".") {
-            return uniqueFileName(suggested)
+            let safe = (suggested as NSString).lastPathComponent
+                .components(separatedBy: CharacterSet(charactersIn: "/\\:*?\"<>|"))
+                .joined(separator: "_")
+            return uniqueFileName(String(safe.prefix(120)))
         }
         let ext = URL(string: record.url)?.pathExtension ?? ""
         let base = record.title
@@ -268,6 +325,39 @@ extension DownloadManager: URLSessionDownloadDelegate {
                     didFinishDownloadingTo location: URL) {
         guard let id = recordId(for: downloadTask),
               let record = AppStore.shared.downloads.first(where: { $0.id == id }) else { return }
+        // HTTP 错误页不能当下载完成存成 .mp4。
+        if let http = downloadTask.response as? HTTPURLResponse,
+           !(200...299).contains(http.statusCode) {
+            DispatchQueue.main.async {
+                self.update(id) { r in
+                    r.state = "failed"
+                    r.errorMessage = "下载失败（HTTP \(http.statusCode)），源站返回错误页。"
+                }
+            }
+            AppLogger.shared.log("DOWNLOAD", "HTTP \(http.statusCode) 错误页丢弃 \(record.title)")
+            return
+        }
+        // m3u8 假成功判定：重定向到播放列表/Content-Type 为
+        // mpegurl/文件头 #EXTM3U 都不是媒体文件，标失败不保存。
+        let headData = (try? FileHandle(forReadingFrom: location))
+            .flatMap { handle -> Data? in
+                defer { try? handle.close() }
+                return try? handle.read(upToCount: 64)
+            }
+        let contentType = (downloadTask.response as? HTTPURLResponse)?
+            .value(forHTTPHeaderField: "Content-Type")
+            ?? downloadTask.response?.mimeType
+        if Self.isM3U8(url: record.url, contentType: contentType,
+                       headData: headData) {
+            DispatchQueue.main.async {
+                self.update(id) { r in
+                    r.state = "failed"
+                    r.errorMessage = "该集为 m3u8 切片流，暂不支持下载（切片下载开发中）。"
+                }
+            }
+            AppLogger.shared.log("DOWNLOAD", "m3u8 播放列表丢弃，不标完成 \(record.title)")
+            return
+        }
         let fileName = suggestedFileName(for: record, response: downloadTask.response)
         let dest = Self.downloadsDirectory.appendingPathComponent(fileName)
         do {

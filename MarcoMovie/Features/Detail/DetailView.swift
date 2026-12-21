@@ -19,6 +19,7 @@ struct DetailView: View {
     @State private var reversedEpisodes = false
     @State private var episodeGrid = false
     @State private var followReminder = false
+    @State private var noticeMessage: String? = nil
     @State private var selectedLineIndex = 0
     /// 解析失败待换线路重试的集（标题 + 失败线路名）。
     @State private var failedEpisode: (title: String, lineName: String)? = nil
@@ -39,9 +40,36 @@ struct DetailView: View {
     @State private var preloadedResults: [String: (result: PlayResult, at: Date)] = [:]
     /// 进行中的预解析任务（点播放时若正预解析同一集，等它完成而非重复解析）。
     @State private var preloadTasks: [String: Task<Void, Never>] = [:]
+    /// 预缓冲令牌门：多个预缓冲任务竞态时只有最后发起的可装引擎，
+    /// 先发起后完成的旧任务不得劫持共享会话（切线路后旧线路
+    /// 预缓冲晚到把会话换回旧集/旧引擎）。
+    @State private var prebufferGate = LatestTokenGate()
+    /// 小窗/全屏共享 AV 引擎即会话的 avEngine（单一引擎源）：
+    /// 本地预缓冲/快路与 Gemini 会话移交操作同一 AVPlayer，
+    /// 进全屏免重加载重缓冲。
+    private var sharedEngine: AVPlayerEngine { playerSession.avEngine }
+    /// 解析开始时刻（解析浮层显示已等待秒数）。
+    @State private var resolvingSince: Date? = nil
+    /// 详情未加载完时点了播放：先即时显示加载浮层，详情一到自动开播，
+    /// 不让点击石沉大海（此前 detail==nil 时播放按钮点了没任何反应）。
+    @State private var pendingPlayIntent = false
+    /// 全屏期间最后播放的集（抽屉切集经 onResolveEpisode 回写），
+    /// 返回详情时同步回小窗，避免小窗停在旧集/旧线路。
+    @State private var fullscreenSync: (episode: PlayEpisode, lineName: String,
+                                        result: PlayResult)? = nil
+    /// 点播代次：连点切集时新点击立即接管，旧解析结果回来直接丢弃。
+    /// 此前剧集钮在解析中被 disabled、主播放钮被 isContinueLoading
+    /// 拦截，解析慢/卡住时点什么都没反应。
+    @State private var playGeneration = 0
+    /// 返回键全局 frame 与是否被滚动上来的小窗压住（相交则淡出禁用，
+    /// 不压小窗控件、不与小窗画面叠影）。
+    @State private var backButtonFrame: CGRect = .zero
+    @State private var backButtonObscured = false
 
     private struct InlinePlayback: Identifiable {
-        let id = UUID()
+        /// 全屏返回同步剧集时沿用同一 id，小窗视图不重建（重建会
+        /// onDisappear 暂停 + onAppear 重播，转场闪断）。
+        var id = UUID()
         let episode: PlayEpisode
         let lineName: String
         let result: PlayResult
@@ -55,6 +83,11 @@ struct DetailView: View {
         let episodeTitle: String
         let resumePosition: Double
         let lineIndex: Int
+        /// 小窗首帧分辨率决定的全屏方向（横版 true / 竖版 false）。
+        let landscape: Bool
+        /// 转全屏前小窗是否在播：暂停态转全屏保持暂停，不擅自起播。
+        let wasPlaying: Bool
+        /// 小窗已加载同一集：全屏直接接管共享会话引擎，零重载不断流。
         let reusingLoadedPlayback: Bool
     }
 
@@ -72,6 +105,22 @@ struct DetailView: View {
             return 0
         }
         return record.positionSeconds
+    }
+
+    /// 继续播放按钮加载态：解析中 / 历史自动续播等待中（详情或
+    /// 快路解析未进小窗）都转圈。此前靠 resolvingEpisodeId 且按钮
+    /// .disabled，系统把整钮（含转圈）压暗成灰白，用户看不见。
+    private var isContinueLoading: Bool {
+        resolvingEpisodeId != nil || pendingPlayIntent
+            || (historyRecord != nil && inline == nil && detail == nil)
+    }
+
+    /// 小窗内正在切换到的集名（点选集同帧就有状态，不等解析回来）。
+    private var switchingEpisodeTitle: String? {
+        guard let resolvingEpisodeId, let inline,
+              resolvingEpisodeId != inline.episode.id else { return nil }
+        return detail?.lines.flatMap { $0.episodes }
+            .first(where: { $0.id == resolvingEpisodeId })?.title
     }
 
     private var displayItem: MediaItem { detail?.item ?? item }
@@ -115,23 +164,55 @@ struct DetailView: View {
         .navigationBarBackButtonHidden(true)
         .background { posterBackground.ignoresSafeArea() }
         .overlay(alignment: .topLeading) {
-            // GeometryReader 的 safeAreaInsets 相对其自身 frame：无论 overlay
-            // 是否被 ignoresSafeArea 撑到屏幕顶，返回键都落在安全区下方。
+            // 按安全区定位：overlay 撑到屏幕顶时 safeAreaInsets.top 为
+            // 状态栏高、已在安全区内时为 0，两种情况返回键都落在
+            // 安全区下方 6pt；此前固定 padding 6 不读安全区。
+            // 固定 overlay 与滚动内容相交时（小窗滚到左上压住返回键）
+            // 淡出并禁用点击，让小窗控件可点、画面不叠影。
             GeometryReader { geo in
                 backButton
-                    .padding(.leading, MMDesign.Space.page)
-                    .padding(.top, 6)
+                    .background(GeometryReader { buttonGeo in
+                        Color.clear
+                            .onAppear { backButtonFrame = buttonGeo.frame(in: .global) }
+                            .onChange(of: buttonGeo.frame(in: .global)) { frame in
+                                backButtonFrame = frame
+                            }
+                    })
+                    .opacity(backButtonObscured ? 0 : 1)
+                    .allowsHitTesting(!backButtonObscured)
+                    .accessibilityHidden(backButtonObscured)
+                    .animation(.easeOut(duration: 0.18), value: backButtonObscured)
+                    .padding(.leading, geo.safeAreaInsets.leading + MMDesign.Space.page)
+                    .padding(.top, geo.safeAreaInsets.top + 6)
                     .frame(maxWidth: .infinity, maxHeight: .infinity,
                            alignment: .topLeading)
             }
         }
+        .onChange(of: inline == nil) { gone in
+            if gone { backButtonObscured = false }
+        }
+        .overlay {
+            // 加载状态第一时间可见：详情加载中（此前 LoadingView 在
+            // Header 下方折叠外，首屏看不到）与解析中都居中浮层。
+            // 小窗在播时切集的加载状态显示在小窗内（switchingTitle），
+            // 不再叠一层全屏居中浮层。
+            if (resolvingEpisodeId != nil && inline == nil)
+                || (isLoading && detail == nil) {
+                PlayerLoadingOverlay(title: resolvingEpisodeId != nil && detail != nil
+                                     ? "正在解析播放地址…" : "正在加载详情…")
+                    .id(resolvingSince)
+            }
+        }
+        // 浮层出现零延迟：此前 0.28s fade 淡入，用户感知「没第一时间显示」。
+        .animation(.easeOut(duration: 0.1), value: resolvingEpisodeId)
+        .animation(.easeOut(duration: 0.1), value: isLoading)
         .preferredColorScheme(.dark)
         .alert("出错了", isPresented: errorBinding) {
             if let failed = failedEpisode, let fallback = fallbackEpisode(for: failed) {
                 Button("换「\(fallback.line.name)」重试") {
                     errorMessage = nil
                     failedEpisode = nil
-                    Task { await play(fallback.episode, lineName: fallback.line.name) }
+                    beginPlay(fallback.episode, lineName: fallback.line.name)
                 }
             }
             Button("好", role: .cancel) {
@@ -141,6 +222,13 @@ struct DetailView: View {
         } message: {
             Text(errorMessage ?? "")
         }
+        .alert("提示", isPresented: Binding(
+            get: { noticeMessage != nil },
+            set: { if !$0 { noticeMessage = nil } })) {
+            Button("好", role: .cancel) { noticeMessage = nil }
+        } message: {
+            Text(noticeMessage ?? "")
+        }
         .sheet(isPresented: $showAIQA) {
             AIQAView(title: displayItem.title,
                      overview: displayItem.description ?? tmdb?.overview,
@@ -148,6 +236,7 @@ struct DetailView: View {
         }
         .fullScreenCover(item: $presentation, onDismiss: {
             handingOffToFullscreen = false
+            syncInlineAfterFullscreen()
         }) { presentation in
             PlayerView(
                 title: presentation.title,
@@ -169,8 +258,16 @@ struct DetailView: View {
                 onResolveEpisode: { line, episode in
                     try await resolveEpisodeWithPreload(line: line, episode: episode)
                 },
+                preferredLandscape: presentation.landscape,
+                sharedAVEngine: sharedEngine,
+                initiallyPlaying: presentation.wasPlaying,
                 session: playerSession,
                 reusingLoadedPlayback: presentation.reusingLoadedPlayback,
+                // 全屏只从小窗进入，关闭必返回小窗：两引擎不暂停续播。
+                returnsToInline: true,
+                onEpisodeCommitted: { line, episode, result in
+                    commitFullscreenEpisode(line: line, episode: episode, result: result)
+                },
                 onPreloadNextEpisode: { line, episode in
                     startPreload(episode, lineName: line.name)
                 })
@@ -179,35 +276,160 @@ struct DetailView: View {
         .mmAnimation(MMDesign.Motion.spring, value: inline == nil)
         .mmAnimation(MMDesign.Motion.fade, value: isLoading)
         .task {
-            // 详情页后台静默预热 MPVRuntime.framework，首播时直接命中已映射库（零感知延迟）。
-            if store.settings.preferMPVPlayer {
-                MPVPlayerEngine.prewarmRuntimeAsync()
+            // 有历史将自动小窗续播：进页瞬间就显示加载浮层+按钮转圈，
+            // 不等详情/解析回来才有状态（用户反馈没第一时间显示）。
+            let enterAt = Date()
+            if historyRecord != nil, resolvingEpisodeId == nil {
+                resolvingEpisodeId = "__pending__"
+                resolvingSince = enterAt
             }
-            // 详情加载与 TMDB 查询完全并行，互不阻塞。
             async let tmdbFetch = fetchTMDB()
-            await loadDetail()
-            // 秒播预加载：详情一到就并行预解析「继续/首集」，点播放命中缓存直达小窗。
-            preloadContinueOrFirst()
-            // 进详情自动小窗续播上次集（无历史不自动播）；play() 复用进行中预解析。
+            // 历史快路：已存集解析入参时，进页立即解析播放，与详情
+            // 接口并行——此前串行「等详情→找集→预解析→等预解析→
+            // 进小窗」，小窗要等详情+解析两段耗时才开始加载。
+            // 先起播放任务并让出主线程，使其先向引擎发起解析
+            // （JS/CSP 引擎内部串行队列，详情排其后不堵播放）。
             if inline == nil, let record = historyRecord,
+               let stored = record.storedEpisode {
+                let lineName = record.lineName ?? ""
+                AppLogger.shared.log("DETAIL", "历史快路: 进页即解析 \(stored.title)（与详情并行）")
+                let playTask = Task { await play(stored, lineName: lineName) }
+                await Task.yield()
+                await loadDetail()
+                await playTask.value
+                AppLogger.shared.log("DETAIL", "历史快路完成: 进页→小窗就绪=\(Int(Date().timeIntervalSince(enterAt) * 1000))ms inline=\(inline != nil)")
+                if inline != nil {
+                    if let idx = detail?.lines.firstIndex(where: { $0.name == lineName }) {
+                        selectedLineIndex = idx
+                    }
+                    scheduleNextEpisodePreload(lineName: lineName, episode: stored)
+                } else if resolvingEpisodeId == "__pending__" {
+                    resolvingEpisodeId = nil
+                    resolvingSince = nil
+                }
+                pendingPlayIntent = false
+                tmdb = await tmdbFetch
+                return
+            }
+            await loadDetail()
+            // 秒播预加载：详情一到就并行预解析「继续/首集」，与 TMDB 查询、
+            // 用户浏览同时进行；点播放命中缓存直达小窗，不等解析。
+            preloadContinueOrFirst()
+            // 视频同款：进详情自动小窗续播上次集（无历史不自动播）；
+            // 详情加载中点了播放（pendingPlayIntent）同样在此开播。
+            // play() 会等同一集的预解析完成，不重复解析。
+            let autoplay = ProcessInfo.processInfo.arguments.contains("-MMDetailAutoPlay")
+            if inline == nil, pendingPlayIntent || autoplay,
+               let target = continueOrFirstTarget() {
+                pendingPlayIntent = false
+                await play(target.episode, lineName: target.line.name)
+            } else if inline == nil, let record = historyRecord,
                let target = episode(matchingTitle: record.episodeTitle) {
                 await play(target.episode, lineName: target.line.name)
+            } else if resolvingEpisodeId == "__pending__" {
+                // 详情失败/无目标集：收起进页浮层，别一直转圈。
+                resolvingEpisodeId = nil
+                resolvingSince = nil
+                pendingPlayIntent = false
             }
             tmdb = await tmdbFetch
+        }
+        .task {
+            if AcceptanceMode.scenario == "detail" { await runAcceptanceDetail() }
         }
         .onChange(of: selectedLineIndex) { _ in
             // 切线路后预解析新线路首集（已有缓存/进行中则跳过）。
             guard let detail, detail.lines.indices.contains(selectedLineIndex),
                   let first = detail.lines[selectedLineIndex].episodes.first
             else { return }
-            startPreload(first, lineName: detail.lines[selectedLineIndex].name)
+            startPreload(first, lineName: detail.lines[selectedLineIndex].name,
+                         prebuffer: true)
         }
         .onDisappear {
             // 弹出全屏播放器时不要取消预加载任务或停播，仅真正离开详情页时清理。
             guard presentation == nil && !handingOffToFullscreen else { return }
+            prebufferGate.invalidate()
             preloadTasks.values.forEach { $0.cancel() }
             preloadTasks.removeAll()
             playerSession.pauseAll()
+        }
+    }
+
+    /// 小窗全局 frame 与返回键相交判定（滚动时调用，只在翻转时写状态）。
+    private func updateBackButtonObscured(inlineFrame: CGRect) {
+        let obscured = inline != nil && !backButtonFrame.isEmpty
+            && inlineFrame.intersects(backButtonFrame.insetBy(dx: -4, dy: -4))
+        if obscured != backButtonObscured { backButtonObscured = obscured }
+    }
+
+    /// 全屏返回：小窗全程保留在 cover 之下续播，无需重建；
+    /// 仅当全屏内切过集/线路时，把小窗的集与直链同步为当前播放。
+    /// 先校验会话真相：会话已加载 sync 结果（切集已提交）才沿用
+    /// 同一 playbackID 不重建、不断播；不一致（排队未加载等）必须
+    /// 换 playbackID 触发小窗 startPlayback 真加载，否则小窗标题
+    /// 是新集、引擎却播旧集。播放意图以 wantsToPlay 恢复，不擅自
+    /// 起播用户在全屏暂停的内容。
+    private func syncInlineAfterFullscreen() {
+        // 无切集同步时也要恢复播放意图（防任何路径把引擎暂停后
+        // 返回小窗停播）：仅 wantsToPlay 且未在播才 play。
+        defer { resumeInlineIntentIfNeeded() }
+        guard let sync = fullscreenSync, let current = inline else {
+            fullscreenSync = nil
+            return
+        }
+        fullscreenSync = nil
+        let sessionMatchesSync = playerSession.activeURL == sync.result.url
+            && playerSession.activeKind != nil
+        guard sync.result.url != current.result.url
+                || sync.episode.title != current.episode.title
+                || !sessionMatchesSync else { return }
+        let resume = sessionMatchesSync
+            ? (playerSession.activeKind == .mpv
+                ? playerSession.mpvEngine.currentTime : sharedEngine.currentTime)
+            : resumePosition(forEpisodeTitle: sync.episode.title)
+        inline = InlinePlayback(id: sessionMatchesSync ? current.id : UUID(),
+                                episode: sync.episode,
+                                lineName: sync.lineName, result: sync.result,
+                                resume: resume)
+        if let idx = detail?.lines.firstIndex(where: { $0.name == sync.lineName }) {
+            selectedLineIndex = idx
+        }
+        AppLogger.shared.log("DETAIL", "全屏返回小窗同步 \(sync.lineName) \(sync.episode.title) 会话一致=\(sessionMatchesSync)")
+    }
+
+    /// 按会话当前引擎恢复播放意图：wantsToPlay 且未在播/未结束/
+    /// 未失败才 play，用户主动暂停（wantsToPlay=false）绝不恢复。
+    private func resumeInlineIntentIfNeeded() {
+        // 会话与小窗结果不一致时不恢复：小窗将换 playbackID 真加载，
+        // 此时 play 只会让旧集/旧引擎在 cover 下出声。
+        guard let inline, playerSession.activeURL == inline.result.url else { return }
+        switch playerSession.kind(for: inline.result) {
+        case .mpv:
+            let engine = playerSession.mpvEngine
+            if engine.wantsToPlay, !engine.isPlaying,
+               engine.state != .ended, engine.errorMessage == nil {
+                engine.play()
+            }
+        case .avPlayer:
+            if sharedEngine.wantsToPlay, !sharedEngine.isPlaying,
+               sharedEngine.state != .ended, sharedEngine.errorMessage == nil {
+                sharedEngine.play()
+            }
+        }
+    }
+
+    /// 全屏切集加载提交后才写同步/历史并预解析下一集（PlayerView
+    /// loadCurrent+playCurrent 后回调）；解析阶段不提前污染。
+    private func commitFullscreenEpisode(line: PlayLine, episode: PlayEpisode,
+                                         result: PlayResult) {
+        fullscreenSync = (episode, line.name, result)
+        store.recordHistory(item: displayItem, source: source,
+                            episodeTitle: episode.title,
+                            episode: episode, lineName: line.name)
+        AppLogger.shared.log("DETAIL", "播放器内切换已提交 \(line.name) \(episode.title)")
+        if let idx = line.episodes.firstIndex(where: { $0.id == episode.id }),
+           idx + 1 < line.episodes.count {
+            startPreload(line.episodes[idx + 1], lineName: line.name)
         }
     }
 
@@ -227,6 +449,8 @@ struct DetailView: View {
                 .mmPlayerGlass(radius: 22)
                 .contentShape(Circle())
         }
+        .frame(width: 44, height: 44)
+        .contentShape(Circle())
         .buttonStyle(MMPressStyle(scale: 0.92))
         .accessibilityLabel("返回")
         .zIndex(999)
@@ -302,6 +526,9 @@ struct DetailView: View {
                         avEngine: playerSession.avEngine,
                         mpvEngine: playerSession.mpvEngine,
                         result: inline.result,
+                        episodeTitle: inline.episode.title,
+                        playbackID: inline.id,
+                        switchingTitle: switchingEpisodeTitle,
                         qualityLabel: qualityLabel(for: inline),
                         resume: inline.resume,
                         isHandingOff: handingOffToFullscreen,
@@ -309,30 +536,35 @@ struct DetailView: View {
                             playerSession.pauseAll()
                             withMMAnimation(MMDesign.Motion.spring) { self.inline = nil }
                         },
-                        onFullscreen: { position in
-                            // 小窗→全屏无缝移交：保留正在播放的 playerSession 句柄，不暂停不重载，
-                            // 全屏 PlayerView 直接挂载同一引擎，零黑屏、零二次缓冲。
-                            handingOffToFullscreen = true
-                            self.inline = nil
-                            presentation = PlayerPresentation(
-                                title: "\(displayItem.title) \(inline.episode.title)",
-                                result: inline.result,
-                                episodeTitle: inline.episode.title,
-                                resumePosition: position,
-                                lineIndex: detail?.lines.firstIndex(where: { $0.name == inline.lineName }) ?? selectedLineIndex,
-                                reusingLoadedPlayback: true)
+                        onFullscreen: { position, landscape in
+                            enterFullscreen(position: position, landscape: landscape)
                         },
                         onProgress: { position, duration in
                             store.updateHistoryProgress(itemId: displayItem.id, sourceId: source.id,
                                                         episodeTitle: inline.episode.title,
                                                         positionSeconds: position, durationSeconds: duration)
                         })
-                    .padding(.horizontal, 18)
+                    .background(GeometryReader { inlineGeo in
+                        Color.clear
+                            .onAppear {
+                                updateBackButtonObscured(inlineFrame: inlineGeo.frame(in: .global))
+                            }
+                            .onChange(of: inlineGeo.frame(in: .global)) { frame in
+                                updateBackButtonObscured(inlineFrame: frame)
+                            }
+                    })
+                    .padding(.horizontal, MMDesign.Space.page)
                     .padding(.top, 128)
+                    // 切集换 identity 重建小窗：此前靠 onChange(playbackID)
+                    // 在复用视图里 startPlayback，闭包读到的是上一集的
+                    // result/episodeTitle，连点切集恒落后一集加载（标题
+                    // 第4集、引擎播第3集，复验收实测）。新 identity 走
+                    // onAppear，参数必为当前集；全屏返回同步沿用同一 id，
+                    // 不重建、不断播。
+                    .id(inline.id)
                     .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .center)).combined(with: .offset(y: 10)))
                 }
             }
-            .mmAnimation(MMDesign.Motion.rotation, value: inline?.id)
 
             VStack(alignment: .leading, spacing: 0) {
                 // 评分徽章行：豆瓣（查到才显示）+ TMDB（有 Key 才有）。
@@ -393,17 +625,25 @@ struct DetailView: View {
                 .padding(.top, 10)
                 HStack(spacing: 12) {
                     Button {
-                        if let record = historyRecord,
-                           let target = episode(matchingTitle: record.episodeTitle) {
-                            Task { await play(target.episode, lineName: target.line.name) }
-                        } else if let detail, detail.lines.indices.contains(selectedLineIndex),
-                                  let first = detail.lines[selectedLineIndex].episodes.first {
-                            Task { await play(first, lineName: detail.lines[selectedLineIndex].name) }
+                        // 小窗已在播时不拦截：点播放即切到目标集（或同集
+                        // 恢复播放），此前被加载态 guard 吞掉、点了没反应。
+                        guard inline != nil || !isContinueLoading else { return }
+                        if let target = continueOrFirstTarget() {
+                            beginPlay(target.episode, lineName: target.line.name)
+                        } else {
+                            // 详情还没回来：即时浮层 + 排队，详情一到自动开播。
+                            pendingPlayIntent = true
+                            resolvingEpisodeId = "__pending__"
+                            resolvingSince = Date()
                         }
                     } label: {
                         HStack(spacing: 8) {
-                            if resolvingEpisodeId != nil { ProgressView().tint(.black) }
-                            else { Image(systemName: "play.fill") }
+                            if isContinueLoading {
+                                ProgressView()
+                                    .progressViewStyle(.circular)
+                                    .tint(.black)
+                                    .frame(width: 20, height: 20)
+                            } else { Image(systemName: "play.fill") }
                             Text(historyRecord.map(continueLabel) ?? "播放").lineLimit(1)
                         }
                         .font(.system(size: 16, weight: .semibold))
@@ -412,7 +652,6 @@ struct DetailView: View {
                         .background(.white).clipShape(Capsule())
                     }
                     .buttonStyle(MMPressStyle())
-                    .disabled(resolvingEpisodeId != nil)
                     glassIcon(isFavorite ? "heart.fill" : "heart", label: "收藏") {
                         store.toggleFavorite(item: displayItem, source: source)
                     }
@@ -421,8 +660,27 @@ struct DetailView: View {
                 // 小圆钮组：换源 / 下载 / 追更（+ AI 问答）
                 HStack(spacing: 10) {
                     smallAction("arrow.triangle.2.circlepath", "换源") {
-                        guard let detail, detail.lines.count > 1 else { return }
-                        withMMAnimation(MMDesign.Motion.snappy) { selectedLineIndex = (selectedLineIndex + 1) % detail.lines.count }
+                        guard let detail, detail.lines.count > 1 else {
+                            noticeMessage = detail == nil
+                                ? "详情还没加载完，稍后再换源。"
+                                : "当前只有一条线路，没有可换的源。"
+                            return
+                        }
+                        let nextIndex = (selectedLineIndex + 1) % detail.lines.count
+                        withMMAnimation(MMDesign.Motion.snappy) {
+                            selectedLineIndex = nextIndex
+                        }
+                        let nextLine = detail.lines[nextIndex]
+                        // 小窗在播时真换源：同名集在新线路重解析播放，
+                        // 不是只切 pill 让旧线路继续播的假反馈。
+                        if let inline,
+                           let same = nextLine.episodes.first(
+                               where: { $0.title == inline.episode.title }) {
+                            noticeMessage = nil
+                            beginPlay(same, lineName: nextLine.name)
+                        } else {
+                            noticeMessage = "已切换到线路「\(nextLine.name)」，点剧集开始播放。"
+                        }
                     }
                     smallAction("arrow.down.circle", "下载") {
                         if let episode = currentEpisode() {
@@ -433,6 +691,24 @@ struct DetailView: View {
                                 followReminder ? "已追更" : "追更") {
                         followReminder.toggle()
                         UserDefaults.standard.set(followReminder, forKey: followKey)
+                        if followReminder {
+                            // 真追更：入收藏 + 记录当前集数基线，
+                            // 下次进详情集数变多时明确提示更新。
+                            if !isFavorite {
+                                store.toggleFavorite(item: displayItem, source: source)
+                            }
+                            let count = detail?.lines
+                                .map(\.episodes.count).max() ?? 0
+                            UserDefaults.standard.set(
+                                count, forKey: followKey + ".count")
+                            noticeMessage = count > 0
+                                ? "已追更并收藏（当前 \(count) 集），有新集时进详情会提示。"
+                                : "已追更并收藏，有新集时进详情会提示。"
+                        } else {
+                            UserDefaults.standard.removeObject(
+                                forKey: followKey + ".count")
+                            noticeMessage = "已取消追更（收藏保留）。"
+                        }
                     }
                     if AIService.isEnabled {
                         smallAction("sparkles", "AI问答") { showAIQA = true }
@@ -660,11 +936,16 @@ struct DetailView: View {
                     ForEach(Array((reversedEpisodes ? Array(line.episodes.reversed()) : line.episodes).enumerated()),
                             id: \.element.id) { index, episode in
                         Button {
-                            Task { await play(episode, lineName: line.name) }
+                            beginPlay(episode, lineName: line.name)
                         } label: {
                             VStack(spacing: 3) {
-                                Text("\(index + 1)")
-                                    .font(.system(size: 16, weight: .bold).monospacedDigit())
+                                if resolvingEpisodeId == episode.id {
+                                    ProgressView().tint(.white)
+                                        .frame(height: 20)
+                                } else {
+                                    Text("\(reversedEpisodes ? line.episodes.count - index : index + 1)")
+                                        .font(.system(size: 16, weight: .bold).monospacedDigit())
+                                }
                                 Text(episode.title)
                                     .font(.system(size: 10.5)).lineLimit(1)
                             }
@@ -675,7 +956,8 @@ struct DetailView: View {
                                         in: RoundedRectangle(cornerRadius: 14))
                         }
                         .buttonStyle(MMPressStyle(scale: 0.96))
-                        .disabled(resolvingEpisodeId != nil)
+                        // 解析中不禁用：连点切集由 playGeneration 接管，
+                        // 此前禁用导致解析慢时点选集/播放全无反应。
                     }
                 }
                 .padding(.horizontal, MMDesign.Space.page)
@@ -705,7 +987,7 @@ struct DetailView: View {
                     ForEach(Array((reversedEpisodes ? Array(line.episodes.reversed()) : line.episodes).enumerated()),
                             id: \.element.id) { index, episode in
                         Button {
-                            Task { await play(episode, lineName: line.name) }
+                            beginPlay(episode, lineName: line.name)
                         } label: {
                             VStack(alignment: .leading, spacing: 7) {
                                 ZStack(alignment: .bottomLeading) {
@@ -718,7 +1000,7 @@ struct DetailView: View {
                                         .frame(width: 108, height: 162)
                                         .clipShape(RoundedRectangle(cornerRadius: 12))
                                     HStack {
-                                        Text("\(index + 1)")
+                                        Text("\(reversedEpisodes ? line.episodes.count - index : index + 1)")
                                             .font(.system(size: 12, weight: .bold)).foregroundColor(.white)
                                         Spacer()
                                         if resolvingEpisodeId == episode.id {
@@ -746,14 +1028,14 @@ struct DetailView: View {
                                 Text(episode.title)
                                     .font(.system(size: 13, weight: .medium))
                                     .foregroundColor(.white.opacity(0.9)).lineLimit(1)
-                                Text(String(format: "%02d", index + 1))
+                                Text(String(format: "%02d", reversedEpisodes ? line.episodes.count - index : index + 1))
                                     .font(.system(size: 11.5)).monospacedDigit()
                                     .foregroundColor(.white.opacity(0.45))
                             }
                             .frame(width: 108, alignment: .leading)
                         }
                         .buttonStyle(MMPressStyle(scale: 0.98))
-                        .disabled(resolvingEpisodeId != nil)
+                        // 解析中不禁用（理由同网格视图）：新点击立即接管。
                         .id(episode.id)
                         .contextMenu {
                             Button {
@@ -784,9 +1066,16 @@ struct DetailView: View {
 
     // MARK: - 引擎调用
 
+    /// 详情缓存键 = 源 id + 配置指纹 + 条目 id：源配置被编辑/订阅
+    /// 刷新改掉后旧详情（线路/剧集）立即失效，不冒充新配置内容
+    /// （与首页/分类/搜索缓存键同口径，此前详情键不带指纹）。
+    static func detailCacheKey(source: SourceConfig, itemId: String) -> String {
+        "\(source.id.uuidString)::\(source.configFingerprint)::\(itemId)"
+    }
+
     private func loadDetail() async {
         guard detail == nil else { return }
-        let cacheKey = "\(source.id.uuidString)::\(item.id)"
+        let cacheKey = Self.detailCacheKey(source: source, itemId: item.id)
         var showedCache = false
         switch LocalCache.shared.lookup(namespace: "detail", key: cacheKey, as: MediaDetail.self) {
         case .fresh(let cached):
@@ -806,13 +1095,14 @@ struct DetailView: View {
             let engine = EngineRegistry.shared.engine(for: source)
             let fetched = try await engine.detail(config: source, itemId: item.id)
             detail = fetched
+            checkFollowUpdate(fetched)
             LocalCache.shared.store(fetched, namespace: "detail", key: cacheKey,
                                     ttl: 300, staleTTL: 86_400)
             SourceHealthTracker.shared.record(
                 sourceId: source.id,
                 elapsedMs: Date().timeIntervalSince(start) * 1000,
                 succeeded: true)
-            AppLogger.shared.log("DETAIL", "\(item.title) 详情加载完成: 线路 \(fetched.lines.count)")
+            AppLogger.shared.log("DETAIL", "\(item.title) 详情加载完成: 线路 \(fetched.lines.count) 耗时=\(Int(Date().timeIntervalSince(start) * 1000))ms")
         } catch {
             SourceHealthTracker.shared.record(
                 sourceId: source.id,
@@ -823,6 +1113,19 @@ struct DetailView: View {
                 errorMessage = error.localizedDescription
             }
         }
+    }
+
+    /// 追更更新检查：集数超过追更时记录的基线即提示并更新基线。
+    private func checkFollowUpdate(_ fetched: MediaDetail) {
+        guard UserDefaults.standard.bool(forKey: followKey) else { return }
+        let count = fetched.lines.map(\.episodes.count).max() ?? 0
+        let baseline = UserDefaults.standard.integer(forKey: followKey + ".count")
+        guard count > 0 else { return }
+        if baseline > 0, count > baseline {
+            noticeMessage = "「\(displayItem.title)」已更新：\(baseline) 集 → \(count) 集。"
+        }
+        UserDefaults.standard.set(count, forKey: followKey + ".count")
+        followReminder = true
     }
 
     /// 播放器内选集/连播解析：优先命中 DetailView 的预加载缓存或等待在途预解析，
@@ -846,13 +1149,35 @@ struct DetailView: View {
             preloadedResults[key] = (fresh, Date())
             finalResult = fresh
         }
-        store.recordHistory(item: displayItem, source: source, episodeTitle: episode.title)
-        AppLogger.shared.log("DETAIL", "播放器内切换 \(line.name) \(episode.title)")
-        if let idx = line.episodes.firstIndex(where: { $0.id == episode.id }),
-           idx + 1 < line.episodes.count {
-            startPreload(line.episodes[idx + 1], lineName: line.name)
+        // 抽屉切集磁力转换：此前 resolve 直接把 magnet: 交给
+        // PlayerView，mpv/AV 均非法地址且旧集继续播。入 BT 队列
+        // 等边下边播直链，与小窗 present 同路径。
+        var playableResult = finalResult
+        if TorrentMagnet.isMagnet(playableResult.url) {
+            guard let record = TorrentManager.shared.enqueueMagnet(
+                playableResult.url,
+                title: "\(displayItem.title) \(episode.title)") else {
+                throw EngineError.invalidConfig("磁力链接无效，无法播放。")
+            }
+            var streamURL: URL?
+            for _ in 0..<120 {
+                if let url = TorrentManager.shared.streamingURL(for: record) {
+                    streamURL = url
+                    break
+                }
+                try await Task.sleep(nanoseconds: 500_000_000)
+                try Task.checkCancellation()
+            }
+            guard let streamURL else {
+                throw EngineError.network("磁力元数据获取超时，已加入下载列表，可在下载页边下边播。")
+            }
+            playableResult = PlayResult(url: streamURL.absoluteString)
         }
-        return finalResult
+        // 只解析不提交：fullscreenSync/历史/下一集预解析等 PlayerView
+        // 真正 loadCurrent 后经 onEpisodeCommitted 写。解析结果可能被
+        // 连点代次/退出全屏丢弃，提前写会让小窗同步到没播过的集。
+        AppLogger.shared.log("DETAIL", "播放器内解析完成待加载提交 \(line.name) \(episode.title)")
+        return playableResult
     }
 
     private func isLastWatched(_ episode: PlayEpisode) -> Bool {
@@ -953,18 +1278,30 @@ struct DetailView: View {
     private func preloadContinueOrFirst() {
         if let record = historyRecord,
            let target = episode(matchingTitle: record.episodeTitle) {
-            startPreload(target.episode, lineName: target.line.name)
+            startPreload(target.episode, lineName: target.line.name, prebuffer: true)
         } else if let detail, detail.lines.indices.contains(selectedLineIndex),
                   let first = detail.lines[selectedLineIndex].episodes.first {
-            startPreload(first, lineName: detail.lines[selectedLineIndex].name)
+            startPreload(first, lineName: detail.lines[selectedLineIndex].name,
+                         prebuffer: true)
         }
     }
 
-    /// 后台预解析一集并缓存结果 + 轻量预热 AVAsset（不再发阻塞 5s 的 HEAD preconnect）。
-    private func startPreload(_ episode: PlayEpisode, lineName: String) {
+    /// 后台预解析一集并缓存结果。prebuffer 时直接把直链装进小窗共享
+    /// 引擎暂停预缓冲（此前只 prewarm asset，点播后才建 item 等首帧
+    /// 缓冲，首次播放慢的主因之一）；点播进小窗复用已缓冲 item 秒出画。
+    /// 非 prebuffer 只轻量预热 AVAsset，不再发 HEAD preconnect。
+    /// 失败静默（只记日志），用户真点播放时走正常解析并正常报错。
+    private func startPreload(_ episode: PlayEpisode, lineName: String,
+                              prebuffer: Bool = false) {
         let key = preloadKey(episode, lineName: lineName)
         guard validPreloaded(key) == nil, preloadTasks[key] == nil else { return }
+        // 每次预缓冲发起即推进令牌：此前在飞的旧预缓冲完成时
+        // 令牌已过期，只能留缓存、绝不装引擎劫持会话。
+        let prebufferToken = prebuffer ? prebufferGate.begin() : 0
         let source = self.source
+        let startedAt = Date()
+        // DetailView 是 struct，强捕获 self 只是拷贝视图值，@State 存储共享；
+        // 离开页面时 onDisappear 取消任务，不会泄漏。
         preloadTasks[key] = Task {
             defer { self.preloadTasks[key] = nil }
             do {
@@ -972,8 +1309,44 @@ struct DetailView: View {
                 let result = try await engine.play(config: source, episode: episode)
                 guard !Task.isCancelled else { return }
                 self.preloadedResults[key] = (result, Date())
-                AppLogger.shared.log("DETAIL", "预解析完成: \(episode.title) -> \(result.url)")
-                if PlayerEngineSelection.preferredKind(for: result) == .avPlayer {
+                AppLogger.shared.log("DETAIL", "预解析完成: \(episode.title) 耗时=\(Int(Date().timeIntervalSince(startedAt) * 1000))ms -> \(result.url)")
+                // 预缓冲守卫：小窗已在播/全屏中绝不劫持共享引擎
+                // （下一集预解析、切线路预解析都走这里）。
+                if prebuffer, self.prebufferGate.isCurrent(prebufferToken),
+                   self.inline == nil, self.presentation == nil,
+                   // 用户已点播别的集（解析中）时不劫持；点播的正是
+                   // 本集则预缓冲装引擎正好秒播，放行。
+                   self.resolvingEpisodeId == nil
+                    || self.resolvingEpisodeId == episode.id,
+                   !TorrentMagnet.isMagnet(result.url) {
+                    // 按首选引擎预缓冲：默认 preferMPV=true，此前只预缓冲
+                    // AV、mpv 点播永远冷启动探针（同源实测约 10s），且
+                    // AV prewarm 还与 mpv 抢带宽（asset 加载高达 105s）。
+                    let kind = PlayerEngineSelection.preferredKind(for: result)
+                    await MainActor.run {
+                        // 主线程提交前再验令牌+点播状态：await 间隙
+                        // 新预缓冲/用户点播都可能已接管。
+                        guard self.prebufferGate.isCurrent(prebufferToken),
+                              self.inline == nil, self.presentation == nil,
+                              self.resolvingEpisodeId == nil
+                                || self.resolvingEpisodeId == episode.id
+                        else { return }
+                        guard !(self.playerSession.activeURL == result.url
+                                && self.playerSession.activeKind == kind) else { return }
+                        self.playerSession.activeURL = result.url
+                        self.playerSession.activeKind = kind
+                        let startAt = self.resumePosition(forEpisodeTitle: episode.title)
+                        if kind == .mpv {
+                            self.playerSession.mpvEngine.pause()
+                            self.playerSession.mpvEngine.load(result: result, startAt: startAt)
+                        } else {
+                            guard self.sharedEngine.loadedURL != result.url else { return }
+                            self.sharedEngine.pause()
+                            self.sharedEngine.load(result: result, startAt: startAt)
+                        }
+                        AppLogger.shared.log("DETAIL", "预缓冲小窗引擎(\(kind.displayName)): \(episode.title)（暂停攒首帧，点播免等）")
+                    }
+                } else if PlayerEngineSelection.preferredKind(for: result) == .avPlayer {
                     AVPlayerEngine.prewarm(result: result)
                 }
             } catch {
@@ -984,21 +1357,257 @@ struct DetailView: View {
         }
     }
 
-    private func play(_ episode: PlayEpisode, lineName: String) async {
-        let key = preloadKey(episode, lineName: lineName)
-        // 秒播命中：预解析结果直接进小窗，不转圈、不等引擎。
-        if let cached = validPreloaded(key) {
-            AppLogger.shared.log("DETAIL", "秒播命中预加载: \(episode.title)")
-            await present(cached, episode: episode, lineName: lineName)
+    /// 播放按钮默认目标：历史续播集优先，否则当前线路首集。
+    private func continueOrFirstTarget() -> (line: PlayLine, episode: PlayEpisode)? {
+        if let record = historyRecord,
+           let target = episode(matchingTitle: record.episodeTitle) {
+            return target
+        }
+        guard let detail, detail.lines.indices.contains(selectedLineIndex),
+              let first = detail.lines[selectedLineIndex].episodes.first
+        else { return nil }
+        return (detail.lines[selectedLineIndex], first)
+    }
+
+    // MARK: - 复验收驱动（-MMAcceptance detail，无参数不动作）
+    /// 路径1+2：进页预缓冲 → 点播首帧计时 → 全屏钮可用 → 进全屏
+    /// （PlayerView 内切引擎+返回）→ 小窗续播 → 连点切集 3 次。
+    @MainActor
+    private func runAcceptanceDetail() async {
+        func engineState() -> [String: String] {
+            let kind = inline.map { playerSession.kind(for: $0.result) }
+                ?? playerSession.activeKind
+            let av = playerSession.avEngine, mpv = playerSession.mpvEngine
+            let playing = kind == .mpv ? mpv.isPlaying : av.isPlaying
+            let first = kind == .mpv ? (mpv.hasFirstFrame || mpv.hasPlaybackRestarted)
+                                     : av.hasFirstFrame
+            let pos = kind == .mpv ? mpv.currentTime : av.currentTime
+            let dur = kind == .mpv ? mpv.duration : av.duration
+            let size = kind == .mpv ? mpv.videoSize : av.videoSize
+            return ["kind": kind?.rawValue ?? "none",
+                    "sessionKind": playerSession.activeKind?.rawValue ?? "none",
+                    "playing": "\(playing)", "firstFrame": "\(first)",
+                    "pos": String(format: "%.2f", pos),
+                    "duration": String(format: "%.1f", dur),
+                    "videoSize": "\(Int(size.width))x\(Int(size.height))",
+                    "canExpand": "\(first || playing || dur > 0)",
+                    "inlineEp": inline?.episode.title ?? "none",
+                    "orientation": AcceptanceMode.orientationName]
+        }
+        AcceptanceMode.report("detailStart", [
+            "item": item.title, "source": source.name,
+            "preferMPV": "\(store.settings.preferMPVPlayer)",
+            "hasHistory": "\(historyRecord != nil)"])
+        let loaded = await AcceptanceMode.waitUntil(timeout: 40) { detail != nil }
+        // -MMDetailLine <n> 选线路（首线死链时换线验，如竖版短剧）。
+        let lineIndex = AcceptanceMode.arg("-MMDetailLine")
+            .flatMap(Int.init) ?? 0
+        guard loaded, let detail,
+              detail.lines.indices.contains(lineIndex),
+              let ep0 = detail.lines[lineIndex].episodes.first else {
+            AcceptanceMode.report("detailFail", ["reason": "detail未加载/无线"])
             return
         }
+        let line = detail.lines[lineIndex]
+        AcceptanceMode.report("detailLoaded", [
+            "lines": "\(detail.lines.count)", "line0": line.name,
+            "eps": "\(line.episodes.count)", "inlineNil": "\(inline == nil)"])
+        // 预缓冲窗口：模拟用户进页浏览 4s，期间不应自动起播（无历史时）。
+        await AcceptanceMode.sleep(4)
+        var pre = engineState()
+        pre["activeURL"] = "\(playerSession.activeURL != nil)"
+        pre["avBuffered"] = String(format: "%.1f", playerSession.avEngine.bufferedTime)
+        pre["mpvBuffered"] = String(format: "%.1f", playerSession.mpvEngine.bufferedTime)
+        AcceptanceMode.report("prebuffer", pre)
+        if inline != nil {
+            AcceptanceMode.report("detailNote", ["note": "进页已自动小窗（历史续播），跳过点播计时"])
+        } else {
+            let tapAt = Date()
+            beginPlay(ep0, lineName: line.name)
+            var inlineMs = -1, firstMs = -1
+            let deadline = Date().addingTimeInterval(75)
+            while Date() < deadline {
+                if inline != nil, inlineMs < 0 {
+                    inlineMs = Int(Date().timeIntervalSince(tapAt) * 1000)
+                }
+                let st = engineState()
+                if inline != nil, st["firstFrame"] == "true", st["playing"] == "true" {
+                    firstMs = Int(Date().timeIntervalSince(tapAt) * 1000)
+                    break
+                }
+                if errorMessage != nil { break }
+                await AcceptanceMode.sleep(0.1)
+            }
+            var play = engineState()
+            play["tapToInlineMs"] = "\(inlineMs)"
+            play["tapToFirstFrameMs"] = "\(firstMs)"
+            play["error"] = errorMessage ?? ""
+            AcceptanceMode.report("inlinePlay", play)
+            guard firstMs >= 0 else {
+                AcceptanceMode.report("detailFail", ["reason": "小窗首帧超时"])
+                return
+            }
+        }
+        await AcceptanceMode.sleep(3)
+        AcceptanceMode.report("inlinePlaying", engineState())
+        // 进全屏（与全屏钮同一 enterFullscreen 路径）。
+        let st = engineState()
+        let pos = Double(st["pos"] ?? "0") ?? 0
+        let sizeParts = (st["videoSize"] ?? "0x0").split(separator: "x")
+        let landscape = sizeParts.count == 2
+            && (Int(sizeParts[0]) ?? 0) > 0
+            ? (Int(sizeParts[0]) ?? 0) > (Int(sizeParts[1]) ?? 0) : true
+        AcceptanceMode.report("fullscreenRequest", ["landscape": "\(landscape)"])
+        enterFullscreen(position: pos, landscape: landscape)
+        // PlayerView 验收段负责切引擎+关闭；等其返回。
+        let returned = await AcceptanceMode.waitUntil(timeout: 180) {
+            presentation == nil && !handingOffToFullscreen
+        }
+        await AcceptanceMode.sleep(1)
+        let back1 = engineState()
+        await AcceptanceMode.sleep(3)
+        var back2 = engineState()
+        back2["returned"] = "\(returned)"
+        back2["posAdvance"] = String(format: "%.2f",
+            (Double(back2["pos"] ?? "0") ?? 0) - (Double(back1["pos"] ?? "0") ?? 0))
+        AcceptanceMode.report("backInline", back2)
+        // 连点切集 3 次（间隔 0.4s，解析未回即再点）。
+        let eps = line.episodes
+        guard eps.count >= 4 else {
+            AcceptanceMode.report("detailDone", ["note": "集数<4跳过连点"])
+            return
+        }
+        for i in 1...3 {
+            beginPlay(eps[i], lineName: line.name)
+            AcceptanceMode.report("rapidTap", ["ep": eps[i].title])
+            await AcceptanceMode.sleep(0.4)
+        }
+        let settled = await AcceptanceMode.waitUntil(timeout: 90) {
+            inline?.episode.title == eps[3].title
+                && resolvingEpisodeId == nil
+                && engineState()["playing"] == "true"
+                && engineState()["firstFrame"] == "true"
+                && (Double(engineState()["duration"] ?? "0") ?? 0) > 0
+        }
+        var rapid = engineState()
+        rapid["settled"] = "\(settled)"
+        rapid["expectedEp"] = eps[3].title
+        AcceptanceMode.report("rapidSwitch", rapid)
+        let p1 = Double(rapid["pos"] ?? "0") ?? 0
+        await AcceptanceMode.sleep(3)
+        var rapid2 = engineState()
+        rapid2["posAdvance"] = String(format: "%.2f",
+            (Double(rapid2["pos"] ?? "0") ?? 0) - p1)
+        AcceptanceMode.report("rapidPlaying", rapid2)
+        AcceptanceMode.report("detailDone")
+    }
+
+    /// 小窗→全屏移交（全屏钮与验收驱动共用同一路径）。
+    private func enterFullscreen(position: Double, landscape: Bool) {
+        guard let inline else { return }
+        // 小窗→全屏旋转残影根因：此前呈现前先收窄方向
+        // mask，当前界面（详情页）因竖屏不再被支持而
+        // 立即先旋转到横屏，随后 cover 的滑入呈现动画
+        // 才开始——用户看到的正是「已经转成横屏了，
+        // 动画才出来」的双重动画叠影。
+        // 正确时序：先把不透明 cover 无动画呈现上屏，
+        // 再由 PlayerView.onAppear 立即发单次系统
+        // 旋转请求，整窗只转一次、无滑入残影。
+        // 关键：不销毁小窗（inline 保持）——此前 inline=nil
+        // 触发小窗 onDisappear 的 pause，且其时序
+        // 在全屏 onAppear 起播之后，于是进全屏即暂停；
+        // 返回时 inline 已 nil，小窗也不再回来。
+        // 保留小窗在 cover 之下共享同一会话引擎续播，
+        // 返回即见小窗不断播。mpv 的 metalView 是引擎
+        // 单例 UIView，handingOff 期间小窗让出渲染层
+        // （黑底占位）给全屏挂载，返回时自动挂回。
+        fullscreenSync = nil
+        handingOffToFullscreen = true
+        // 只用 SwiftUI transaction 关呈现动画，绝不能
+        // UIView.setAnimationsEnabled(false) 全局关动画：
+        // PlayerView.onAppear 的系统旋转请求会在动画
+        // 关闭期发出，窗口转不过去但内容已按横屏布局，
+        // 画面错位旋转/小窗化（27ab41b 引入的严重 bug）。
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            presentation = PlayerPresentation(
+                title: "\(displayItem.title) \(inline.episode.title)",
+                result: inline.result,
+                episodeTitle: inline.episode.title,
+                resumePosition: position,
+                lineIndex: detail?.lines.firstIndex(where: { $0.name == inline.lineName }) ?? selectedLineIndex,
+                landscape: landscape,
+                // 播放意图取 wantsToPlay：缓冲中 isPlaying=false 但
+                // 用户要播，取 isPlaying 会转全屏即暂停（假停播）。
+                wasPlaying: playerSession.kind(for: inline.result) == .mpv
+                    ? playerSession.mpvEngine.wantsToPlay
+                    : sharedEngine.wantsToPlay,
+                reusingLoadedPlayback: true)
+        }
+    }
+
+    /// 点播入口：同步（同帧）置解析状态让浮层立即出现，再起异步任务。
+    /// 此前状态在 Task 里才置，任务调度+0.28s 淡入，感知为没反应。
+    private func beginPlay(_ episode: PlayEpisode, lineName: String) {
+        playGeneration += 1
+        let generation = playGeneration
         resolvingEpisodeId = episode.id
-        defer { resolvingEpisodeId = nil }
+        resolvingSince = Date()
+        // 切集即时响应：先停旧集声音（双引擎都停）+ 小窗显示
+        // 「正在切换到…」，不等解析回来才有动静；解析失败在
+        // play() 里恢复旧集播放。
+        if let inline, inline.episode.id != episode.id {
+            playerSession.pauseAll()
+        }
+        Task { await play(episode, lineName: lineName, generation: generation) }
+    }
+
+    /// 切集/解析失败时恢复小窗当前集播放（按其引擎）。
+    private func resumeInlinePlayback() {
+        guard let inline else { return }
+        if playerSession.kind(for: inline.result) == .mpv {
+            playerSession.mpvEngine.play()
+        } else {
+            sharedEngine.play()
+        }
+    }
+
+    private func play(_ episode: PlayEpisode, lineName: String,
+                      generation requestedGeneration: Int? = nil) async {
+        let generation: Int
+        if let requestedGeneration {
+            generation = requestedGeneration
+        } else {
+            playGeneration += 1
+            generation = playGeneration
+        }
+        let tapAt = resolvingSince ?? Date()
+        // 同步置状态（自动续播/排队开播路径也即时有浮层）；
+        // defer 只收自己这一代的状态，旧解析回来不能清掉新点击的
+        // 加载状态、更不能把小窗切回旧集。
+        resolvingEpisodeId = episode.id
+        if resolvingSince == nil { resolvingSince = tapAt }
+        defer {
+            if generation == playGeneration {
+                resolvingEpisodeId = nil
+                resolvingSince = nil
+            }
+        }
+        let key = preloadKey(episode, lineName: lineName)
+        // 秒播命中：预解析结果直接进小窗（引擎多半已预缓冲），不等引擎。
+        if let cached = validPreloaded(key) {
+            AppLogger.shared.log("DETAIL", "秒播命中预加载: \(episode.title) 点播→进小窗=\(Int(Date().timeIntervalSince(tapAt) * 1000))ms")
+            await present(cached, episode: episode, lineName: lineName, generation: generation)
+            return
+        }
         // 同一集正在预解析：等它完成复用结果，不重复打引擎。
         if let task = preloadTasks[key] {
             await task.value
+            guard generation == playGeneration else { return }
             if let cached = validPreloaded(key) {
-                await present(cached, episode: episode, lineName: lineName)
+                AppLogger.shared.log("DETAIL", "等预解析完成: \(episode.title) 点播→进小窗=\(Int(Date().timeIntervalSince(tapAt) * 1000))ms")
+                await present(cached, episode: episode, lineName: lineName, generation: generation)
                 return
             }
         }
@@ -1006,10 +1615,15 @@ struct DetailView: View {
             let engine = EngineRegistry.shared.engine(for: source)
             let result = try await engine.play(config: source, episode: episode)
             preloadedResults[key] = (result, Date())
-            AppLogger.shared.log("DETAIL", "解析播放地址成功: \(displayItem.title) \(episode.title) -> \(result.url)")
-            await present(result, episode: episode, lineName: lineName)
+            // 已被更新的点击接管：结果留缓存，但不切小窗。
+            guard generation == playGeneration else { return }
+            AppLogger.shared.log("DETAIL", "解析播放地址成功: \(displayItem.title) \(episode.title) 点播→解析=\(Int(Date().timeIntervalSince(tapAt) * 1000))ms -> \(result.url)")
+            await present(result, episode: episode, lineName: lineName, generation: generation)
         } catch {
+            guard generation == playGeneration else { return }
             AppLogger.shared.log("DETAIL", "解析播放地址失败 \(episode.title): \(error.localizedDescription)")
+            // 切集失败恢复旧集播放（beginPlay 时已暂停旧集）。
+            resumeInlinePlayback()
             failedEpisode = (episode.title, lineName)
             errorMessage = error.localizedDescription
         }
@@ -1017,12 +1631,13 @@ struct DetailView: View {
 
     /// 解析结果进小窗（磁力先入 BT 队列等边下边播直链）。
     private func present(_ rawResult: PlayResult, episode: PlayEpisode,
-                         lineName: String) async {
+                         lineName: String, generation: Int) async {
         var result = rawResult
         if TorrentMagnet.isMagnet(result.url) {
             // 磁力源：入 BT 队列，等元数据后边下边播。
             guard let record = TorrentManager.shared.enqueueMagnet(
                 result.url, title: "\(displayItem.title) \(episode.title)") else {
+                resumeInlinePlayback()
                 errorMessage = "磁力链接无效，无法播放。"
                 return
             }
@@ -1033,27 +1648,70 @@ struct DetailView: View {
                     break
                 }
                 try? await Task.sleep(nanoseconds: 500_000_000)
-                if Task.isCancelled { return }
+                if Task.isCancelled || generation != playGeneration { return }
             }
             guard let streamURL else {
+                resumeInlinePlayback()
                 errorMessage = "磁力元数据获取超时，已加入下载列表，可在下载页边下边播。"
                 return
             }
             result = PlayResult(url: streamURL.absoluteString)
         }
+        guard generation == playGeneration else { return }
         let resume = resumePosition(forEpisodeTitle: episode.title)
-        store.recordHistory(item: displayItem, source: source, episodeTitle: episode.title)
+        // 全屏已呈现时解析回来：不能在 cover 下换 inline 劫持共享引擎
+        // （全屏标题/进度全错位）。排队到返回时由 syncInlineAfterFullscreen 应用。
+        if presentation != nil {
+            // 全屏呈现中只排队同步，绝不在 cover 下 play 共享引擎
+            // 劫持全屏播放（标题/进度/引擎全错位）；返回时 sync 校验
+            // 会话不一致换 playbackID，由小窗真加载起播。
+            fullscreenSync = (episode, lineName, result)
+            store.recordHistory(item: displayItem, source: source, episodeTitle: episode.title,
+                                episode: episode, lineName: lineName)
+            return
+        }
+        store.recordHistory(item: displayItem, source: source, episodeTitle: episode.title,
+                            episode: episode, lineName: lineName)
         // 先内嵌小窗播放，点全屏再进横屏极简控制（视频同款）。
-        withMMAnimation(MMDesign.Motion.rotation) {
+        // snappy 而非 rotation(0.52)：小窗+其加载浮层尽快可见。
+        withMMAnimation(MMDesign.Motion.snappy) {
             inline = InlinePlayback(episode: episode, lineName: lineName,
                                     result: result, resume: resume)
         }
-        // 顺带预解析下一集，连播/点下一集同样秒开。
-        if let detail,
-           let line = detail.lines.first(where: { $0.name == lineName }),
-           let idx = line.episodes.firstIndex(where: { $0.id == episode.id }),
-           idx + 1 < line.episodes.count {
-            startPreload(line.episodes[idx + 1], lineName: lineName)
+        scheduleNextEpisodePreload(lineName: lineName, episode: episode)
+    }
+
+    /// 小窗当前集首帧是否已出（按其引擎）。
+    private var inlineHasFirstFrame: Bool {
+        guard let inline else { return false }
+        return playerSession.kind(for: inline.result) == .mpv
+            ? playerSession.mpvEngine.hasFirstFrame : sharedEngine.hasFirstFrame
+    }
+
+    /// 预解析下一集等当前集首帧出画后立即启动（此前固定延后 6s，
+    /// 用户在 6s 内切下一集只能现解析）：首帧前不抢 CPU/带宽，
+    /// 首帧一到就预解析，切集大概率命中缓存秒切。
+    /// 历史快路进小窗时详情可能未回，详情回来后补调一次。
+    private func scheduleNextEpisodePreload(lineName: String, episode: PlayEpisode) {
+        guard let detail,
+              let line = detail.lines.first(where: { $0.name == lineName }),
+              let idx = line.episodes.firstIndex(where: { $0.id == episode.id
+                                                         || $0.title == episode.title }),
+              idx + 1 < line.episodes.count else { return }
+        let next = line.episodes[idx + 1]
+        Task {
+            // 等首帧（最多约 30s）：首帧未出绝不预解析下一集，
+            // 此前 10s 超时也启动、与当前集首帧抢带宽把探针
+            // 拖到 25s。慢源宁可切集时现解析，不拖当前播放。
+            for _ in 0..<60 where !inlineHasFirstFrame {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                if Task.isCancelled { return }
+            }
+            guard inlineHasFirstFrame else { return }
+            // 已切到别的集则不预解析过期目标。
+            guard inline?.episode.id == episode.id
+                    || inline?.episode.title == episode.title else { return }
+            startPreload(next, lineName: lineName)
         }
     }
 }
@@ -1063,33 +1721,158 @@ struct DetailView: View {
 /// 详情页小窗：画质徽章、关闭、进度、暂停、全屏。
 /// 共享 `PlayerSession` 双引擎（AVPlayer + mpv 皆可小窗直播，切全屏无缝接管不重载）。
 private struct InlineMiniPlayer: View {
-    let session: PlayerSession
+    @ObservedObject var session: PlayerSession
     @ObservedObject var avEngine: AVPlayerEngine
     @ObservedObject var mpvEngine: MPVPlayerEngine
     let result: PlayResult
+    let episodeTitle: String
+    /// 本次点播的标识：present 每集新建、全屏返回同步沿用。
+    /// 切集时小窗视图被 SwiftUI 复用、onAppear 不重触发，必须靠
+    /// 它变化来重加载——此前只在 onAppear 里 load，选第 2 集后
+    /// inline 已换新集但小窗仍播第 1 集，点什么都没反应（bug 根因）。
+    let playbackID: UUID
+    /// 正在切换到的集名（解析中即时显示，不等结果回来）。
+    let switchingTitle: String?
     let qualityLabel: String
     let resume: Double
     let isHandingOff: Bool
     let onClose: () -> Void
-    let onFullscreen: (Double) -> Void
+    /// (续播位置, 是否横版)——方向由首帧分辨率宽高比决定。
+    let onFullscreen: (Double, Bool) -> Void
     let onProgress: (Double, Double) -> Void
 
     @State private var lastReported: Double = -10
     @State private var techBadges: [String] = []
-    @State private var activeKind: PlayerEngineKind = .avPlayer
+    /// AVPlayerLayer 首帧已上屏（isReadyForDisplay）。
+    @State private var frameReady = false
+    /// 首帧看门狗：此前只有全屏 PlayerView 有 7s 自动切引擎，小窗
+    /// 无兜底——4K MP4 moov 在尾部/源站 Range 慢时 AVPlayerItem
+    /// 可 unknown 几十秒不报错，小窗就无限转圈（真机已等待 30s）。
+    /// 小窗 8s 无首帧自动切另一引擎，再 12s 无首帧明确超时报错。
+    @State private var firstFrameWatchdog: Task<Void, Never>?
+    @State private var didAutoFallback = false
+    @State private var timeoutMessage: String?
+    @State private var fallbackNotice: String?
+    /// 轨道 naturalSize 兜底分辨率（presentationSize 未到时）。
+    @State private var trackVideoSize: CGSize = .zero
+    /// 已启动的 playbackID+URL：onAppear 重入（全屏返回/滚动
+    /// 重挂）守卫，防回跳 resume 点 + 擅自起播暂停内容。
+    @State private var startedKey: String?
 
+    /// 当前实际在播引擎：会话为唯一真相（全屏手动/自动切引擎后
+    /// 与格式推导不一致时以会话为准，此前按格式推导读错引擎状态，
+    /// 画面/进度/暂停键全错位）；会话未加载本结果时才推导待加载引擎。
+    private var activeKind: PlayerEngineKind {
+        session.kind(for: result)
+    }
+    /// 表面是否真正出画：AV 以本层 isReadyForDisplay 为准（引擎
+    /// hasFirstFrame 是状态、层未挂载/被移交时画面仍黑），mpv 以
+    /// PLAYBACK_RESTART + 表面挂载合成的 hasFirstFrame 为准。
+    private var surfaceFrameReady: Bool {
+        // 严格出画（#5）：浮层/看门狗只认表面真出画——AV 本层
+        // isReadyForDisplay、mpv restart+表面合成首帧。bf237dc 把
+        // 引擎状态（av hasFirstFrame / mpv restart）也算出画，表面
+        // 黑屏时浮层被藏、假装在播。信号漏发靠 updateUIView/
+        // refreshSurfaceReady 主动复报兜底，不靠放宽判定。
+        // 放宽只给 canExpand（全屏钮），见下。
+        PlaybackSignals.surfaceFrameReady(
+            kind: activeKind, layerReady: frameReady,
+            engineFirstFrame: mpvEngine.hasFirstFrame)
+    }
+    /// 引擎侧在播证据（只供 canExpand 放宽，不供浮层）。
+    private var engineEvidence: Bool {
+        activeKind == .avPlayer ? avEngine.hasFirstFrame
+            : mpvEngine.hasPlaybackRestarted
+    }
+    private var activeErrorMessage: String? {
+        activeKind == .avPlayer ? avEngine.errorMessage : mpvEngine.errorMessage
+    }
+    private var activeBufferedTime: Double {
+        activeKind == .avPlayer ? avEngine.bufferedTime : mpvEngine.bufferedTime
+    }
     private var isPlaying: Bool { activeKind == .avPlayer ? avEngine.isPlaying : mpvEngine.isPlaying }
+    private var wantsToPlay: Bool { activeKind == .avPlayer ? avEngine.wantsToPlay : mpvEngine.wantsToPlay }
     private var isBuffering: Bool { activeKind == .avPlayer ? avEngine.isBuffering : mpvEngine.isBuffering }
     private var currentTime: Double { activeKind == .avPlayer ? avEngine.currentTime : mpvEngine.currentTime }
     private var duration: Double { activeKind == .avPlayer ? avEngine.duration : mpvEngine.duration }
 
+    private var videoSize: CGSize {
+        if activeKind == .mpv { return mpvEngine.videoSize }
+        return avEngine.videoSize != .zero ? avEngine.videoSize : trackVideoSize
+    }
+
+    /// 放大可用条件：首帧已出且分辨率已知（方向可定，双引擎同）。
+    /// 引擎报错时放行放大：全屏页有切引擎兜底，别把用户困在小窗。
+    private var canExpand: Bool {
+        // 出错时放行全屏（双引擎同）：全屏有重试/切引擎卡，小窗不能把用户困住。
+        if activeErrorMessage != nil { return true }
+        // 出画/在播/时长已知任一成立即启用。此前还要求 videoSize>0：
+        // presentationSize/dwidth 迟到或同值不通知时分辨率恒为 zero，
+        // 已开始播放全屏钮仍禁用（真机 bug）。方向未知时默认横屏，
+        // 全屏页 videoSize 到达后会自动纠正方向。
+        return PlaybackSignals.canExpand(
+            hasError: activeErrorMessage != nil,
+            surfaceReady: surfaceFrameReady,
+            engineEvidence: engineEvidence,
+            isPlaying: isPlaying, duration: duration)
+    }
+    /// 全屏方向：分辨率已知按宽高比，未知默认横屏（影视绝大多数横版，
+    /// 且全屏页分辨率到达后 onChange 会纠正竖版）。
+    private var expandLandscape: Bool {
+        videoSize.width > 0 && videoSize.height > 0
+            ? videoSize.width > videoSize.height : true
+    }
+
     var body: some View {
         ZStack {
             Color.black
-            if activeKind == .avPlayer {
-                InlinePlayerLayer(player: avEngine.player)
+            if isHandingOff {
+                // 移交全屏双引擎都让层：mpv metalView 是单例、AV 同一
+                // AVPlayer 被全屏 AVPlayerViewController 挂载，小窗再
+                // 挂一层会抢表面/黑屏。黑底占位，返回时重挂。
+                Color.black
+            } else if activeKind == .avPlayer {
+                InlinePlayerLayer(player: avEngine.player) { ready in
+                    // 双向重置：层摘除/换 item 变 not-ready 必须清掉，
+                    // 此前只置 true，黑屏仍假报出画、浮层被藏。
+                    frameReady = ready
+                }
             } else {
                 MPVRenderView(engine: mpvEngine)
+            }
+            if let error = timeoutMessage ?? activeErrorMessage {
+                VStack(spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle")
+                        .font(.system(size: 24)).foregroundColor(.white.opacity(0.9))
+                    Text("播放失败").font(.system(size: 15, weight: .semibold))
+                        .foregroundColor(.white)
+                    Text(error).font(.system(size: 12))
+                        .foregroundColor(.white.opacity(0.7))
+                        .lineLimit(2).multilineTextAlignment(.center)
+                        .padding(.horizontal, 24)
+                    Button("重试") {
+                        frameReady = false
+                        timeoutMessage = nil
+                        didAutoFallback = false
+                        fallbackNotice = nil
+                        // 强制真重载：此前重试复用已卡死的 item，点了等于没点。
+                        startPlayback(forceReload: true)
+                    }
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundColor(.black)
+                    .padding(.horizontal, 22).frame(height: 36)
+                    .background(.white, in: Capsule())
+                }
+            } else if let switchingTitle {
+                PlayerLoadingOverlay(title: "正在切换到 \(switchingTitle)…")
+            } else if (isBuffering || !surfaceFrameReady)
+                && activeErrorMessage == nil && wantsToPlay {
+                // 浮层以表面出画为准：引擎 isPlaying 但表面黑屏时
+                // 必须显示加载，不假装在播。
+                PlayerLoadingOverlay(
+                    title: fallbackNotice ?? (surfaceFrameReady ? "正在缓冲…" : "正在加载…"),
+                    speedBytesPerSec: activeKind == .avPlayer ? avEngine.downloadSpeed : 0,
+                    bufferedAhead: max(activeBufferedTime - currentTime, 0))
             }
             VStack {
                 HStack(spacing: 8) {
@@ -1107,6 +1890,11 @@ private struct InlineMiniPlayer: View {
                             .padding(.horizontal, 6).frame(height: 18)
                             .background(.white.opacity(0.18), in: RoundedRectangle(cornerRadius: 5))
                     }
+                    Text(episodeTitle)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(.white.opacity(0.9))
+                        .lineLimit(1)
+                        .shadow(color: .black.opacity(0.6), radius: 4, y: 1)
                     Spacer()
                     Button(action: onClose) {
                         Image(systemName: "xmark")
@@ -1116,23 +1904,26 @@ private struct InlineMiniPlayer: View {
                     .accessibilityLabel("关闭小窗")
                 }
                 Spacer()
-                if isBuffering {
-                    ProgressView().tint(.white)
-                    Spacer()
-                }
                 HStack(spacing: 12) {
                     Button {
-                        if activeKind == .avPlayer {
-                            avEngine.isPlaying ? avEngine.pause() : avEngine.play()
+                        // 缓冲中 isPlaying=false：按播放意图切换，
+                        // 缓冲时点按是暂停；恢复播放重武装看门狗。
+                        if wantsToPlay {
+                            if activeKind == .avPlayer { avEngine.pause() }
+                            else { mpvEngine.pause() }
                         } else {
-                            mpvEngine.isPlaying ? mpvEngine.pause() : mpvEngine.play()
+                            if activeKind == .avPlayer { avEngine.play() }
+                            else { mpvEngine.play() }
+                            if !surfaceFrameReady {
+                                armFirstFrameWatchdog(expectedKind: activeKind)
+                            }
                         }
                     } label: {
-                        Image(systemName: isPlaying ? "pause.fill" : "play.fill")
+                        Image(systemName: wantsToPlay ? "pause.fill" : "play.fill")
                             .font(.system(size: 15, weight: .semibold)).foregroundColor(.white)
                             .frame(width: 34, height: 34).contentShape(Circle())
                     }
-                    .accessibilityLabel(isPlaying ? "暂停" : "播放")
+                    .accessibilityLabel(wantsToPlay ? "暂停" : "播放")
                     Text(PlayerView.formatTime(currentTime))
                         .font(.system(size: 12).monospacedDigit()).foregroundColor(.white)
                     GeometryReader { geo in
@@ -1145,12 +1936,17 @@ private struct InlineMiniPlayer: View {
                     .frame(height: 4)
                     Text(PlayerView.formatTime(duration))
                         .font(.system(size: 12).monospacedDigit()).foregroundColor(.white.opacity(0.85))
-                    Button { onFullscreen(currentTime) } label: {
+                    Button {
+                        onFullscreen(currentTime, expandLandscape)
+                    } label: {
                         Image(systemName: "arrow.up.left.and.arrow.down.right")
                             .font(.system(size: 14, weight: .semibold)).foregroundColor(.white)
                             .frame(width: 34, height: 34).contentShape(Circle())
                     }
-                    .accessibilityLabel("全屏播放")
+                    // 首帧前禁用（变暗）：分辨率未定不猜全屏方向。
+                    .disabled(!canExpand)
+                    .opacity(canExpand ? 1 : 0.3)
+                    .accessibilityLabel(canExpand ? "全屏播放" : "加载中，全屏暂不可用")
                 }
                 .padding(.horizontal, 12).padding(.vertical, 8)
                 .background(LinearGradient(colors: [.clear, .black.opacity(0.65)],
@@ -1162,25 +1958,53 @@ private struct InlineMiniPlayer: View {
         .overlay(RoundedRectangle(cornerRadius: 14).stroke(.white.opacity(0.18), lineWidth: 0.7))
         .shadow(color: .black.opacity(0.5), radius: 24, y: 10)
         .onAppear {
-            let preferred = PlayerEngineSelection.preferredKind(for: result)
-            activeKind = preferred
-            session.activeURL = result.url
-            session.activeKind = preferred
-            if preferred == .avPlayer {
-                mpvEngine.pause()
-                avEngine.load(result: result, startAt: resume)
-                avEngine.play()
-                Task { await loadTechBadges() }
-            } else {
-                avEngine.pause()
-                mpvEngine.load(result: result, startAt: resume)
-                mpvEngine.play()
+            let key = "\(playbackID.uuidString)|\(result.url)"
+            if startedKey == key {
+                // 全屏返回/重挂重入：不 seek 回 resume 点、不擅自
+                // 起播（用户可能已在全屏暂停）；仅在有播放意图且
+                // 未出画时重武装看门狗。
+                if wantsToPlay, !surfaceFrameReady {
+                    armFirstFrameWatchdog(expectedKind: activeKind)
+                }
+                return
+            }
+            let isFirstStart = startedKey == nil
+            startedKey = key
+            if !isFirstStart, session.activeURL == result.url {
+                // 全屏内切集同步回小窗（同 playbackID 换 result）：
+                // 引擎已加载本集，只同步状态，不重载/不回跳/不起播。
+                if wantsToPlay, !surfaceFrameReady {
+                    armFirstFrameWatchdog(expectedKind: activeKind)
+                }
+                return
+            }
+            startPlayback()
+        }
+        .onChange(of: surfaceFrameReady) { ready in
+            if ready {
+                firstFrameWatchdog?.cancel()
+                firstFrameWatchdog = nil
+                fallbackNotice = nil
+                timeoutMessage = nil
             }
         }
+        .onChange(of: activeErrorMessage) { message in
+            // 引擎明确报错也自动切另一引擎一次，不等用户手动重试。
+            guard message != nil, !didAutoFallback, !isHandingOff,
+                  PlayerEngineSelection.isMPVAvailable else { return }
+            autoFallbackToOtherEngine(reason: "引擎报错")
+        }
+        .onChange(of: isHandingOff) { handingOff in
+            // 让层即清出画标志，返回重挂前浮层如实显示加载。
+            if handingOff { frameReady = false }
+        }
         .onDisappear {
-            // 移交全屏时不断流；普通收起小窗才暂停。
-            guard !isHandingOff else { return }
-            session.pauseAll()
+            firstFrameWatchdog?.cancel()
+            firstFrameWatchdog = nil
+            // 不在此 pauseAll：切集换 identity 时旧小窗 onDisappear 与
+            // 新小窗 onAppear 时序不定，pauseAll 可能落在新集起播后把
+            // 新集暂停。暂停归属：关闭钮/离开详情页（DetailView
+            // onDisappear）/切集 beginPlay 均已显式 pauseAll。
         }
         .onChange(of: currentTime) { time in
             if abs(time - lastReported) >= 5 {
@@ -1194,13 +2018,162 @@ private struct InlineMiniPlayer: View {
         duration > 0 ? min(max(currentTime / duration, 0), 1) : 0
     }
 
+    /// 加载并播放当前 result（首次出现与切集共用，双引擎）。
+    /// forceReload 时不复用已卡死的 item/会话（重试与自动切引擎用）。
+    private func startPlayback(forceReload: Bool = false) {
+        let kind = activeKind
+        // 必须在覆写会话记录前判定是否已加载：此前 mpv 分支在覆写后
+        // 再查 session.activeURL/activeKind，恒为真，mpv load 永不执行。
+        let sessionWasLoaded = session.activeURL == result.url
+            && session.activeKind == kind
+        // 先提交会话真相再 load/play：activeKind 立即指向本集引擎，
+        // 加载期间 UI 不读旧引擎状态；全屏接管判定也以此为准。
+        session.activeURL = result.url
+        session.activeKind = kind
+        if kind == .avPlayer {
+            mpvEngine.pause()
+            if !forceReload, avEngine.loadedURL == result.url,
+               avEngine.player.currentItem != nil,
+               avEngine.errorMessage == nil {
+                // 同集重开/预缓冲命中：复用已缓冲 item，不重加载。
+                // 已出错的 item 不复用（重试必须真重载，不能对着坏 item play）。
+                if abs(avEngine.currentTime - resume) > 3 { avEngine.seek(to: resume) }
+            } else {
+                frameReady = false
+                techBadges = []
+                trackVideoSize = .zero
+                avEngine.load(result: result, startAt: resume)
+                AppLogger.shared.log("DETAIL", "小窗切集加载 \(episodeTitle) -> \(result.url)")
+            }
+            avEngine.play()
+            // 技术徽章延后到首帧后：loadTracks 会触发额外资源加载，
+            // 与首帧抢带宽；徽章不急。切集后旧徽章已清，重新取。
+            let targetURL = result.url
+            Task {
+                for _ in 0..<40 where !avEngine.hasFirstFrame && avEngine.duration == 0 {
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                }
+                guard avEngine.loadedURL == targetURL else { return }
+                await loadTechBadges()
+            }
+        } else {
+            avEngine.pause()
+            techBadges = []
+            // 先置播放意图再 load：mpv load 按 wantsToPlay 落 pause
+            // 属性，load 后才 play 会先以暂停态打开文件。
+            mpvEngine.play()
+            if !forceReload, sessionWasLoaded,
+               mpvEngine.errorMessage == nil {
+                // 同集重开：mpv 已加载该直链，复用不断流。
+                if abs(mpvEngine.currentTime - resume) > 3 { mpvEngine.seek(to: resume) }
+            } else {
+                mpvEngine.load(result: result, startAt: resume)
+                AppLogger.shared.log("DETAIL", "小窗切集加载(mpv) \(episodeTitle) -> \(result.url)")
+            }
+            mpvEngine.play()
+        }
+        armFirstFrameWatchdog(expectedKind: kind)
+    }
+
+    /// 首帧看门狗：8s 无首帧自动切另一引擎（AV 卡 moov/Range 时
+    /// mpv 的 demuxer+seekable cache 通常能出画）；切后 12s 仍无
+    /// 首帧则明确超时报错并提示换线路，不再无限转圈。
+    private func armFirstFrameWatchdog(expectedKind: PlayerEngineKind) {
+        firstFrameWatchdog?.cancel()
+        guard !surfaceFrameReady, timeoutMessage == nil else { return }
+        let expectedID = playbackID
+        let expectedURL = result.url
+        // 预缓冲已耗时计入：详情页预缓冲若已卡住，点播后不该再陪等
+        // 一轮。此前固定 8s 才切引擎，AV 卡 moov/Range 的源（如 4K
+        // MP4）每次都要等满 8s+mpv 加载，完全没有秒播体验。
+        // 新策略轮询判定：无任何进展（时长未知且无缓冲）满 3s 立即
+        // 切另一引擎；有进展则给到 8s；切后 12s 仍无首帧超时报错。
+        // 只有毫无进展时才计预缓冲耗时；健康预缓冲（时长/缓冲已知）
+        // 在详情页停留再久，点播也从零计时，绝不误切引擎。
+        let stalledAtArm = duration == 0
+            && activeBufferedTime <= currentTime + 0.5
+        let alreadyWaited = stalledAtArm
+            ? (expectedKind == .avPlayer
+                ? avEngine.secondsSinceLoad : mpvEngine.secondsSinceLoad)
+            : 0
+        firstFrameWatchdog = Task { @MainActor in
+            var waited = alreadyWaited
+            while true {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                guard !Task.isCancelled, playbackID == expectedID,
+                      result.url == expectedURL, activeKind == expectedKind,
+                      !surfaceFrameReady, timeoutMessage == nil else { return }
+                // 全屏接管期不计时（全屏看门狗负责），返回小窗不误切。
+                if isHandingOff { continue }
+                // 用户主动暂停不计时、不擅自切引擎/报错；恢复后
+                // 继续累计（此前 return 杀掉看门狗，恢复后无兜底）。
+                let wants = expectedKind == .avPlayer
+                    ? avEngine.wantsToPlay : mpvEngine.wantsToPlay
+                guard wants else { continue }
+                waited += 0.5
+                let noProgress = duration == 0
+                    && activeBufferedTime <= currentTime + 0.5
+                if !didAutoFallback, PlayerEngineSelection.isMPVAvailable,
+                   activeErrorMessage == nil {
+                    // 不对称预算：AV 卡住切 mpv 有益（3s 无进展即切）；
+                    // mpv 切 AV 有害——同源实测 mpv 探针约 10s 出画、
+                    // AV asset playable 高达 105s（moov/Range 慢源），
+                    // 8s 把 mpv 切走等于把快引擎换成慢引擎。mpv 探针
+                    // 实测 12-25s（源限流时更久），给满 20s 仍无
+                    // 首帧才切 AV 兜底。
+                    let budget = PlaybackSignals.firstFrameBudget(
+                        kind: expectedKind, noProgress: noProgress,
+                        downloadSpeed: expectedKind == .avPlayer
+                            ? avEngine.downloadSpeed : 0)
+                    if waited >= budget {
+                        autoFallbackToOtherEngine(
+                            reason: noProgress ? "3s 无进展" : "8s 无首帧")
+                        return
+                    }
+                } else if activeErrorMessage == nil,
+                          // 第二引擎预算须盖过探针实测（mpv 25s /
+                          // AV asset 21s）：此前 15s 超时 pauseAll，
+                          // 首帧 25s 到时已被误杀停播（复验收实测）。
+                          waited >= (expectedKind == .mpv ? 30 : 25) {
+                    timeoutMessage = "加载超时：源站响应过慢或不支持断点续传（4K MP4 常见），请换一条线路或稍后重试。"
+                    session.pauseAll()
+                    AppLogger.shared.log("DETAIL", "小窗首帧超时报错 \(episodeTitle) engine=\(expectedKind.displayName)")
+                    return
+                }
+            }
+        }
+    }
+
+    private func autoFallbackToOtherEngine(reason: String) {
+        if reason == "引擎报错" { EngineFailureMemory.recordFailure(kind: activeKind, result: result) }
+        let other: PlayerEngineKind = activeKind == .avPlayer ? .mpv : .avPlayer
+        didAutoFallback = true
+        fallbackNotice = "加载缓慢，已自动切换 \(other.displayName)…"
+        frameReady = false
+        techBadges = []
+        session.activeURL = result.url
+        session.activeKind = other
+        AppLogger.shared.log("DETAIL", "小窗\(reason)，自动切换引擎 -> \(other.displayName) \(episodeTitle)")
+        startPlayback(forceReload: true)
+    }
+
     /// 小窗技术徽章：帧率 + 音频编码（AVAsset 轨道信息，取不到不显示）。
     private func loadTechBadges() async {
         guard let asset = avEngine.player.currentItem?.asset else { return }
         var badges: [String] = []
-        if let video = try? await asset.loadTracks(withMediaType: .video).first,
-           let rate = try? await video.load(.nominalFrameRate), rate > 0 {
-            badges.append("\(Int(rate.rounded()))fps")
+        if let video = try? await asset.loadTracks(withMediaType: .video).first {
+            if let rate = try? await video.load(.nominalFrameRate), rate > 0 {
+                badges.append("\(Int(rate.rounded()))fps")
+            }
+            // 分辨率兜底：naturalSize 套 preferredTransform 得显示尺寸
+            // （竖拍视频靠变换转正，宽高以显示为准定方向）。
+            if let natural = try? await video.load(.naturalSize),
+               let transform = try? await video.load(.preferredTransform) {
+                let display = natural.applying(transform)
+                let size = CGSize(width: abs(display.width),
+                                  height: abs(display.height))
+                if size.width > 0, size.height > 0 { trackVideoSize = size }
+            }
         }
         if let audio = try? await asset.loadTracks(withMediaType: .audio).first,
            let descriptions = try? await audio.load(.formatDescriptions),
@@ -1221,15 +2194,39 @@ private struct InlineMiniPlayer: View {
 
 private struct InlinePlayerLayer: UIViewRepresentable {
     let player: AVPlayer
+    /// 首帧上屏回调（AVPlayerLayer.isReadyForDisplay）。
+    var onFrameReady: ((Bool) -> Void)? = nil
+
+    func makeCoordinator() -> Coordinator { Coordinator(onFrameReady: onFrameReady) }
+
     func makeUIView(context: Context) -> PlayerLayerView {
         let view = PlayerLayerView()
         view.playerLayer.player = player
         view.playerLayer.videoGravity = .resizeAspectFill
         view.backgroundColor = .black
+        context.coordinator.observe(view.playerLayer)
         return view
     }
     func updateUIView(_ view: PlayerLayerView, context: Context) {
+        context.coordinator.onFrameReady = onFrameReady
         if view.playerLayer.player !== player { view.playerLayer.player = player }
+        // 每次更新主动同步一次出画状态：KVO 回调若在闭包更新前漏发，
+        // frameReady 会恒 false、已在播全屏钮仍禁用，靠这里兜底纠正。
+        let ready = view.playerLayer.isReadyForDisplay
+        DispatchQueue.main.async { context.coordinator.onFrameReady?(ready) }
+    }
+
+    final class Coordinator {
+        var onFrameReady: ((Bool) -> Void)?
+        private var observation: NSKeyValueObservation?
+        init(onFrameReady: ((Bool) -> Void)?) { self.onFrameReady = onFrameReady }
+        func observe(_ layer: AVPlayerLayer) {
+            observation = layer.observe(\.isReadyForDisplay,
+                                        options: [.initial, .new]) { [weak self] layer, _ in
+                let ready = layer.isReadyForDisplay
+                DispatchQueue.main.async { self?.onFrameReady?(ready) }
+            }
+        }
     }
     final class PlayerLayerView: UIView {
         override class var layerClass: AnyClass { AVPlayerLayer.self }

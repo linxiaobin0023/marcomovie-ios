@@ -2,15 +2,21 @@ import SwiftUI
 
 /// 收藏页：收藏与观看历史两个分段，支持滑动删除；点条目进详情（源已删则仅展示）。
 struct FavoritesView: View {
+    var initialSegment = 0 // 截图验证直达历史分段用
     @EnvironmentObject private var store: AppStore
-    @State private var segment = 0 // 0 收藏 / 1 历史
+    @State private var segment: Int
+    @State private var showClearHistoryConfirm = false
+    init(initialSegment: Int = 0) {
+        self.initialSegment = initialSegment
+        _segment = State(initialValue: initialSegment)
+    }
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                MMRootHeader(title: "收藏") {
+                MMRootHeader(title: segment == 0 ? "收藏" : "历史") {
                     if segment == 1 && !store.history.isEmpty {
-                        Button("清空") { store.clearHistory() }
+                        Button("清空") { showClearHistoryConfirm = true }
                             .font(.system(size: 14, weight: .medium))
                             .foregroundColor(MMDesign.danger)
                     }
@@ -33,6 +39,16 @@ struct FavoritesView: View {
             }
             .navigationBarHidden(true)
             .mmPageBackground()
+            .confirmationDialog("清空全部观看历史？",
+                                isPresented: $showClearHistoryConfirm,
+                                titleVisibility: .visible) {
+                Button("清空历史", role: .destructive) {
+                    store.clearHistory()
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("共 \(store.history.count) 条，清空后无法恢复（收藏不受影响）。")
+            }
         }
     }
 

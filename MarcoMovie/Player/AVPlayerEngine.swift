@@ -52,11 +52,28 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
     @Published private(set) var rate: Float = 1.0
     @Published private(set) var bufferedTime: Double = 0
     @Published private(set) var tracks: [PlayerTrack] = []
+    /// 影片分辨率（presentationSize，已含旋转变换）；未知为 .zero。
+    /// 全屏方向按宽高比决定：宽>高横屏，否则竖屏。
+    @Published private(set) var videoSize: CGSize = .zero
+    /// 首帧是否已出画（timeControlStatus 首次 playing）。
+    /// 小窗放大按钮首帧前禁用，避免无分辨率时猜方向。
+    @Published private(set) var hasFirstFrame = false
+    /// 当前已加载的直链（小窗→全屏共享引擎时据此免重加载/重缓冲）。
+    private(set) var loadedURL: String?
+    /// 本次 load 已耗时（秒）：预缓冲 item 进小窗前已卡很久时，
+    /// 上层看门狗据此缩短等待，不再从零计 8s。
+    var secondsSinceLoad: TimeInterval {
+        loadStartedAt.map { Date().timeIntervalSince($0) } ?? 0
+    }
+    /// 下载速度（字节/秒，accessLog 累计字节差分平滑）；未知为 0。
+    @Published private(set) var downloadSpeed: Double = 0
+    private var lastBytesTransferred: Int64 = 0
+    private var lastBytesAt: Date?
 
     // MARK: - 秒播 / seek 参数
 
     /// 首帧前向缓冲目标（秒）：小缓冲抢首帧，首帧后恢复系统默认。
-    private static let initialForwardBuffer: TimeInterval = 2
+    private static let initialForwardBuffer: TimeInterval = 1
     /// seek 落点后前向缓冲目标（秒）：比首帧更激进，落点即播。
     private static let seekForwardBuffer: TimeInterval = 1
     /// HLS 首帧码率封顶（bps）：先低码率出画，首帧后放开。
@@ -70,9 +87,13 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
     private var playerObservation: NSKeyValueObservation?
     private var itemObservations: [NSKeyValueObservation] = []
     private var endObserver: NSObjectProtocol?
-    private var wantsToPlay = false
+    private var stallObserver: NSObjectProtocol?
+    private var failedToEndObserver: NSObjectProtocol?
+    private(set) var wantsToPlay = false
     /// 续播点：item ready 后 seek 一次（load 时直接 seek 会被重置）。
     private var pendingStartAt: Double = 0
+    private var lastResult: PlayResult?
+    private var permissionRetryCount = 0
 
     // MARK: - 计时 / 代际（防旧 item 回调串扰新 load）
 
@@ -142,6 +163,23 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
             } else {
                 self.currentTime = seconds
             }
+            if let event = self.player.currentItem?.accessLog()?.events.last {
+                let bytes = event.numberOfBytesTransferred
+                let now = Date()
+                if let lastAt = self.lastBytesAt, bytes >= self.lastBytesTransferred {
+                    let dt = now.timeIntervalSince(lastAt)
+                    if dt > 0.2 {
+                        let instant = Double(bytes - self.lastBytesTransferred) / dt
+                        self.downloadSpeed = self.downloadSpeed == 0
+                            ? instant : self.downloadSpeed * 0.6 + instant * 0.4
+                        self.lastBytesTransferred = bytes
+                        self.lastBytesAt = now
+                    }
+                } else {
+                    self.lastBytesTransferred = bytes
+                    self.lastBytesAt = now
+                }
+            }
             if let itemDuration = self.player.currentItem?.duration.seconds, itemDuration.isFinite {
                 self.duration = itemDuration
             }
@@ -167,6 +205,12 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
         itemObservations.forEach { $0.invalidate() }
         if let endObserver {
             NotificationCenter.default.removeObserver(endObserver)
+        }
+        if let stallObserver {
+            NotificationCenter.default.removeObserver(stallObserver)
+        }
+        if let failedToEndObserver {
+            NotificationCenter.default.removeObserver(failedToEndObserver)
         }
         seekWatchdog?.cancel()
         bufferRestoreWork?.cancel()
@@ -221,6 +265,8 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
 
     /// 加载并从续播点开始（startAt<=0 等同普通 load）。
     func load(result: PlayResult, startAt: Double) {
+        if lastResult?.url != result.url { permissionRetryCount = 0 }
+        lastResult = result
         PlayerAudioSession.activateIfNeeded()
         // 新 load 使旧 seek/计时回调全部失效。
         loadGeneration += 1
@@ -241,9 +287,18 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
         duration = 0
         bufferedTime = 0
         tracks = []
+        videoSize = .zero
+        hasFirstFrame = false
+        downloadSpeed = 0
+        lastBytesTransferred = 0
+        lastBytesAt = nil
         isPlaying = false
         guard let url = URL(string: result.url),
               ["http", "https", "file"].contains(url.scheme ?? "") else {
+            // 非法地址也要停旧 item，否则错误卡下旧集继续出声。
+            player.pause()
+            player.replaceCurrentItem(with: nil)
+            loadedURL = nil
             let message = "播放地址不合法：\(result.url)"
             errorMessage = message
             isBuffering = false
@@ -253,6 +308,7 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
         }
         isBuffering = true
         state = .loading
+        loadedURL = result.url
 
         let asset = Self.cachedAsset(for: result, url: url)
 
@@ -421,6 +477,9 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
             if wantsToPlay {
                 // 缓冲不足也先播：automaticallyWaits=false + playImmediately。
                 player.playImmediately(atRate: rate)
+            } else {
+                // 暂停预缓冲 seek 到续播点后 preroll 攒首帧。
+                player.preroll(atRate: rate) { _ in }
             }
         } else {
             // 被取消/超时且无后续目标：释放抑制，按实际位置同步。
@@ -432,6 +491,13 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
             let actual = player.currentTime().seconds
             currentTime = actual.isFinite ? max(actual, 0) : active.target
             scheduleBufferRestore()
+            // seek 超时（续播点 Range 拉取卡住）此前只释放抑制不
+            // 起播：wantsToPlay 却永久暂停+转圈。超时后强制起播，
+            // 有多少数据播多少，首帧看门狗再兜底切引擎。
+            if wantsToPlay {
+                isBuffering = !hasFirstFrame
+                player.playImmediately(atRate: rate)
+            }
         }
     }
 
@@ -542,11 +608,24 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
                             )
                         }
                         self.refreshTracks()
+                        self.checkVideoTrack(item: item)
                         if self.state == .loading {
                             self.state = .ready
                         }
+                        if self.wantsToPlay,
+                           self.player.timeControlStatus == .playing {
+                            self.isBuffering = false
+                            self.markFirstFrame()
+                        }
                         if item.duration.seconds.isFinite {
                             self.duration = item.duration.seconds
+                        }
+                        // 主动同步分辨率：presentationSize KVO 迟到/
+                        // 漏发时 videoSize 恒 zero，全屏方向无从判定。
+                        let size = item.presentationSize
+                        if size.width > 0, size.height > 0,
+                           self.videoSize != size {
+                            self.videoSize = size
                         }
                         if self.pendingStartAt > 0 {
                             let target = self.pendingStartAt
@@ -571,10 +650,22 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
                             if self.wantsToPlay {
                                 // ready 即抢播，不等缓冲攒够。
                                 self.player.playImmediately(atRate: self.rate)
+                            } else {
+                                // 暂停预缓冲（详情页预解析装载）：preroll
+                                // 攒首帧，点播 play() 直接出画。
+                                self.player.preroll(atRate: self.rate) { _ in }
                             }
                         }
                     case .failed:
                         let message = errorText ?? "播放失败"
+                        if message.lowercased().contains("permission"),
+                           self.permissionRetryCount < 2, let result = self.lastResult {
+                            self.permissionRetryCount += 1
+                            AppLogger.shared.log("PLAYER", "permission 失败，原地重载重试 \(self.permissionRetryCount)/2")
+                            self.load(result: result, startAt: self.currentTime)
+                            if self.wantsToPlay { self.play() }
+                            return
+                        }
                         self.errorMessage = message
                         self.state = .failed(message)
                         self.isBuffering = false
@@ -602,11 +693,27 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
                     }
                 }
             },
+            item.observe(\.presentationSize, options: [.initial, .new]) { [weak self] item, _ in
+                let size = item.presentationSize
+                DispatchQueue.main.async {
+                    guard let self, self.player.currentItem === item,
+                          size.width > 0, size.height > 0 else { return }
+                    if self.videoSize != size {
+                        self.videoSize = size
+                        AppLogger.shared.log(
+                            "PLAYER",
+                            "分辨率 \(Int(size.width))x\(Int(size.height)) "
+                                + (size.width > size.height ? "横版→横屏" : "竖版→竖屏"))
+                    }
+                }
+            },
             item.observe(\.isPlaybackLikelyToKeepUp, options: [.new]) { [weak self] item, _ in
                 let keepUp = item.isPlaybackLikelyToKeepUp
                 DispatchQueue.main.async {
                     guard let self, self.player.currentItem === item, keepUp else { return }
-                    self.isBuffering = false
+                    // 首帧前不清除加载态：likelyToKeepUp 可先于出画到达，
+                    // 提前清除会让加载转圈消失、黑屏无状态（用户反馈）。
+                    if self.hasFirstFrame { self.isBuffering = false }
                     if self.firstFrameLogged {
                         // 缓冲已健康，提前恢复系统默认前向缓冲。
                         item.preferredForwardBufferDuration = 0
@@ -617,6 +724,52 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
 
         if let endObserver {
             NotificationCenter.default.removeObserver(endObserver)
+        }
+        if let stallObserver {
+            NotificationCenter.default.removeObserver(stallObserver)
+        }
+        if let failedToEndObserver {
+            NotificationCenter.default.removeObserver(failedToEndObserver)
+        }
+        // 卡顿/中途失败此前无监听：item 只会 unknown/bufferEmpty
+        // 挂着不报错，UI 无限转圈。记录并置缓冲态，超时由上层
+        // 首帧看门狗切引擎；中途失败直接报 errorMessage 触发兜底。
+        stallObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemPlaybackStalled,
+            object: item,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self, self.player.currentItem === item else { return }
+            if self.wantsToPlay { self.isBuffering = true }
+            AppLogger.shared.log(
+                "PLAYER",
+                "播放卡顿(stall) load后=\(self.elapsedMs(since: self.loadStartedAt))ms hasFirstFrame=\(self.hasFirstFrame)")
+        }
+        failedToEndObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemFailedToPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { [weak self] note in
+            guard let self, self.player.currentItem === item else { return }
+            let message = (note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error)?
+                .localizedDescription ?? "播放中断"
+            // 分片 403/permission 多为源站临时鉴权抖动（真机日志
+            // seek 后 permission 随即首帧、stall 后 permission 切
+            // mpv 又 TLS 全灭）。同引擎原地重载重试 2 次，不切引擎。
+            if message.lowercased().contains("permission"),
+               self.permissionRetryCount < 2, let result = self.lastResult {
+                self.permissionRetryCount += 1
+                let at = self.currentTime
+                AppLogger.shared.log("PLAYER", "permission 中断，原地重载重试 \(self.permissionRetryCount)/2 at=\(Int(at))s")
+                self.load(result: result, startAt: at)
+                if self.wantsToPlay { self.play() }
+                return
+            }
+            self.errorMessage = message
+            self.state = .failed(message)
+            self.isBuffering = false
+            self.isPlaying = false
+            AppLogger.shared.log("PLAYER", "播放中断失败：\(message)")
         }
         endObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemDidPlayToEndTime,
@@ -632,25 +785,70 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
         }
     }
 
+    /// 视频轨核查：ready 后查视频轨与编码。PNG 伪装 TS 等分片
+    /// AV 可能只解音频（有声无画）；无视频轨或 6s 后仍无
+    /// presentationSize 则报错，触发上层切 mpv，不假装在播。
+    private func checkVideoTrack(item: AVPlayerItem) {
+        let generation = loadGeneration
+        Task { @MainActor [weak self] in
+            let tracks = (try? await item.asset.loadTracks(withMediaType: .video)) ?? []
+            guard let self, self.loadGeneration == generation,
+                  self.player.currentItem === item else { return }
+            var codec = "none"
+            if let t = tracks.first,
+               let descs = try? await t.load(.formatDescriptions),
+               let d = descs.first {
+                let sub = CMFormatDescriptionGetMediaSubType(d)
+                codec = String(bytes: [UInt8((sub >> 24) & 0xff), UInt8((sub >> 16) & 0xff),
+                                       UInt8((sub >> 8) & 0xff), UInt8(sub & 0xff)],
+                               encoding: .ascii) ?? "?"
+            }
+            AppLogger.shared.log("PLAYER", "AV 视频轨 count=\(tracks.count) codec=\(codec) size=\(Int(item.presentationSize.width))x\(Int(item.presentationSize.height))")
+            // HLS asset 视频轨常为空（分片内嵌），count=0 不判死；
+            // 有声无画以 presentationSize/表面出画为准（见下+看门狗）。
+            try? await Task.sleep(nanoseconds: 6_000_000_000)
+            guard self.loadGeneration == generation,
+                  self.player.currentItem === item, self.wantsToPlay,
+                  self.errorMessage == nil else { return }
+            if item.presentationSize.width == 0 {
+                AppLogger.shared.log("PLAYER", "AV 6s 无画面尺寸（疑有声无画 codec=\(codec)），报错切引擎")
+                self.errorMessage = "无画面（仅音频），切换引擎"
+                self.state = .failed(self.errorMessage!)
+            }
+        }
+    }
+
+    /// 首帧标记（item ready 且在播时调用一次）。
+    private func markFirstFrame() {
+        guard !firstFrameLogged, loadStartedAt != nil else { return }
+        firstFrameLogged = true
+        hasFirstFrame = true
+        AppLogger.shared.log(
+            "PLAYER",
+            "首帧 load→首帧=\(elapsedMs(since: loadStartedAt))ms "
+                + "play→首帧=\(elapsedMs(since: firstPlayRequestedAt))ms"
+        )
+        if peakBitRateCapped {
+            peakBitRateCapped = false
+            player.currentItem?.preferredPeakBitRate = 0
+        }
+        scheduleBufferRestore()
+    }
+
     private func apply(timeControlStatus status: AVPlayer.TimeControlStatus) {
         switch status {
         case .playing:
             isPlaying = true
-            isBuffering = false
             state = .playing
-            if !firstFrameLogged, loadStartedAt != nil {
-                firstFrameLogged = true
-                AppLogger.shared.log(
-                    "PLAYER",
-                    "首帧(playing) load→首帧=\(elapsedMs(since: loadStartedAt))ms "
-                        + "play→首帧=\(elapsedMs(since: firstPlayRequestedAt))ms"
-                )
-                if peakBitRateCapped {
-                    // 首帧已出画：放开码率封顶，ABR 自动升档。
-                    peakBitRateCapped = false
-                    player.currentItem?.preferredPeakBitRate = 0
-                }
-                scheduleBufferRestore()
+            // playImmediately 后 timeControlStatus 可在 item 未
+            // ready 时先报 playing（pos/duration/分辨率全零、黑屏
+            // 无加载浮层，复验收实测）。首帧必须以 item ready
+            // 为准，未 ready 保持缓冲态让浮层如实显示。
+            if player.currentItem?.status == .readyToPlay {
+                isBuffering = false
+                markFirstFrame()
+            } else {
+                isBuffering = wantsToPlay
             }
         case .waitingToPlayAtSpecifiedRate:
             isPlaying = false
@@ -660,7 +858,8 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
             }
         case .paused:
             isPlaying = false
-            isBuffering = false
+            // 加载中 wantsToPlay 时 paused 回调不清除加载态（竞态黑屏无转圈）。
+            if !(wantsToPlay && !hasFirstFrame) { isBuffering = false }
             if state == .playing || state == .buffering {
                 state = .paused
             }

@@ -129,6 +129,30 @@ final class ModelTests: XCTestCase {
         XCTAssertEqual(decoded.durationSeconds, 2700)
     }
 
+    func testHistoryRecordStoredEpisodeAndLegacyDecode() throws {
+        let ep = PlayEpisode(id: "ep3", title: "第3集",
+                             urlHint: "https://example.com/ep3", flag: "线路一")
+        let record = HistoryRecord(sourceId: UUID(), sourceName: "示例源",
+                                   item: MediaItem(id: "9", title: "历史影片"),
+                                   episodeTitle: "第3集", episode: ep,
+                                   lineName: "线路一",
+                                   positionSeconds: 600, durationSeconds: 2700)
+        let decoded = try roundTrip(record)
+        XCTAssertEqual(decoded.storedEpisode, ep)
+        XCTAssertEqual(decoded.lineName, "线路一")
+        // 旧存档无集字段：解码成功且 storedEpisode 为 nil（走旧路径）。
+        let legacyJSON = """
+        {"id":"\(UUID().uuidString)","sourceId":"\(UUID().uuidString)",
+         "sourceName":"旧源","item":{"id":"9","title":"历史影片"},
+         "episodeTitle":"第3集","positionSeconds":600,
+         "durationSeconds":2700,"updatedAt":0}
+        """
+        let legacy = try JSONDecoder().decode(HistoryRecord.self,
+                                              from: Data(legacyJSON.utf8))
+        XCTAssertNil(legacy.storedEpisode)
+        XCTAssertEqual(legacy.episodeTitle, "第3集")
+    }
+
     func testAppearanceModeDefaultRoundTripAndLegacy() throws {
         XCTAssertEqual(AppSettings().appearanceMode, "system")
         var settings = AppSettings()

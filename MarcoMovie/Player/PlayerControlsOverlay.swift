@@ -18,6 +18,9 @@ import UIKit
 struct PlayerControlsOverlay: View {
     let title: String
     let isPlaying: Bool
+    /// 播放意图：缓冲中 isPlaying=false 但 wantsToPlay=true，
+    /// 播放/暂停图标与点按语义按意图（缓冲时点按=暂停）。
+    var wantsToPlay: Bool = false
     let currentTime: Double
     let duration: Double
     let rate: Float
@@ -65,12 +68,22 @@ struct PlayerControlsOverlay: View {
     /// 进度条与时间标签统一显示值：拖动预览 > 待落点目标 > 引擎时间。
     private var displayTime: Double { scrubTarget ?? pendingSeekTarget ?? currentTime }
     @State private var hideTask: DispatchWorkItem?
+    /// 最新在播状态镜像：scheduleHide 的 DispatchWorkItem 闭包
+    /// 捕获的是调度时刻的 struct 快照，let isPlaying 不会更新；
+    /// @State 存储是引用语义，闭包读它拿到的是最新值。
+    @State private var latestIsPlaying = false
     @State private var longPressBoosting = false
     @State private var rateBeforeBoost: Float = 1.0
     @State private var showMorePanel = false
     @State private var dragStart: (location: CGPoint, time: Double, brightness: CGFloat, volume: Float)?
 
     private static let rateOptions: [Float] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0]
+
+    /// mpv 引擎无系统 PiP/AirPlay（点按无反应是假入口）：入口置灰禁用，
+    /// 切换到 AVPlayer 后恢复可用。DLNA 投屏不受影响。
+    private var supportsPiPAndAirPlay: Bool {
+        engineName.lowercased() != "mpv"
+    }
 
     var body: some View {
         GeometryReader { geo in
@@ -125,11 +138,19 @@ struct PlayerControlsOverlay: View {
         .mmAnimation(MMDesign.Motion.drawer, value: showMorePanel)
         .mmAnimation(MMDesign.Motion.spring, value: controlsVisible)
         .mmAnimation(MMDesign.Motion.spring, value: locked)
-        .onAppear { scheduleHide() }
+        .onAppear { latestIsPlaying = isPlaying; scheduleHide() }
         .onChange(of: currentTime) { _ in releasePendingSeekIfLanded() }
         // 切集/出错时旧目标作废，避免新集进度被钉在旧目标上
         .onChange(of: title) { _ in clearPendingSeek() }
         .onChange(of: hasError) { _ in clearPendingSeek() }
+        // scheduleHide 闭包捕获调度时刻的 isPlaying：起播后须重新调度，
+        // 否则直达全屏控制层永不自动隐藏。
+        .onChange(of: isPlaying) { playing in
+            latestIsPlaying = playing
+            if playing && controlsVisible { scheduleHide() }
+            // 暂停后取消待隐藏：控制层在暂停态常显。
+            if !playing { hideTask?.cancel(); hideTask = nil }
+        }
     }
 
     // MARK: - 控制层
@@ -161,9 +182,19 @@ struct PlayerControlsOverlay: View {
                     .font(.system(size: 11, weight: .bold)).foregroundColor(.white.opacity(0.9))
                     .padding(.horizontal, 8).frame(height: 24)
                     .mmPlayerGlass(radius: 12) }
-                PlayerAirPlayPicker()
-                    .frame(width: 38, height: 38)
-                    .mmPlayerGlass(radius: 19)
+                if supportsPiPAndAirPlay {
+                    PlayerAirPlayPicker()
+                        .frame(width: 38, height: 38)
+                        .mmPlayerGlass(radius: 19)
+                } else {
+                    Image(systemName: "airplayvideo")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundColor(.white.opacity(0.35))
+                        .frame(width: 38, height: 38)
+                        .mmPlayerGlass(radius: 19)
+                        .allowsHitTesting(false)
+                        .accessibilityLabel("AirPlay（mpv 不支持，切换 AVPlayer 后可用）")
+                }
 
                 moreMenu
 
@@ -179,7 +210,7 @@ struct PlayerControlsOverlay: View {
             Spacer()
 
             // 中央播放/暂停（暂停时常显）
-            if !isPlaying && !hasError {
+            if !wantsToPlay && !hasError {
                 Button(action: { onTogglePlay(); poke() }) {
                     Image(systemName: "play.fill")
                         .font(.system(size: 26))
@@ -207,12 +238,12 @@ struct PlayerControlsOverlay: View {
                 .frame(height: 28)
                 HStack(spacing: isLandscape ? 8 : 2) {
                     Button(action: { onTogglePlay(); poke() }) {
-                        Image(systemName: isPlaying ? "pause.fill" : "play.fill")
+                        Image(systemName: wantsToPlay ? "pause.fill" : "play.fill")
                             .font(.system(size: 18)).foregroundColor(.black)
                             .frame(width: 44, height: 44)
                             .background(.white).clipShape(Circle())
                     }
-                    .accessibilityLabel(isPlaying ? "暂停" : "播放")
+                    .accessibilityLabel(wantsToPlay ? "暂停" : "播放")
                     if hasNext { panelButton("forward.end.fill", "下一集") { onNext?(); poke() } }
                     if isLandscape {
                         if onToggleDanmaku != nil {
@@ -333,7 +364,12 @@ struct PlayerControlsOverlay: View {
                         panelSection("画面与播放") {
                             panelRow("play.rectangle", "播放引擎", value: engineName) { onSwitchEngine() }
                             panelRow("aspectratio", "画面比例", value: aspectLabel) { onCycleAspect?() }
-                            panelRow("pip.enter", "画中画") { onPictureInPicture?() }
+                            if supportsPiPAndAirPlay {
+                                panelRow("pip.enter", "画中画") { onPictureInPicture?() }
+                            } else {
+                                panelRow("pip.enter", "画中画", value: "mpv 不支持",
+                                         enabled: false) {}
+                            }
                             panelRow("tv", "DLNA 投屏") { onCast?() }
                             panelRow("camera", "截图") { onScreenshot?() }
                         }
@@ -389,6 +425,7 @@ struct PlayerControlsOverlay: View {
     }
 
     private func panelRow(_ icon: String, _ title: String, value: String? = nil,
+                          enabled: Bool = true,
                           action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 12) {
@@ -403,9 +440,10 @@ struct PlayerControlsOverlay: View {
                 Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold))
                     .foregroundColor(.white.opacity(0.35))
             }
-            .foregroundColor(.white)
+            .foregroundColor(.white.opacity(enabled ? 1 : 0.35))
             .frame(height: 42).contentShape(Rectangle())
         }
+        .disabled(!enabled)
     }
 
     private func cycleRate() {
@@ -506,9 +544,9 @@ struct PlayerControlsOverlay: View {
                 } else if x > size.width * 0.65 {
                     seekBy(10)
                 } else {
+                    showHUD(icon: wantsToPlay ? "pause.fill" : "play.fill",
+                            text: wantsToPlay ? "暂停" : "播放")
                     onTogglePlay()
-                    showHUD(icon: isPlaying ? "pause.fill" : "play.fill",
-                            text: isPlaying ? "暂停" : "播放")
                 }
                 poke()
             }
@@ -660,7 +698,7 @@ struct PlayerControlsOverlay: View {
     private func scheduleHide() {
         hideTask?.cancel()
         let task = DispatchWorkItem {
-            if isPlaying && !locked && !showMorePanel && scrubTarget == nil && pendingSeekTarget == nil {
+            if latestIsPlaying && !locked && !showMorePanel && scrubTarget == nil && pendingSeekTarget == nil {
                 withMMAnimation(MMDesign.Motion.fade) { controlsVisible = false }
             }
         }

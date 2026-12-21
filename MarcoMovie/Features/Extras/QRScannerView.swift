@@ -22,7 +22,7 @@ struct QRScannerView: View {
                     VStack(spacing: 12) {
                         Image(systemName: "camera.fill").font(.largeTitle)
                         Text("需要相机权限才能扫码").font(.headline)
-                        Text("请在系统设置中允许 BingTV 使用相机。")
+                        Text("请在系统设置中允许 缤果TV 使用相机。")
                             .font(.subheadline).foregroundColor(.secondary)
                     }
                     .padding()

@@ -104,7 +104,7 @@ final class PosterImageLoader {
     /// 后台预取海报（不阻塞主流程）。
     func prefetch(urls: [String?], maxPixel: Int = 480) {
         for raw in urls {
-            guard let raw, !raw.isEmpty, let url = URL(string: raw) else { continue }
+            guard let url = PosterView.normalizedURL(raw) else { continue }
             if PosterImageCache.shared.image(for: url, maxPixel: maxPixel) != nil { continue }
             Task.detached(priority: .utility) {
                 _ = await PosterImageLoader.shared.load(url: url, maxPixel: maxPixel)
@@ -123,12 +123,83 @@ final class PosterImageLoader {
                 kCGImageSourceThumbnailMaxPixelSize: maxPixel,
             ]
             if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary) {
-                let ui = UIImage(cgImage: cgImage)
+                let ui = UIImage(cgImage: croppingBorder(cgImage))
                 return ui.preparingForDisplay() ?? ui
             }
         }
         guard let fallback = UIImage(data: data) else { return nil }
+        if let cgImage = fallback.cgImage {
+            let cropped = UIImage(cgImage: croppingBorder(cgImage),
+                                  scale: fallback.scale,
+                                  orientation: fallback.imageOrientation)
+            return cropped.preparingForDisplay() ?? cropped
+        }
         return fallback.preparingForDisplay() ?? fallback
+    }
+
+    /// 裁掉海报自带的像素黑边/透明边（源站海报常见 letterbox 黑边，
+    /// scaledToFill 后仍露黑框）：逐行/列扫描，某行/列 ≥98% 像素为
+    /// 近黑（各通道 ≤16）或近透明（alpha ≤16）才算边；单边最多裁
+    /// 该维度 25%，整图皆边/裁后为空则原样返回，绝不误裁正常海报。
+    /// 在后台解码线程执行，扫描降采样后像素（≤960 边）开销可忽略。
+    private static func croppingBorder(_ image: CGImage) -> CGImage {
+        let width = image.width, height = image.height
+        guard width >= 8, height >= 8 else { return image }
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        guard let context = CGContext(
+            data: &pixels, width: width, height: height,
+            bitsPerComponent: 8, bytesPerRow: width * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { return image }
+        // 翻转 CTM 使像素缓冲第 0 行 = 图像顶行，与 cgImage.cropping
+        // 的左上原点坐标一致，上下黑边不对称时不裁反。
+        context.translateBy(x: 0, y: CGFloat(height))
+        context.scaleBy(x: 1, y: -1)
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+
+        // 预乘 alpha 下近黑判定：透明像素 RGB 被压到 0，先判 alpha；
+        // 半透明像素按 alpha 还原亮度再判，避免深色半透明误判为黑边。
+        func isBorderPixel(_ offset: Int) -> Bool {
+            let alpha = Int(pixels[offset + 3])
+            if alpha <= 16 { return true }
+            let limit = 16 * alpha / 255
+            return Int(pixels[offset]) <= limit
+                && Int(pixels[offset + 1]) <= limit
+                && Int(pixels[offset + 2]) <= limit
+        }
+        func rowIsBorder(_ y: Int) -> Bool {
+            var border = 0
+            let base = y * width * 4
+            for x in 0..<width where isBorderPixel(base + x * 4) { border += 1 }
+            return border * 100 >= width * 98
+        }
+        func columnIsBorder(_ x: Int, top: Int, bottom: Int) -> Bool {
+            var border = 0
+            let rows = bottom - top
+            guard rows > 0 else { return false }
+            for y in top..<bottom where isBorderPixel((y * width + x) * 4) { border += 1 }
+            return border * 100 >= rows * 98
+        }
+
+        let maxCropY = height / 4, maxCropX = width / 4
+        var top = 0
+        while top < maxCropY, rowIsBorder(top) { top += 1 }
+        var bottom = height
+        while height - bottom < maxCropY, bottom > top, rowIsBorder(bottom - 1) { bottom -= 1 }
+        var left = 0
+        while left < maxCropX, columnIsBorder(left, top: top, bottom: bottom) { left += 1 }
+        var right = width
+        while width - right < maxCropX, right > left,
+              columnIsBorder(right - 1, top: top, bottom: bottom) { right -= 1 }
+
+        guard top > 0 || bottom < height || left > 0 || right < width,
+              right - left >= 8, bottom - top >= 8,
+              let cropped = image.cropping(to: CGRect(x: left, y: top,
+                                                       width: right - left,
+                                                       height: bottom - top))
+        else { return image }
+        return cropped
     }
 }
 
@@ -144,16 +215,55 @@ struct PosterView: View {
     /// 海报图加载完成回调（缓存命中也回调），详情页据此提取主色做背景融合。
     var onImageLoaded: ((UIImage) -> Void)? = nil
 
-    private var url: URL? {
-        guard let urlString = urlString, !urlString.isEmpty else { return nil }
-        return URL(string: urlString)
+    private var url: URL? { Self.normalizedURL(urlString) }
+
+    /// 海报 URL 归一化：源站常给带空白/引号、`//host/...` 协议相对、
+    /// 无 scheme 的裸域名或含空格的地址，未归一化时 URL(string:) 直接
+    /// 失败或请求错地址，海报整片空白/黑框。统一 trim、去包裹引号、
+    /// 补 https、空格转 %20；归一化结果同时作缓存键与 task 身份，
+    /// 同图不同写法只下一次、cell 复用换图判定也以归一化为准。
+    static func normalizedURL(_ raw: String?) -> URL? {
+        guard var text = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !text.isEmpty else { return nil }
+        if text.count >= 2,
+           (text.hasPrefix("\"") && text.hasSuffix("\""))
+            || (text.hasPrefix("'") && text.hasSuffix("'")) {
+            text = String(text.dropFirst().dropLast())
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard !text.isEmpty else { return nil }
+        if text.hasPrefix("//") {
+            text = "https:" + text
+        } else if !text.contains("://") {
+            // 裸域名/路径（如 img.example.com/a.jpg）：补 https；
+            // 纯相对路径无 host 可补，放弃（占位图兜底）。
+            guard text.contains(".") else { return nil }
+            text = "https://" + text
+        }
+        text = text.replacingOccurrences(of: " ", with: "%20")
+        // scheme 白名单：file/javascript/data 等非 http 海报地址拒绝。
+        if let url = URL(string: text), url.host != nil,
+           ["http", "https"].contains(url.scheme?.lowercased() ?? "") {
+            return url
+        }
+        // 路径含中文等非 ASCII 时 URL(string:) 直接失败，编码后重试。
+        guard let encoded = text.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed),
+              let url = URL(string: encoded), url.host != nil,
+              ["http", "https"].contains(url.scheme?.lowercased() ?? "")
+        else { return nil }
+        return url
     }
 
     @State private var loadedImage: UIImage? = nil
+    /// loadedImage 对应的 URL：cell 复用换条目时 body 先于 task
+    /// 重渲染，旧图不得冒充新条目（串图），只认 URL 一致的图。
+    @State private var loadedURLString: String? = nil
     @State private var loadFailed = false
 
     private var displayImage: UIImage? {
-        if let loadedImage { return loadedImage }
+        if let loadedImage, loadedURLString == url?.absoluteString {
+            return loadedImage
+        }
         if let url { return PosterImageCache.shared.image(for: url, maxPixel: maxPixel) }
         return nil
     }
@@ -173,7 +283,9 @@ struct PosterView: View {
                 placeholderGradient
             }
         }
-        .task(id: urlString) { await load() }
+        // 透明海报透底：图层下垫 bgSubtle，透明边/半透明图不露页面底色黑框。
+        .background(MMDesign.bgSubtle)
+        .task(id: url?.absoluteString) { await load() }
         .aspectRatio(fillFrame ? nil : Theme.posterAspectRatio, contentMode: .fit)
         .frame(maxWidth: fillFrame ? .infinity : nil, maxHeight: fillFrame ? .infinity : nil)
         .clipped()
@@ -185,20 +297,23 @@ struct PosterView: View {
     }
 
     private func load() async {
+        // URL 变化（cell 复用/刷新换图）：先清旧图，避免旧海报冒充新条目。
+        loadedImage = nil
+        loadedURLString = nil
         loadFailed = false
-        guard let url else {
-            loadedImage = nil
-            return
-        }
+        guard let url else { return }
+        let requested = url.absoluteString
         if let cached = PosterImageCache.shared.image(for: url, maxPixel: maxPixel) {
-            if loadedImage !== cached { loadedImage = cached }
+            loadedImage = cached
+            loadedURLString = requested
             onImageLoaded?(cached)
             return
         }
         let image = await PosterImageLoader.shared.load(url: url, maxPixel: maxPixel)
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, requested == self.url?.absoluteString else { return }
         if let image {
             loadedImage = image
+            loadedURLString = requested
             onImageLoaded?(image)
         } else {
             loadFailed = true
@@ -349,17 +464,19 @@ struct MMLoadMoreFooter: View {
             }
         )
         .onChange(of: isLoadingMore) { loading in
-            if !loading && isNearViewport && hasMore { action() }
+            // 一页加载完页脚仍在屏幕内：继续下一页（短列表自动填满）；
+            // loadFailed 时不自动重试，避免失败无限循环（点按可手动重试）。
+            if !loading && isNearViewport && hasMore && !loadFailed { action() }
         }
         .onChange(of: hasMore) { more in
-            if more && isNearViewport && !isLoadingMore { action() }
+            if more && isNearViewport && !isLoadingMore && !loadFailed { action() }
         }
     }
 
     private func updateVisibility(minY: CGFloat) {
         let near = minY < UIScreen.main.bounds.height + 240
         isNearViewport = near
-        if near && hasMore && !isLoadingMore { action() }
+        if near && hasMore && !isLoadingMore && !loadFailed { action() }
     }
 }
 

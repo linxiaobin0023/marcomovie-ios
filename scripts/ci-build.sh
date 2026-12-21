@@ -248,12 +248,12 @@ step "Package IPA"
 APP_PATH=$(find build/DerivedData/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -n 1)
 echo "App: $APP_PATH"
 test -n "$APP_PATH"
-rm -rf build/Payload MarcoMovie.ipa
+rm -rf build/Payload BingTV.ipa
 mkdir -p build/Payload
 cp -a "$APP_PATH" build/Payload/
 # -y 保留相对软链（避免 lib/modules 被解引用打两份），-9 最大压缩显著缩小 IPA 体积
-(cd build && zip -qry -9 ../MarcoMovie.ipa Payload)
-ls -lh MarcoMovie.ipa
+(cd build && zip -qry -9 ../BingTV.ipa Payload)
+ls -lh BingTV.ipa
 
 # ---------- 模拟器冒烟 + 单测 + 配置自测 ----------
 # 全部 report-only，不阻塞 IPA 产出。单测在主模拟器跑，

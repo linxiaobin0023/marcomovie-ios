@@ -18,5 +18,14 @@ struct MPVRenderView: UIViewRepresentable {
         #endif
     }
 
-    func updateUIView(_ uiView: UIView, context: Context) {}
+    func updateUIView(_ uiView: UIView, context: Context) {
+        #if MM_MPV_ENGINE
+        // 小窗↔全屏移交/旋转后 SwiftUI 改 frame 不保证触发
+        // layoutSubviews，drawableSize 停留在旧尺寸时画面只占
+        // 左上局部（复验收全屏截图实测）。强制布局同步 drawable。
+        uiView.setNeedsLayout()
+        uiView.layoutIfNeeded()
+        engine.metalView.refreshSurfaceReady()
+        #endif
+    }
 }

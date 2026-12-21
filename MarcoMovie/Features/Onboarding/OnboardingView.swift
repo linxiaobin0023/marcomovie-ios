@@ -23,9 +23,9 @@ struct OnboardingView: View {
                 Image(systemName: "play.rectangle.on.rectangle")
                     .font(.system(size: 44, weight: .light))
                     .foregroundColor(MMDesign.textPrimary)
-                MMBlurRevealText(text: "欢迎使用\nBingTV")
+                MMBlurRevealText(text: "欢迎使用\n缤果TV")
                     .padding(.top, 24)
-                Text("BingTV 不内置任何影视资源，片源由你自己导入。导入订阅后即可浏览、搜索和播放；也可以先跳过，看看推荐榜单。")
+                Text("缤果TV 不内置任何影视资源，片源由你自己导入。导入订阅后即可浏览、搜索和播放；也可以先跳过，看看推荐榜单。")
                     .font(.system(size: 15))
                     .lineSpacing(4)
                     .foregroundColor(MMDesign.textSecondary)
@@ -206,8 +206,8 @@ struct OnboardingView: View {
         isImportingClipboard = true
         defer { isImportingClipboard = false }
         do {
-            let count = try await SubscriptionImportHelper.importURL(urlString, store: store)
-            noticeMessage = "导入成功，共 \(count) 个源。"
+            let result = try await SubscriptionImportHelper.importURL(urlString, store: store)
+            noticeMessage = "导入成功，共 \(result.siteCount) 个源。" + result.noticeSuffix
             finish()
         } catch {
             errorMessage = error.localizedDescription
@@ -227,9 +227,9 @@ struct OnboardingView: View {
                     errorMessage = "文件不是 UTF-8 文本配置。"
                     return
                 }
-                let count = try SubscriptionImportHelper.importText(
+                let result = try SubscriptionImportHelper.importText(
                     text, name: url.deletingPathExtension().lastPathComponent, store: store)
-                noticeMessage = "导入成功，共 \(count) 个源。"
+                noticeMessage = "导入成功，共 \(result.siteCount) 个源。" + result.noticeSuffix
                 finish()
             } catch {
                 errorMessage = error.localizedDescription
@@ -245,10 +245,16 @@ struct OnboardingView: View {
     }
 }
 
+/// 订阅导入结果：源数量 + 直播未导入/跳过项提示（不能静默丢弃）。
+struct SubscriptionImportResult {
+    var siteCount: Int
+    var noticeSuffix: String
+}
+
 /// 订阅导入共享逻辑（引导页/剪贴板/本地文件/源管理共用落库路径）。
 enum SubscriptionImportHelper {
     @MainActor
-    static func importURL(_ urlString: String, store: AppStore) async throws -> Int {
+    static func importURL(_ urlString: String, store: AppStore) async throws -> SubscriptionImportResult {
         let existing = store.subscriptions.first { $0.url == urlString }
         let subscriptionId = existing?.id ?? UUID()
         let parsed = try await SubscriptionImporter.fetch(urlString: urlString,
@@ -262,11 +268,12 @@ enum SubscriptionImportHelper {
             updatedAt: Date(),
             createdAt: existing?.createdAt ?? Date())
         store.applySubscription(record, parsed: parsed)
-        return parsed.sites.count
+        return SubscriptionImportResult(siteCount: parsed.sites.count,
+                                        noticeSuffix: parsed.noticeSuffix)
     }
 
     @MainActor
-    static func importText(_ text: String, name: String, store: AppStore) throws -> Int {
+    static func importText(_ text: String, name: String, store: AppStore) throws -> SubscriptionImportResult {
         let subscriptionId = UUID()
         let parsed = try SubscriptionParser.parse(text: text, baseURL: nil,
                                                   subscriptionId: subscriptionId)
@@ -277,7 +284,8 @@ enum SubscriptionImportHelper {
             siteCount: parsed.sites.count,
             updatedAt: Date(), createdAt: Date())
         store.applySubscription(record, parsed: parsed)
-        return parsed.sites.count
+        return SubscriptionImportResult(siteCount: parsed.sites.count,
+                                        noticeSuffix: parsed.noticeSuffix)
     }
 }
 

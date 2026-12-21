@@ -828,9 +828,27 @@ private final class JSRuntime {
     private var initialized = false
     private var localValues: [String: String] = [:]
     private var localSaveWork: DispatchWorkItem?
+    /// pending/callTimeouts/cancelledCallIds 由 pendingLock 保护：
+    /// 超时 resume 必须移出 JS queue——queue 被同步 req/死循环
+    /// 占住时，排进 queue 的超时永远轮不到，调用方无限挂起。
+    private let pendingLock = NSLock()
     private var pending: [String: CheckedContinuation<String, Error>] = [:]
     private var callTimeouts: [String: DispatchWorkItem] = [:]
     private var cancelledCallIds: Set<String> = []
+
+    /// 原子认领 pending continuation（超时/取消/完成三方竞速，
+    /// 只有认领成功者 resume，防 double-resume 崩溃）。
+    private func claimPending(_ callId: String)
+        -> CheckedContinuation<String, Error>? {
+        pendingLock.withLock {
+            callTimeouts.removeValue(forKey: callId)?.cancel()
+            return pending.removeValue(forKey: callId)
+        }
+    }
+
+    private func hasPending(_ callId: String) -> Bool {
+        pendingLock.withLock { pending[callId] != nil }
+    }
     private var timers: [String: DispatchWorkItem] = [:]
     private var lastException: String?
     private let syncTaskLock = NSLock()
@@ -871,8 +889,10 @@ private final class JSRuntime {
             self.readyDeadlineWork = nil
             for (_, t) in self.timers { t.cancel() }
             self.timers.removeAll()
-            for (_, w) in self.callTimeouts { w.cancel() }
-            self.callTimeouts.removeAll()
+            self.pendingLock.withLock {
+                for (_, w) in self.callTimeouts { w.cancel() }
+                self.callTimeouts.removeAll()
+            }
         }
     }
 
@@ -886,28 +906,40 @@ private final class JSRuntime {
                         continuation.resume(throwing: EngineError.parse("JS 运行时已释放"))
                         return
                     }
-                    if self.cancelledCallIds.remove(callId) != nil || Task.isCancelled {
+                    let wasCancelled = self.pendingLock.withLock {
+                        self.cancelledCallIds.remove(callId) != nil
+                    }
+                    if wasCancelled || Task.isCancelled {
                         continuation.resume(throwing: CancellationError())
                         return
                     }
-                    self.pending[callId] = continuation
-                    // 超时兜底：JS 无中断 API，超时只放弃等待，底层继续跑完。
+                    // 超时兜底：JS 无中断 API，超时只放弃等待，底层
+                    // 继续跑完。resume 在 global 队列直接执行，绝不
+                    // 排进可能被同步 req/死循环占死的 JS queue。
                     let timer = DispatchWorkItem { [weak self] in
-                        guard let self else { return }
-                        self.queue.async {
-                            if let pending = self.pending.removeValue(forKey: callId) {
-                                self.callTimeouts.removeValue(forKey: callId)
-                                AppLogger.shared.log("JS", "调用超时 源=\(self.config.name) method=\(method) timeout=\(Int(timeout))s")
-                                pending.resume(throwing: EngineError.network("JS 源「\(self.config.name)」\(method) 调用超时（\(Int(timeout))s）"))
-                            }
-                        }
+                        guard let self,
+                              let pending = self.claimPending(callId)
+                        else { return }
+                        AppLogger.shared.log("JS", "调用超时 源=\(self.config.name) method=\(method) timeout=\(Int(timeout))s")
+                        pending.resume(throwing: EngineError.network("JS 源「\(self.config.name)」\(method) 调用超时（\(Int(timeout))s）"))
                     }
-                    self.callTimeouts[callId] = timer
+                    let cancelledDuringSetup = self.pendingLock.withLock {
+                        if self.cancelledCallIds.remove(callId) != nil {
+                            return true
+                        }
+                        self.pending[callId] = continuation
+                        self.callTimeouts[callId] = timer
+                        return false
+                    }
+                    if cancelledDuringSetup {
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
                     DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: timer)
 
                     self.prepareContext { [weak self] prepareResult in
                         guard let self else { return }
-                        guard self.pending[callId] != nil else { return }
+                        guard self.hasPending(callId) else { return }
                         if case .failure(let error) = prepareResult {
                             self.finish(callId: callId, result: .failure(error))
                             return
@@ -935,26 +967,27 @@ private final class JSRuntime {
             }
         } onCancel: { [weak self] in
             guard let self else { return }
-            self.queue.async {
-                if let cont = self.pending.removeValue(forKey: callId) {
-                    self.callTimeouts.removeValue(forKey: callId)?.cancel()
-                    cont.resume(throwing: CancellationError())
-                    if self.pending.isEmpty {
-                        self.syncTaskLock.lock()
-                        self.activeSyncTask?.cancel()
-                        self.syncTaskLock.unlock()
-                    }
-                } else {
-                    self.cancelledCallIds.insert(callId)
+            // 取消同样移出 JS queue：queue 卡死时取消也要立即生效。
+            if let cont = self.claimPending(callId) {
+                cont.resume(throwing: CancellationError())
+                let empty = self.pendingLock.withLock { self.pending.isEmpty }
+                if empty {
+                    self.syncTaskLock.lock()
+                    self.activeSyncTask?.cancel()
+                    self.syncTaskLock.unlock()
+                }
+            } else {
+                self.pendingLock.withLock {
+                    _ = self.cancelledCallIds.insert(callId)
                 }
             }
         }
     }
 
     private func finish(callId: String, result: Result<String, Error>) {
-        // finish 始终在 queue 上调用（invoke 回调经 __mm_done 转回 queue）。
-        callTimeouts.removeValue(forKey: callId)?.cancel()
-        guard let continuation = pending.removeValue(forKey: callId) else { return }
+        // finish 在 queue 上调用，但认领走锁：与超时/取消竞速时
+        // 只有一方拿到 continuation，另一方静默丢弃。
+        guard let continuation = claimPending(callId) else { return }
         continuation.resume(with: result)
     }
 

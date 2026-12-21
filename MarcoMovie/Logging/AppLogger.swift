@@ -200,6 +200,22 @@ final class AppLogger: ObservableObject {
         return snap.joined(separator: "\n")
     }
 
+    /// 导出/复制专用脱敏文本：日志含全 URL 与请求头，可能带 token/Cookie，
+    /// 离开本机前一律脱敏（本机日志页查看仍为原文）。
+    func redactedAllText() -> String {
+        SensitiveDataRedactor.redactLogText(allText())
+    }
+
+    /// 写脱敏日志到临时文件供分享，绝不直接分享原始日志文件。
+    func exportRedactedFile() throws -> URL {
+        let stamp = ISO8601DateFormatter().string(from: Date())
+            .replacingOccurrences(of: ":", with: "-")
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("BingTV-log-\(stamp).txt")
+        try redactedAllText().write(to: url, atomically: true, encoding: .utf8)
+        return url
+    }
+
     // MARK: - Internal
 
     private func currentRingLocked() -> [String] {
@@ -281,7 +297,7 @@ struct ShareSheet: UIViewControllerRepresentable {
 /// 日志查看页。不自带 NavigationView/NavigationStack，由调用方放入导航栈或 sheet。
 struct LogView: View {
     @ObservedObject private var logger = AppLogger.shared
-    @State private var showShare = false
+    @State private var exportURL: URL? = nil
 
     var body: some View {
         VStack(spacing: 8) {
@@ -305,18 +321,18 @@ struct LogView: View {
                 }
             }
             HStack(spacing: 12) {
-                Button("复制全部") {
+                Button("复制全部（脱敏）") {
                     Task.detached(priority: .userInitiated) {
-                        let text = AppLogger.shared.allText()
+                        let text = AppLogger.shared.redactedAllText()
                         await MainActor.run {
                             UIPasteboard.general.string = text
-                            AppLogger.shared.log("LOG", "日志已复制到剪贴板（\(text.count) 字符）")
+                            AppLogger.shared.log("LOG", "脱敏日志已复制到剪贴板（\(text.count) 字符）")
                         }
                     }
                 }
-                Button("分享导出") {
-                    logger.flushSync()
-                    showShare = true
+                Button("分享导出（脱敏）") {
+                    // 只分享脱敏副本，原始日志文件不出本机。
+                    exportURL = try? logger.exportRedactedFile()
                 }
                 Spacer()
                 Button("清空", role: .destructive) { logger.clear() }
@@ -331,8 +347,8 @@ struct LogView: View {
         .mmPageBackground()
         .onAppear { logger.beginLiveUpdates() }
         .onDisappear { logger.endLiveUpdates() }
-        .sheet(isPresented: $showShare) {
-            ShareSheet(items: [logger.fileURL])
+        .sheet(item: $exportURL) { url in
+            ShareSheet(items: [url])
         }
     }
 }

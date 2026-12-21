@@ -11,7 +11,7 @@ import Foundation
 //     { "key": "yyy", "name": "JS源", "type": 3, "api": "https://…/spider.js", "ext": "…" },
 //     { "key": "zzz", "name": "CSP源", "type": 3, "api": "csp_XPath", "ext": "…" }
 //   ],
-//   "lives": [...], "parses": [...]          // 本阶段只识别存在，不处理直播与解析
+//   "lives": [...], "parses": [...]          // 直播暂不处理，导入结果明确提示未导入
 // }
 //
 // type 映射：
@@ -31,6 +31,26 @@ struct ParsedSubscription {
     var livesCount: Int
     var parsesCount: Int
     var parses: [ParseConfig] = []
+    /// 跳过的站点数（条目无法识别 / 同 key 重复），导入结果须提示用户。
+    var skippedSiteCount: Int = 0
+    /// 跳过的解析器数（非对象 / 地址不合法 / type 非 0、1 聚合占位）。
+    var skippedParseCount: Int = 0
+
+    /// 直播未导入与跳过项的用户提示后缀（无则空串）。
+    /// lives 目前不处理，绝不能静默丢弃让用户以为导入了直播。
+    var noticeSuffix: String {
+        var parts: [String] = []
+        if livesCount > 0 {
+            parts.append("直播 \(livesCount) 组暂不支持，未导入")
+        }
+        if skippedSiteCount > 0 {
+            parts.append("跳过无法识别或重复的站点 \(skippedSiteCount) 个")
+        }
+        if skippedParseCount > 0 {
+            parts.append("跳过不支持的解析器 \(skippedParseCount) 个")
+        }
+        return parts.isEmpty ? "" : "\n" + parts.joined(separator: "；") + "。"
+    }
 }
 
 enum SubscriptionParser {
@@ -45,26 +65,34 @@ enum SubscriptionParser {
         let livesCount = (root["lives"] as? [Any])?.count ?? 0
         let rawParses = root["parses"] as? [Any] ?? []
         let parsesCount = rawParses.count
-        let parses = parseParses(rawParses, base: baseURL)
+        let (parses, skippedParseCount) = parseParses(rawParses, base: baseURL)
 
         guard let rawSites = root["sites"] as? [Any] else {
             throw EngineError.parse("订阅配置里没有 sites 数组（不是 TVBox/CatVod 风格配置？）响应摘要：\(snippet(text))")
         }
         var sites: [SourceConfig] = []
         var seenKeys = Set<String>()
+        var skippedSiteCount = 0
         for (index, element) in rawSites.enumerated() {
-            guard let dict = element as? [String: Any] else { continue }
+            guard let dict = element as? [String: Any] else {
+                skippedSiteCount += 1
+                continue
+            }
             guard let site = parseSite(dict: dict,
                                        index: index,
                                        baseURL: baseURL,
                                        spiderJar: spiderJar,
                                        spiderJarMD5: spiderJarMD5,
                                        subscriptionId: subscriptionId) else {
+                skippedSiteCount += 1
                 continue
             }
             // 同 key 重复时保留第一个，避免刷新合并时互相覆盖。
             if let key = site.siteKey {
-                if seenKeys.contains(key) { continue }
+                if seenKeys.contains(key) {
+                    skippedSiteCount += 1
+                    continue
+                }
                 seenKeys.insert(key)
             }
             sites.append(site)
@@ -76,21 +104,32 @@ enum SubscriptionParser {
                                   sites: sites,
                                   livesCount: livesCount,
                                   parsesCount: parsesCount,
-                                  parses: parses)
+                                  parses: parses,
+                                  skippedSiteCount: skippedSiteCount,
+                                  skippedParseCount: skippedParseCount)
     }
 
-    private static func parseParses(_ rawParses: [Any], base: URL?) -> [ParseConfig] {
+    private static func parseParses(_ rawParses: [Any],
+                                    base: URL?) -> (parses: [ParseConfig], skipped: Int) {
         var out: [ParseConfig] = []
+        var skipped = 0
         for element in rawParses {
-            guard let dict = element as? [String: Any] else { continue }
+            guard let dict = element as? [String: Any] else {
+                skipped += 1
+                continue
+            }
             let rawURL = stringValue(dict["url"]) ?? ""
             guard let resolved = resolveURL(rawURL, base: base),
                   resolved.hasPrefix("http://") || resolved.hasPrefix("https://") else {
+                skipped += 1
                 continue
             }
             let type = intValue(dict["type"]) ?? 0
             // 仅保留可执行的 Web(0) 与 JSON(1) 解析器；type=2/3（聚合占位如 "Web"/"Json并发"）跳过。
-            guard type == 0 || type == 1 else { continue }
+            guard type == 0 || type == 1 else {
+                skipped += 1
+                continue
+            }
             let name = stringValue(dict["name"]) ?? "解析\(out.count + 1)"
             var headers: [String: String] = [:]
             var flags: [String] = []
@@ -107,7 +146,7 @@ enum SubscriptionParser {
             out.append(ParseConfig(name: name, type: type, url: resolved,
                                    headers: headers, flags: flags))
         }
-        return out
+        return (out, skipped)
     }
 
     private static func parseSite(dict: [String: Any],
@@ -465,7 +504,7 @@ enum SubscriptionImporter {
             }
         }
         let parsed = try SubscriptionParser.parse(text: text, baseURL: url, subscriptionId: subscriptionId)
-        AppLogger.shared.log("SUB", "订阅解析完成 host=\(url.host ?? "-") sites=\(parsed.sites.count) lives=\(parsed.livesCount) parses=\(parsed.parsesCount)")
+        AppLogger.shared.log("SUB", "订阅解析完成 host=\(url.host ?? "-") sites=\(parsed.sites.count) lives=\(parsed.livesCount) parses=\(parsed.parsesCount) skippedSites=\(parsed.skippedSiteCount) skippedParses=\(parsed.skippedParseCount)")
         return parsed
     }
 

@@ -1,0 +1,115 @@
+import Foundation
+
+/// 出画信号判定（纯逻辑，单测覆盖）。
+///
+/// 两档信号严格分离（#5 黑屏假在播根因）：
+/// - 严格出画（加载浮层/看门狗）：只认表面真出画——AV 层
+///   isReadyForDisplay、mpv PLAYBACK_RESTART+表面挂载合成的
+///   hasFirstFrame。引擎状态（isPlaying/duration/restart 已发但
+///   表面未挂）绝不冒充出画，黑屏时浮层必须如实显示加载。
+/// - 放宽可用（全屏按钮 canExpand）：严格出画或任一在播证据
+///   （引擎首帧/restart/isPlaying/duration 已知）即启用，避免
+///   单一信号漏发把用户困在小窗（真机全屏钮永禁用 bug）。
+enum PlaybackSignals {
+    /// 严格出画：浮层与看门狗只认这个。
+    static func surfaceFrameReady(kind: PlayerEngineKind,
+                                  layerReady: Bool,
+                                  engineFirstFrame: Bool) -> Bool {
+        switch kind {
+        case .avPlayer:
+            // AV 只认本层 isReadyForDisplay；引擎 hasFirstFrame 是
+            // item ready+playing 状态，层未挂载/被移交时画面仍黑。
+            return layerReady
+        case .mpv:
+            // mpv hasFirstFrame 本身即 restart+表面挂载的合成信号。
+            return engineFirstFrame
+        }
+    }
+
+    /// 全屏按钮可用：出错放行（全屏有重试/切引擎卡）；其余任一
+    /// 出画/在播证据成立即启用，只放宽按钮、不放宽浮层。
+    static func canExpand(hasError: Bool,
+                          surfaceReady: Bool,
+                          engineEvidence: Bool,
+                          isPlaying: Bool,
+                          duration: Double) -> Bool {
+        if hasError { return true }
+        return surfaceReady || engineEvidence || isPlaying || duration > 0
+    }
+
+    /// 全屏看门狗裁决：首帧已出/用户已暂停（无播放意图）不动作；
+    /// 到预算时允许自动切引擎则切，否则（自动兜底后的第二引擎）
+    /// 必须超时报错，绝不无限转圈。
+    enum WatchdogAction: Equatable {
+        case wait
+        case switchEngine
+        case timeoutError
+    }
+
+    static func watchdogAction(waited: Double,
+                               budget: Double,
+                               allowAutoSwitch: Bool,
+                               hasFirstFrame: Bool,
+                               wantsToPlay: Bool) -> WatchdogAction {
+        if hasFirstFrame || !wantsToPlay { return .wait }
+        guard waited >= budget else { return .wait }
+        return allowAutoSwitch ? .switchEngine : .timeoutError
+    }
+
+    /// 首帧看门狗预算（秒）：mpv 探针实测可达 25s，给满 25s
+    /// 不误切慢引擎；AV 看下载速度——真在下数据（>256KB/s）
+    /// 给 15s、慢速下载 10s、有进展 8s、无进展且无速度 3s
+    /// 即切 mpv（卡 moov/Range 时等下去无意义）。
+    static func firstFrameBudget(kind: PlayerEngineKind,
+                                 noProgress: Bool,
+                                 downloadSpeed: Double) -> Double {
+        switch kind {
+        case .mpv:
+            return 25
+        case .avPlayer:
+            if downloadSpeed > 256 * 1024 { return 15 }
+            if downloadSpeed > 64 * 1024 { return 10 }
+            if noProgress && downloadSpeed < 10 * 1024 { return 3 }
+            return 8
+        }
+    }
+
+    /// 旧引擎续播切引擎：新引擎在后台暂停加载的就绪判定。
+    /// AV 暂停态 hasFirstFrame 不会置位（只在 ready+playing 时），
+    /// 以 duration+分辨率已知（item ready）为准；mpv 表面挂在旧
+    /// 表面之下，以合成首帧或 restart+duration 为准。
+    static func pendingEngineReady(kind: PlayerEngineKind,
+                                   hasFirstFrame: Bool,
+                                   hasPlaybackRestarted: Bool,
+                                   duration: Double,
+                                   videoWidth: Double,
+                                   videoHeight: Double) -> Bool {
+        switch kind {
+        case .avPlayer:
+            return hasFirstFrame
+                || (duration > 0 && videoWidth > 0 && videoHeight > 0)
+        case .mpv:
+            return hasFirstFrame
+                || (hasPlaybackRestarted && duration > 0)
+        }
+    }
+}
+
+/// 最新令牌门：多任务竞态时只有最后一次发起的任务可提交结果，
+/// 先发起后完成的旧任务（预缓冲劫持会话根因）一律丢弃。
+final class LatestTokenGate {
+    private(set) var current = 0
+
+    func begin() -> Int {
+        current += 1
+        return current
+    }
+
+    func isCurrent(_ token: Int) -> Bool {
+        token == current && token != 0
+    }
+
+    func invalidate() {
+        current += 1
+    }
+}

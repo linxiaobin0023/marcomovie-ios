@@ -166,7 +166,7 @@ struct MMToggleRow: View {
             Spacer(minLength: 12)
             Toggle(title, isOn: $isOn)
                 .labelsHidden()
-                .tint(MMDesign.ink)
+                .tint(MMDesign.success)
                 .accessibilityLabel(title)
         }
         .mmFormRow()

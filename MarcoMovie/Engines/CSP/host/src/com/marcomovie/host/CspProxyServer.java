@@ -334,7 +334,8 @@ public final class CspProxyServer {
                 String v = String.valueOf(entry.getValue()).trim();
                 if (k.isEmpty()) continue;
                 String lower = k.toLowerCase(Locale.ROOT);
-                if ("transfer-encoding".equals(lower) || "connection".equals(lower)) {
+                if ("transfer-encoding".equals(lower) || "connection".equals(lower)
+                        || lower.startsWith("access-control-")) {
                     continue;
                 }
                 if ("content-type".equals(lower)) hasContentType = true;
@@ -415,7 +416,8 @@ public final class CspProxyServer {
         StringBuilder sb = new StringBuilder(256);
         sb.append("HTTP/1.1 ").append(status).append(' ').append(reasonPhrase(status)).append("\r\n");
         sb.append(keepAlive ? "Connection: keep-alive\r\n" : "Connection: close\r\n");
-        sb.append("Access-Control-Allow-Origin: *\r\n");
+        // No CORS *: proxy responses may carry credentialed streams;
+        // native players do not need CORS.
         for (Map.Entry<String, String> h : headers.entrySet()) {
             String v = h.getValue().replace("\r", "").replace("\n", "");
             sb.append(h.getKey()).append(": ").append(v).append("\r\n");
@@ -484,9 +486,6 @@ public final class CspProxyServer {
 
     private static void writeOptions(OutputStream out, boolean keepAlive) throws IOException {
         String resp = "HTTP/1.1 204 No Content\r\n"
-                + "Access-Control-Allow-Origin: *\r\n"
-                + "Access-Control-Allow-Methods: GET, POST, HEAD, OPTIONS\r\n"
-                + "Access-Control-Allow-Headers: *\r\n"
                 + "Content-Length: 0\r\n"
                 + (keepAlive ? "Connection: keep-alive\r\n\r\n" : "Connection: close\r\n\r\n");
         out.write(resp.getBytes(StandardCharsets.ISO_8859_1));
@@ -500,7 +499,6 @@ public final class CspProxyServer {
         String header = "HTTP/1.1 " + status + " " + reasonPhrase(status) + "\r\n"
                 + "Content-Type: " + contentType + "\r\n"
                 + "Content-Length: " + bytes.length + "\r\n"
-                + "Access-Control-Allow-Origin: *\r\n"
                 + (keepAlive ? "Connection: keep-alive\r\n\r\n" : "Connection: close\r\n\r\n");
         out.write(header.getBytes(StandardCharsets.ISO_8859_1));
         if (bytes.length > 0) {

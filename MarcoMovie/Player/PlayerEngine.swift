@@ -56,8 +56,19 @@ final class PlayerSession: ObservableObject {
     let mpvEngine = MPVPlayerEngine()
 
     /// 当前已加载的播放结果与引擎，用于小窗→全屏判断零重载接管。
-    var activeURL: String?
-    var activeKind: PlayerEngineKind?
+    /// 会话是「当前在播什么、用什么引擎」的唯一真相：手动/自动切引擎
+    /// 后 activeKind 与格式推导可以不一致，UI 读状态必须以会话为准，
+    /// 格式推导只用于尚未加载的新结果选引擎。@Published 使小窗在
+    /// 全屏切引擎返回后能跟随刷新，而不是停留在旧引擎的假状态上。
+    @Published var activeURL: String?
+    @Published var activeKind: PlayerEngineKind?
+
+    /// 某结果当前实际在播的引擎：会话记录与该结果一致时以会话为准，
+    /// 否则（尚未加载/预缓冲的是别集）才按格式推导待加载引擎。
+    func kind(for result: PlayResult) -> PlayerEngineKind {
+        if activeURL == result.url, let activeKind { return activeKind }
+        return PlayerEngineSelection.preferredKind(for: result)
+    }
 
     func pauseAll() {
         avEngine.pause()

@@ -16,7 +16,7 @@ struct SourceListView: View {
         Group {
             if store.sources.isEmpty && store.subscriptions.isEmpty {
                 EmptyStateView(title: "还没有内容源",
-                               message: "导入订阅配置，或点右上角 + 手动添加。\nBingTV 不内置任何内容源。",
+                               message: "导入订阅配置，或点右上角 + 手动添加。\n缤果TV 不内置任何内容源。",
                                systemImage: "antenna.radiowaves.left.and.right")
                     .overlay(alignment: .bottom) {
                         Button {
@@ -203,6 +203,7 @@ struct SourceListView: View {
             // CSP jar 后台预转换（首次约 161 秒），进度在源管理页横幅展示。
             CspEngine.prewarm(sources: parsed.sites)
             noticeMessage = "订阅「\(subscription.name)」已刷新，共 \(parsed.sites.count) 个源。"
+                + parsed.noticeSuffix
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -414,6 +415,7 @@ struct SubscriptionImportView: View {
             let pending = parsed.sites.count - ready
             resultMessage = "导入成功：共 \(parsed.sites.count) 个源，可用 \(ready) 个"
                 + (pending > 0 ? "，引擎待接入 \(pending) 个（Python/CSP 等）。" : "。")
+                + parsed.noticeSuffix
             AppLogger.shared.log("SUB", "导入完成 url host=\(host) sites=\(parsed.sites.count) ready=\(ready)")
             onImported?()
         } catch {
