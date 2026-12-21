@@ -39,15 +39,25 @@ targets:
         link: false
       # END PYTHON ENGINE
       # BEGIN MPV ENGINE
-      - package: MPVKit
-        product: MPVKit
+      # MPVKit（~27MB）封装在独立动态框架 MPVRuntime.framework，仅 embed 不静态 link：
+      # 冷启动零映射，首次需要 mpv 播片或后台预热时按需 dlopen。
+      - target: MPVRuntime
+        embed: true
+        link: false
       # END MPV ENGINE
       # BEGIN BT ENGINE（scripts/fetch-libtorrent.sh 失败时整块剥离降级）
+      # LibTorrent（3.04MB，334 静态构造器）+ OpenSSL（4.56MB）经 BTRuntime.framework 按需 dlopen：
+      # 宿主仅 embed 不 link，冷启动彻底清零第三方动态库依赖。
+      - target: BTRuntime
+        embed: true
+        link: false
       - framework: Vendor/LibTorrent.xcframework
         embed: true
+        link: false
       # LibTorrent 动态链接的 OpenSSL，必须一并嵌入
       - framework: Vendor/OpenSSL.xcframework
         embed: true
+        link: false
       # END BT ENGINE
       # BEGIN CSP JVM（scripts/ci-build.sh 拉取/构建失败时整块剥离降级）
       # OpenJDK Zero 静态库：只 link 不 embed（无动态库产物）；
@@ -69,7 +79,7 @@ targets:
             if [ -f "$BIN" ]; then
               strip -x "$BIN" 2>/dev/null || true
             fi
-            for fw in Python LibTorrent OpenSSL; do
+            for fw in Python LibTorrent OpenSSL MPVRuntime BTRuntime; do
               FW_DIR="$CODESIGNING_FOLDER_PATH/Frameworks/${fw}.framework"
               FW_BIN="$FW_DIR/${fw}"
               if [ -f "$FW_BIN" ]; then
@@ -154,6 +164,7 @@ targets:
           ENABLE_TESTABILITY: YES
         Release:
           ENABLE_TESTABILITY: NO
+          CLANG_ENABLE_CODE_COVERAGE: NO
           DEPLOYMENT_POSTPROCESSING: YES
           STRIP_INSTALLED_PRODUCT: YES
           # non-global (strip -x)：剥离 23 万+ 本地符号（立减 ~19MB），同时保留 OpenJDK Zero 必需的 480 个全局 Java_* JNI 符号
@@ -162,6 +173,104 @@ targets:
           SWIFT_OPTIMIZATION_LEVEL: "-Osize"
           GCC_OPTIMIZATION_LEVEL: "z"
           DEBUG_INFORMATION_FORMAT: dwarf-with-dsym
+# BEGIN MPV ENGINE
+  # 独立动态框架：封装静态 SPM MPVKit（~27MB），由宿主按需 dlopen 加载。
+  MPVRuntime:
+    type: framework
+    platform: iOS
+    sources:
+      - path: Runtimes/MPVRuntime
+    dependencies:
+      - package: MPVKit
+        product: MPVKit
+      - sdk: CoreGraphics.framework
+      - sdk: CoreText.framework
+      - sdk: IOSurface.framework
+      - sdk: QuartzCore.framework
+      - sdk: OpenGLES.framework
+      - sdk: UIKit.framework
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: app.marcomovie.ios.mpvruntime
+        PRODUCT_NAME: MPVRuntime
+        ARCHS: arm64
+        VALID_ARCHS: arm64
+        SWIFT_VERSION: "5.0"
+        IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+        INSTALL_PATH: "@rpath"
+        SKIP_INSTALL: YES
+        DEAD_CODE_STRIPPING: YES
+        ENABLE_DEBUG_DYLIB: NO
+        OTHER_LDFLAGS:
+          - "$(inherited)"
+          - "-Wl,-exported_symbol,_mm_mpv_*"
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/Frameworks"
+          - "@loader_path/Frameworks"
+      configs:
+        Debug:
+          ENABLE_TESTABILITY: NO
+        Release:
+          ENABLE_TESTABILITY: NO
+          CLANG_ENABLE_CODE_COVERAGE: NO
+          DEPLOYMENT_POSTPROCESSING: YES
+          STRIP_INSTALLED_PRODUCT: YES
+          STRIP_STYLE: non-global
+          STRIP_SWIFT_SYMBOLS: YES
+          SWIFT_OPTIMIZATION_LEVEL: "-Osize"
+          GCC_OPTIMIZATION_LEVEL: "z"
+          DEBUG_INFORMATION_FORMAT: dwarf-with-dsym
+# END MPV ENGINE
+# BEGIN BT ENGINE
+  # 独立动态框架：封装 LibTorrent.xcframework + OpenSSL.xcframework，由宿主按需 dlopen 加载。
+  BTRuntime:
+    type: framework
+    platform: iOS
+    sources:
+      - path: Runtimes/BTRuntime
+    dependencies:
+      - framework: Vendor/LibTorrent.xcframework
+        embed: false
+        link: true
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: app.marcomovie.ios.btruntime
+        PRODUCT_NAME: BTRuntime
+        ARCHS: arm64
+        VALID_ARCHS: arm64
+        SWIFT_VERSION: "5.0"
+        IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+        INSTALL_PATH: "@rpath"
+        SKIP_INSTALL: YES
+        DEAD_CODE_STRIPPING: YES
+        ENABLE_DEBUG_DYLIB: NO
+        OTHER_LDFLAGS:
+          - "$(inherited)"
+          - "-Wl,-exported_symbol,_mm_bt_*"
+        FRAMEWORK_SEARCH_PATHS:
+          - "$(inherited)"
+          - "$(SRCROOT)/Vendor"
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/Frameworks"
+          - "@loader_path/.."
+      configs:
+        Debug:
+          ENABLE_TESTABILITY: NO
+        Release:
+          ENABLE_TESTABILITY: NO
+          CLANG_ENABLE_CODE_COVERAGE: NO
+          DEPLOYMENT_POSTPROCESSING: YES
+          STRIP_INSTALLED_PRODUCT: YES
+          STRIP_STYLE: non-global
+          STRIP_SWIFT_SYMBOLS: YES
+          SWIFT_OPTIMIZATION_LEVEL: "-Osize"
+          GCC_OPTIMIZATION_LEVEL: "z"
+          DEBUG_INFORMATION_FORMAT: dwarf-with-dsym
+# END BT ENGINE
   # 单元测试 target：仅供本地 Xcode 运行，CI 不跑测试。
   MarcoMovieTests:
     type: bundle.unit-test

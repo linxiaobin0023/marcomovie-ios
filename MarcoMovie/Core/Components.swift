@@ -470,10 +470,11 @@ struct MMLoadMoreFooter: View {
         .onTapGesture { if hasMore && !isLoadingMore { action() } }
         .background(
             GeometryReader { geo in
+                let near = geo.frame(in: .global).minY < UIScreen.main.bounds.height + 240
                 Color.clear
-                    .onAppear { updateVisibility(minY: geo.frame(in: .global).minY) }
-                    .onChange(of: Int(geo.frame(in: .global).minY / 80)) { _ in
-                        updateVisibility(minY: geo.frame(in: .global).minY)
+                    .onAppear { updateVisibility(near: near) }
+                    .onChange(of: near) { newNear in
+                        updateVisibility(near: newNear)
                     }
             }
         )
@@ -487,9 +488,10 @@ struct MMLoadMoreFooter: View {
         }
     }
 
-    private func updateVisibility(minY: CGFloat) {
-        let near = minY < UIScreen.main.bounds.height + 240
-        isNearViewport = near
+    private func updateVisibility(near: Bool) {
+        if isNearViewport != near {
+            isNearViewport = near
+        }
         if near && hasMore && !isLoadingMore && !loadFailed { action() }
     }
 }

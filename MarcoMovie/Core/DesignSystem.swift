@@ -358,6 +358,10 @@ private struct MMNavigationChromeBridge: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ uiViewController: Controller, context: Context) {
+        guard uiViewController.lightStatusBar != lightStatusBar
+                || uiViewController.enableInteractivePop != enableInteractivePop else {
+            return
+        }
         uiViewController.lightStatusBar = lightStatusBar
         uiViewController.enableInteractivePop = enableInteractivePop
         uiViewController.apply()
@@ -374,6 +378,7 @@ private struct MMWindowAppearanceBridge: UIViewRepresentable {
     }
 
     func updateUIView(_ view: AppearanceProbeView, context: Context) {
+        guard view.modeRaw != modeRaw else { return }
         view.modeRaw = modeRaw
         view.apply()
     }

@@ -18,6 +18,13 @@ final class EngineRegistry {
         engine(for: config.kind)
     }
 
+    /// 仅返回已创建的引擎实例，绝不触发新实例构造（供启动凭据同步等场景避免无故初始化引擎）。
+    func existingEngine(for kind: SourceKind) -> SourceEngine? {
+        lock.lock()
+        defer { lock.unlock() }
+        return cache[kind]
+    }
+
     /// 按 kind 返回对应引擎（缓存复用）。
     func engine(for kind: SourceKind) -> SourceEngine {
         lock.lock()

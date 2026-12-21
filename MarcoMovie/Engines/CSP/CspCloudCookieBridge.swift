@@ -89,7 +89,8 @@ enum CspCloudCookieBridge {
             }
             return
         }
-        if let csp = EngineRegistry.shared.engine(for: .cspJar) as? CspEngine {
+        // 仅当 CspEngine 已经创建并运行才推送给内存 JVM，绝不在冷启时为同步凭据而构造 CspEngine。
+        if let csp = EngineRegistry.shared.existingEngine(for: .cspJar) as? CspEngine {
             csp.syncCloudCookiesIfStarted(json)
         }
     }

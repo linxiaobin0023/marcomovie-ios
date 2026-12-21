@@ -145,10 +145,10 @@ final class AppStore: ObservableObject {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         fileURL = dir.appendingPathComponent("store.json")
         load()
-        // 启动必扫凭据桥残留：无论 store 缺失/损坏/账号删空，
-        // 后台 sync 一次清沙盒桥接文件（不阻塞首帧）。
+        // 启动必扫凭据桥残留：延后 2s 到后台低优先级清理，不与首帧抢 I/O 或提前触发 CspEngine 创建。
         let accountsCopy = cloudAccounts
-        Task.detached(priority: .utility) {
+        Task.detached(priority: .background) {
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
             CspCloudCookieBridge.sync(accounts: accountsCopy)
         }
 
@@ -172,12 +172,14 @@ final class AppStore: ObservableObject {
         do {
             let data = try Data(contentsOf: fileURL)
             let decoder = JSONDecoder()
+            // 复用两个 ISO8601DateFormatter 实例，避免解码每条日期都重复初始化开销。
+            let fractionalFormatter = ISO8601DateFormatter()
+            fractionalFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            let plainFormatter = ISO8601DateFormatter()
             decoder.dateDecodingStrategy = .custom { decoder in
                 let text = try decoder.singleValueContainer().decode(String.self)
-                let fractional = ISO8601DateFormatter()
-                fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-                if let date = fractional.date(from: text) { return date }
-                if let date = ISO8601DateFormatter().date(from: text) { return date }
+                if let date = fractionalFormatter.date(from: text) { return date }
+                if let date = plainFormatter.date(from: text) { return date }
                 throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath,
                                                        debugDescription: "bad date \(text)"))
             }

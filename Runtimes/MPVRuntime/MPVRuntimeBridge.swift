@@ -76,6 +76,17 @@ public func mm_mpv_get_property_string(_ ctx: UnsafeMutableRawPointer?,
     return mpv_get_property_string(OpaquePointer(ctx), name)
 }
 
+@_cdecl("mm_mpv_get_property_int64")
+public func mm_mpv_get_property_int64(_ ctx: UnsafeMutableRawPointer?,
+                                      _ name: UnsafePointer<CChar>?,
+                                      _ outVal: UnsafeMutablePointer<Int64>?) -> Int32 {
+    guard let ctx, let name, let outVal else { return -1 }
+    var v: Int64 = 0
+    let rc = mpv_get_property(OpaquePointer(ctx), name, MPV_FORMAT_INT64, &v)
+    if rc >= 0 { outVal.pointee = v }
+    return rc
+}
+
 @_cdecl("mm_mpv_free")
 public func mm_mpv_free(_ ptr: UnsafeMutableRawPointer?) {
     guard let ptr else { return }
@@ -99,14 +110,19 @@ public func mm_mpv_set_wakeup_callback(
     mpv_set_wakeup_callback(OpaquePointer(ctx), cb, userdata)
 }
 
-/// formatKind: 1 = MPV_FORMAT_FLAG, 2 = MPV_FORMAT_DOUBLE
+/// formatKind: 1 = MPV_FORMAT_FLAG, 2 = MPV_FORMAT_DOUBLE, 3 = MPV_FORMAT_INT64
 @_cdecl("mm_mpv_observe_property")
 public func mm_mpv_observe_property(_ ctx: UnsafeMutableRawPointer?,
                                     _ replyUserdata: UInt64,
                                     _ name: UnsafePointer<CChar>?,
                                     _ formatKind: Int32) -> Int32 {
     guard let ctx, let name else { return -1 }
-    let format: mpv_format = formatKind == 1 ? MPV_FORMAT_FLAG : MPV_FORMAT_DOUBLE
+    let format: mpv_format
+    switch formatKind {
+    case 1: format = MPV_FORMAT_FLAG
+    case 3: format = MPV_FORMAT_INT64
+    default: format = MPV_FORMAT_DOUBLE
+    }
     return mpv_observe_property(OpaquePointer(ctx), replyUserdata, name, format)
 }
 
@@ -127,7 +143,7 @@ public func mm_mpv_error_string(_ code: Int32) -> UnsafePointer<CChar>? {
 ///
 /// outKind 约定：
 /// - 0: 其他事件（忽略，继续轮询）
-/// - 1: PROPERTY_CHANGE（outReplyUserdata=id, outFormatKind=1 FLAG / 2 DOUBLE, outIntVal/outDoubleVal）
+/// - 1: PROPERTY_CHANGE（outReplyUserdata=id, outFormatKind=1 FLAG / 2 DOUBLE / 3 INT64, outIntVal/outDoubleVal/outInt64Val）
 /// - 2: FILE_LOADED
 /// - 3: PLAYBACK_RESTART
 /// - 4: END_FILE（outIntVal=1 EOF / 2 ERROR / 0 other, outFormatKind=endFile.error）
@@ -140,6 +156,7 @@ public func mm_mpv_poll_event(
     _ outFormatKind: UnsafeMutablePointer<Int32>?,
     _ outIntVal: UnsafeMutablePointer<Int32>?,
     _ outDoubleVal: UnsafeMutablePointer<Double>?,
+    _ outInt64Val: UnsafeMutablePointer<Int64>?,
     _ outStrVal: UnsafeMutablePointer<UnsafePointer<CChar>?>?
 ) -> Int32 {
     guard let ctx, let evPtr = mpv_wait_event(OpaquePointer(ctx), 0) else { return 0 }
@@ -151,6 +168,7 @@ public func mm_mpv_poll_event(
     outFormatKind?.pointee = 0
     outIntVal?.pointee = 0
     outDoubleVal?.pointee = 0
+    outInt64Val?.pointee = 0
     outStrVal?.pointee = nil
 
     switch event.event_id {
@@ -165,6 +183,9 @@ public func mm_mpv_poll_event(
         } else if prop.format == MPV_FORMAT_DOUBLE {
             outFormatKind?.pointee = 2
             outDoubleVal?.pointee = value.assumingMemoryBound(to: Double.self).pointee
+        } else if prop.format == MPV_FORMAT_INT64 {
+            outFormatKind?.pointee = 3
+            outInt64Val?.pointee = value.assumingMemoryBound(to: Int64.self).pointee
         }
     case MPV_EVENT_FILE_LOADED:
         outKind?.pointee = 2

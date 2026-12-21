@@ -444,6 +444,26 @@ final class AdversarialFixTests: XCTestCase {
         dock.show(pageB) // 退回根页恢复显示
         XCTAssertFalse(dock.isHidden)
     }
+
+    // MARK: - 冷启动懒加载守卫：MPVRuntime / BTRuntime 按需 dlopen + existingEngine 零实例化
+
+    func testLazyRuntimeDlopenAndExistingEngineGuard() {
+        // 未主动请求前不应预实例化冷门引擎（如 .python）
+        XCTAssertNil(EngineRegistry.shared.existingEngine(for: .python))
+
+        // 冷启动阶段不应提前 dlopen MPVRuntime / BTRuntime
+        XCTAssertFalse(MPVPlayerEngine.isRuntimeLoaded, "冷启动阶段不应提前加载 MPVRuntime.framework")
+        if let mpvResult = MPVPlayerEngine.runRuntimeSelfTest() {
+            XCTAssertTrue(mpvResult.ok, "MPVRuntime.framework 按需 dlopen 自检失败: \(mpvResult.detail)")
+            XCTAssertTrue(MPVPlayerEngine.isRuntimeLoaded)
+        }
+
+        XCTAssertFalse(TorrentManager.isRuntimeLoaded, "冷启动阶段不应提前加载 BTRuntime.framework")
+        if let btResult = TorrentManager.runRuntimeSelfTest() {
+            XCTAssertTrue(btResult.ok, "BTRuntime.framework 按需 dlopen 自检失败: \(btResult.detail)")
+            XCTAssertTrue(TorrentManager.isRuntimeLoaded)
+        }
+    }
 }
 
 /// 极简本地 POSIX Socket HTTP 桩（零外部依赖，仅单测测速探针用）。

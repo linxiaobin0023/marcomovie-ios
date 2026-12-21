@@ -3,9 +3,212 @@ import Foundation
 
 #if MM_MPV_ENGINE
 import AVFoundation
-import Libmpv
+import Darwin
 import QuartzCore
 import UIKit
+
+/// MPVRuntime.framework 动态加载器：
+/// 将 ~27MB 的 MPVKit（FFmpeg + MoltenVK + shaderc + gnutls 等）移出主二进制，
+/// 冷启动零映射；首次需要 mpv 播片或详情页后台预热时按需 `dlopen` 加载并常驻进程。
+final class MPVRuntimeAPI {
+    typealias CreateFn = @convention(c) () -> UnsafeMutableRawPointer?
+    typealias InitializeFn = @convention(c) (UnsafeMutableRawPointer?) -> Int32
+    typealias TerminateDestroyFn = @convention(c) (UnsafeMutableRawPointer?) -> Void
+    typealias SetOptionInt64Fn = @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<CChar>?, Int64) -> Int32
+    typealias SetOptionStringFn = @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<CChar>?, UnsafePointer<CChar>?) -> Int32
+    typealias SetPropertyDoubleFn = @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<CChar>?, Double) -> Int32
+    typealias SetPropertyFlagFn = @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<CChar>?, Int32) -> Int32
+    typealias SetPropertyStringFn = @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<CChar>?, UnsafePointer<CChar>?) -> Int32
+    typealias GetPropertyStringFn = @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
+    typealias GetPropertyInt64Fn = @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<CChar>?, UnsafeMutablePointer<Int64>?) -> Int32
+    typealias FreeFn = @convention(c) (UnsafeMutableRawPointer?) -> Void
+    typealias RequestLogMessagesFn = @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<CChar>?) -> Int32
+    typealias WakeupCallback = @convention(c) (UnsafeMutableRawPointer?) -> Void
+    typealias SetWakeupCallbackFn = @convention(c) (UnsafeMutableRawPointer?, WakeupCallback?, UnsafeMutableRawPointer?) -> Void
+    typealias ObservePropertyFn = @convention(c) (UnsafeMutableRawPointer?, UInt64, UnsafePointer<CChar>?, Int32) -> Int32
+    typealias CommandFn = @convention(c) (UnsafeMutableRawPointer?, UnsafeMutablePointer<UnsafePointer<CChar>?>?) -> Int32
+    typealias ErrorStringFn = @convention(c) (Int32) -> UnsafePointer<CChar>?
+    typealias PollEventFn = @convention(c) (
+        UnsafeMutableRawPointer?,
+        UnsafeMutablePointer<Int32>?,
+        UnsafeMutablePointer<UInt64>?,
+        UnsafeMutablePointer<Int32>?,
+        UnsafeMutablePointer<Int32>?,
+        UnsafeMutablePointer<Double>?,
+        UnsafeMutablePointer<Int64>?,
+        UnsafeMutablePointer<UnsafePointer<CChar>?>?
+    ) -> Int32
+
+    let create: CreateFn
+    let initialize: InitializeFn
+    let terminateDestroy: TerminateDestroyFn
+    let setOptionInt64: SetOptionInt64Fn
+    let setOptionString: SetOptionStringFn
+    let setPropertyDouble: SetPropertyDoubleFn
+    let setPropertyFlag: SetPropertyFlagFn
+    let setPropertyString: SetPropertyStringFn
+    let getPropertyString: GetPropertyStringFn
+    let getPropertyInt64: GetPropertyInt64Fn
+    let free: FreeFn
+    let requestLogMessages: RequestLogMessagesFn
+    let setWakeupCallback: SetWakeupCallbackFn
+    let observeProperty: ObservePropertyFn
+    let command: CommandFn
+    let errorString: ErrorStringFn
+    let pollEvent: PollEventFn
+
+    private static let lock = NSLock()
+    private static var cached: MPVRuntimeAPI?
+    private static var lastError: String?
+    private static var prewarmScheduled = false
+
+    static var isLoaded: Bool {
+        lock.withLock { cached != nil }
+    }
+
+    static var loadError: String? {
+        lock.withLock { lastError }
+    }
+
+    static func prewarmAsync() {
+        let shouldStart: Bool = lock.withLock {
+            if cached != nil || prewarmScheduled { return false }
+            prewarmScheduled = true
+            return true
+        }
+        guard shouldStart else { return }
+        DispatchQueue.global(qos: .utility).async {
+            _ = load()
+        }
+    }
+
+    static func load() -> MPVRuntimeAPI? {
+        lock.lock()
+        if let cached {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+
+        let start = CFAbsoluteTimeGetCurrent()
+        var candidates = ["@rpath/MPVRuntime.framework/MPVRuntime"]
+        if let fwDir = Bundle.main.privateFrameworksURL {
+            candidates.append(fwDir.appendingPathComponent("MPVRuntime.framework/MPVRuntime").path)
+        }
+        var handle: UnsafeMutableRawPointer?
+        var errMsg = ""
+        for path in candidates {
+            if let h = dlopen(path, RTLD_NOW | RTLD_LOCAL) {
+                handle = h
+                break
+            }
+            if let cErr = dlerror() {
+                errMsg = String(cString: cErr)
+            }
+        }
+        guard let handle else {
+            let message = "MPVRuntime.framework 加载失败：\(errMsg)"
+            lock.withLock { lastError = message }
+            AppLogger.shared.log("PLAYER", message)
+            return nil
+        }
+
+        func sym<T>(_ name: String) -> T? {
+            guard let ptr = dlsym(handle, name) else { return nil }
+            return unsafeBitCast(ptr, to: T.self)
+        }
+
+        guard let create: CreateFn = sym("mm_mpv_create"),
+              let initialize: InitializeFn = sym("mm_mpv_initialize"),
+              let terminateDestroy: TerminateDestroyFn = sym("mm_mpv_terminate_destroy"),
+              let setOptionInt64: SetOptionInt64Fn = sym("mm_mpv_set_option_int64"),
+              let setOptionString: SetOptionStringFn = sym("mm_mpv_set_option_string"),
+              let setPropertyDouble: SetPropertyDoubleFn = sym("mm_mpv_set_property_double"),
+              let setPropertyFlag: SetPropertyFlagFn = sym("mm_mpv_set_property_flag"),
+              let setPropertyString: SetPropertyStringFn = sym("mm_mpv_set_property_string"),
+              let getPropertyString: GetPropertyStringFn = sym("mm_mpv_get_property_string"),
+              let getPropertyInt64: GetPropertyInt64Fn = sym("mm_mpv_get_property_int64"),
+              let free: FreeFn = sym("mm_mpv_free"),
+              let requestLogMessages: RequestLogMessagesFn = sym("mm_mpv_request_log_messages"),
+              let setWakeupCallback: SetWakeupCallbackFn = sym("mm_mpv_set_wakeup_callback"),
+              let observeProperty: ObservePropertyFn = sym("mm_mpv_observe_property"),
+              let command: CommandFn = sym("mm_mpv_command"),
+              let errorString: ErrorStringFn = sym("mm_mpv_error_string"),
+              let pollEvent: PollEventFn = sym("mm_mpv_poll_event")
+        else {
+            let message = "MPVRuntime.framework 符号缺失"
+            lock.withLock { lastError = message }
+            AppLogger.shared.log("PLAYER", message)
+            return nil
+        }
+
+        let api = MPVRuntimeAPI(
+            create: create,
+            initialize: initialize,
+            terminateDestroy: terminateDestroy,
+            setOptionInt64: setOptionInt64,
+            setOptionString: setOptionString,
+            setPropertyDouble: setPropertyDouble,
+            setPropertyFlag: setPropertyFlag,
+            setPropertyString: setPropertyString,
+            getPropertyString: getPropertyString,
+            getPropertyInt64: getPropertyInt64,
+            free: free,
+            requestLogMessages: requestLogMessages,
+            setWakeupCallback: setWakeupCallback,
+            observeProperty: observeProperty,
+            command: command,
+            errorString: errorString,
+            pollEvent: pollEvent
+        )
+        let ms = Int((CFAbsoluteTimeGetCurrent() - start) * 1000)
+        AppLogger.shared.log("PLAYER", "MPVRuntime.framework 按需 dlopen 就绪 耗时=\(ms)ms")
+        return lock.withLock {
+            if let existing = cached { return existing }
+            cached = api
+            lastError = nil
+            return api
+        }
+    }
+
+    private init(
+        create: @escaping CreateFn,
+        initialize: @escaping InitializeFn,
+        terminateDestroy: @escaping TerminateDestroyFn,
+        setOptionInt64: @escaping SetOptionInt64Fn,
+        setOptionString: @escaping SetOptionStringFn,
+        setPropertyDouble: @escaping SetPropertyDoubleFn,
+        setPropertyFlag: @escaping SetPropertyFlagFn,
+        setPropertyString: @escaping SetPropertyStringFn,
+        getPropertyString: @escaping GetPropertyStringFn,
+        getPropertyInt64: @escaping GetPropertyInt64Fn,
+        free: @escaping FreeFn,
+        requestLogMessages: @escaping RequestLogMessagesFn,
+        setWakeupCallback: @escaping SetWakeupCallbackFn,
+        observeProperty: @escaping ObservePropertyFn,
+        command: @escaping CommandFn,
+        errorString: @escaping ErrorStringFn,
+        pollEvent: @escaping PollEventFn
+    ) {
+        self.create = create
+        self.initialize = initialize
+        self.terminateDestroy = terminateDestroy
+        self.setOptionInt64 = setOptionInt64
+        self.setOptionString = setOptionString
+        self.setPropertyDouble = setPropertyDouble
+        self.setPropertyFlag = setPropertyFlag
+        self.setPropertyString = setPropertyString
+        self.getPropertyString = getPropertyString
+        self.getPropertyInt64 = getPropertyInt64
+        self.free = free
+        self.requestLogMessages = requestLogMessages
+        self.setWakeupCallback = setWakeupCallback
+        self.observeProperty = observeProperty
+        self.command = command
+        self.errorString = errorString
+        self.pollEvent = pollEvent
+    }
+}
 
 /// mpv 播放引擎（真实现，MPVKit 1.1.0 LGPL：mpv v0.42.0 + FFmpeg n9.1）。
 ///
@@ -47,11 +250,42 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
     /// 当前文件是否已触发 FILE_LOADED（供首帧看门狗判断加载进展）。
     var hasFileLoaded: Bool { fileLoaded }
 
+    static var isRuntimeLoaded: Bool {
+        MPVRuntimeAPI.isLoaded
+    }
+
+    /// 供单元测试调用：真实执行 MPVRuntime.framework 按需 dlopen + mpv_create/initialize + INT64 属性 ABI 校验。
+    static func runRuntimeSelfTest() -> (ok: Bool, loadMs: Double, detail: String)? {
+        let t0 = CFAbsoluteTimeGetCurrent()
+        guard let runtime = MPVRuntimeAPI.load() else {
+            return (false, 0, MPVRuntimeAPI.loadError ?? "load failed")
+        }
+        let loadMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+        guard let ctx = runtime.create() else {
+            return (false, loadMs, "mm_mpv_create returned nil")
+        }
+        defer { runtime.terminateDestroy(ctx) }
+        _ = runtime.setOptionString(ctx, "vo", "null")
+        _ = runtime.setOptionString(ctx, "ao", "null")
+        let initRc = runtime.initialize(ctx)
+        guard initRc == 0 else {
+            return (false, loadMs, "mm_mpv_initialize rc=\(initRc)")
+        }
+        let obsRc = runtime.observeProperty(ctx, 100, "dwidth", 3)
+        guard obsRc == 0 else {
+            return (false, loadMs, "mm_mpv_observe_property(INT64) rc=\(obsRc)")
+        }
+        var width: Int64 = -1
+        _ = runtime.getPropertyInt64(ctx, "dwidth", &width)
+        return (true, loadMs, "init=0 obsInt64=0")
+    }
+
     /// 渲染视图（CAMetalLayer 承载），供 MPVRenderView 挂载。
     let metalView = MPVMetalView()
 
     private let mpvQueue = DispatchQueue(label: "app.marcomovie.mpv", qos: .userInitiated)
-    private var mpv: OpaquePointer?
+    private var api: MPVRuntimeAPI?
+    private var mpv: UnsafeMutableRawPointer?
     private var wakeupBox: MPVWakeupBox?
     private(set) var wantsToPlay = false
     private var isPaused = true
@@ -109,13 +343,15 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
         // 绝不在主线程 mpvQueue.sync 阻塞 UI 200~800ms。
         wakeupBox?.detach()
         let handle = mpv
+        let runtime = api
         let box = wakeupBox
         mpv = nil
+        api = nil
         wakeupBox = nil
-        guard let handle else { return }
+        guard let handle, let runtime else { return }
         mpvQueue.async {
-            mpv_set_wakeup_callback(handle, nil, nil)
-            mpv_terminate_destroy(handle)
+            runtime.setWakeupCallback(handle, nil, nil)
+            runtime.terminateDestroy(handle)
             _ = box // 延后释放直到 mpv 彻底终止
         }
     }
@@ -195,13 +431,12 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
             self.lastDispatchedTime = -1
             self.lastDispatchedCache = -1
             self.applyHeaders(result.headers)
-            if let mpv = self.mpv {
-                mpv_set_property_string(mpv, "demuxer-readahead-secs", "5")
+            if let mpv = self.mpv, let api = self.api {
+                _ = api.setPropertyString(mpv, "demuxer-readahead-secs", "5")
                 let startSpec = clampedStart > 0 ? String(format: "+%.2f", clampedStart) : "none"
-                mpv_set_property_string(mpv, "start", startSpec)
+                _ = api.setPropertyString(mpv, "start", startSpec)
                 // 显式 pause=!wantsToPlay，不继承上一文件的 pause 残留。
-                var flag: Int32 = pauseOnLoad ? 1 : 0
-                mpv_set_property(mpv, "pause", MPV_FORMAT_FLAG, &flag)
+                _ = api.setPropertyFlag(mpv, "pause", pauseOnLoad ? 1 : 0)
             }
             // 此后排空的事件属本代；此前旧代事件回主线程时被代次校验丢弃。
             self.eventGeneration = generation
@@ -285,9 +520,8 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
         rate = min(max(newRate, 0.25), 3.0)
         let value = Double(rate)
         mpvQueue.async { [weak self] in
-            guard let self, let mpv = self.mpv else { return }
-            var speed = value
-            mpv_set_property(mpv, "speed", MPV_FORMAT_DOUBLE, &speed)
+            guard let self, let mpv = self.mpv, let api = self.api else { return }
+            _ = api.setPropertyDouble(mpv, "speed", value)
         }
     }
 
@@ -301,23 +535,23 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
     /// 画面比例（安卓：原始/铺满/拉伸/16:9/4:3）。
     func setAspect(_ mode: PlayerAspectMode) {
         mpvQueue.async { [weak self] in
-            guard let self, let mpv = self.mpv else { return }
+            guard let self, let mpv = self.mpv, let api = self.api else { return }
             switch mode {
             case .fit:
-                mpv_set_property_string(mpv, "panscan", "0")
-                mpv_set_property_string(mpv, "video-aspect-override", "-1")
+                _ = api.setPropertyString(mpv, "panscan", "0")
+                _ = api.setPropertyString(mpv, "video-aspect-override", "-1")
             case .fill:
-                mpv_set_property_string(mpv, "panscan", "1")
-                mpv_set_property_string(mpv, "video-aspect-override", "-1")
+                _ = api.setPropertyString(mpv, "panscan", "1")
+                _ = api.setPropertyString(mpv, "video-aspect-override", "-1")
             case .stretch:
-                mpv_set_property_string(mpv, "panscan", "0")
+                _ = api.setPropertyString(mpv, "panscan", "0")
                 _ = self.command(["set", "video-aspect-override", "16:9"])
             case .ratio16x9:
-                mpv_set_property_string(mpv, "panscan", "0")
-                mpv_set_property_string(mpv, "video-aspect-override", "16:9")
+                _ = api.setPropertyString(mpv, "panscan", "0")
+                _ = api.setPropertyString(mpv, "video-aspect-override", "16:9")
             case .ratio4x3:
-                mpv_set_property_string(mpv, "panscan", "0")
-                mpv_set_property_string(mpv, "video-aspect-override", "4:3")
+                _ = api.setPropertyString(mpv, "panscan", "0")
+                _ = api.setPropertyString(mpv, "video-aspect-override", "4:3")
             }
         }
     }
@@ -325,10 +559,10 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
     func refreshTracks() {
         let generation = loadGeneration
         mpvQueue.async { [weak self] in
-            guard let self, let mpv = self.mpv,
-                  let cstr = mpv_get_property_string(mpv, "track-list") else { return }
+            guard let self, let mpv = self.mpv, let api = self.api,
+                  let cstr = api.getPropertyString(mpv, "track-list") else { return }
             let json = String(cString: cstr)
-            mpv_free(cstr)
+            api.free(cstr)
             var result: [PlayerTrack] = []
             if let data = json.data(using: .utf8),
                let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
@@ -352,8 +586,8 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
     func selectTrack(_ track: PlayerTrack) {
         let id = track.id.split(separator: "-").last.map(String.init) ?? "no"
         mpvQueue.async { [weak self] in
-            guard let self, let mpv = self.mpv else { return }
-            mpv_set_property_string(mpv, track.kind == .audio ? "aid" : "sid", id)
+            guard let self, let mpv = self.mpv, let api = self.api else { return }
+            _ = api.setPropertyString(mpv, track.kind == .audio ? "aid" : "sid", id)
             self.refreshTracks()
         }
     }
@@ -372,12 +606,16 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
 
     private func ensureInitialized(layerPointer: Int64) -> Bool {
         if mpv != nil { return true }
-        guard let handle = mpv_create() else {
+        guard let runtime = MPVRuntimeAPI.load() else {
+            failOnMain(MPVRuntimeAPI.loadError ?? "MPVRuntime.framework 加载失败")
+            return false
+        }
+        api = runtime
+        guard let handle = runtime.create() else {
             failOnMain("mpv_create 失败")
             return false
         }
-        var wid = layerPointer
-        mpv_set_option(handle, "wid", MPV_FORMAT_INT64, &wid)
+        _ = runtime.setOptionInt64(handle, "wid", layerPointer)
         let shaderCacheDir: String = {
             let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
                 .appendingPathComponent("BingTVMPVShaders", isDirectory: true)
@@ -426,34 +664,33 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
             ("sub-auto", "no"),
         ]
         for (name, value) in options {
-            let rc = mpv_set_option_string(handle, name, value)
+            let rc = runtime.setOptionString(handle, name, value)
             if rc < 0 {
-                AppLogger.shared.log("PLAYER", "mpv 选项 \(name)=\(value) 被拒：\(Self.errorString(rc))")
+                AppLogger.shared.log("PLAYER", "mpv 选项 \(name)=\(value) 被拒：\(Self.errorString(rc, api: runtime))")
             }
         }
-        let rc = mpv_initialize(handle)
+        let rc = runtime.initialize(handle)
         guard rc >= 0 else {
-            mpv_terminate_destroy(handle)
-            failOnMain("mpv_initialize 失败：\(Self.errorString(rc))")
+            runtime.terminateDestroy(handle)
+            failOnMain("mpv_initialize 失败：\(Self.errorString(rc, api: runtime))")
             return false
         }
         mpv = handle
-        mpv_request_log_messages(handle, "warn")
+        _ = runtime.requestLogMessages(handle, "warn")
         let box = MPVWakeupBox(engine: self, queue: mpvQueue)
         wakeupBox = box
         // 显式 @convention(c) 函数指针，经安全盒子转发，允许 deinit 异步销毁而不悬垂。
-        mpv_set_wakeup_callback(handle, mpvWakeupCallback,
-                                Unmanaged.passUnretained(box).toOpaque())
-        mpv_observe_property(handle, 1, "pause", MPV_FORMAT_FLAG)
-        mpv_observe_property(handle, 2, "time-pos", MPV_FORMAT_DOUBLE)
-        mpv_observe_property(handle, 3, "duration", MPV_FORMAT_DOUBLE)
-        mpv_observe_property(handle, 4, "paused-for-cache", MPV_FORMAT_FLAG)
-        mpv_observe_property(handle, 5, "eof-reached", MPV_FORMAT_FLAG)
-        mpv_observe_property(handle, 6, "demuxer-cache-time", MPV_FORMAT_DOUBLE)
-        mpv_observe_property(handle, 7, "dwidth", MPV_FORMAT_INT64)
-        mpv_observe_property(handle, 8, "dheight", MPV_FORMAT_INT64)
-        var speed = Double(rate)
-        mpv_set_property(handle, "speed", MPV_FORMAT_DOUBLE, &speed)
+        runtime.setWakeupCallback(handle, mpvWakeupCallback,
+                                  Unmanaged.passUnretained(box).toOpaque())
+        _ = runtime.observeProperty(handle, 1, "pause", 1)
+        _ = runtime.observeProperty(handle, 2, "time-pos", 2)
+        _ = runtime.observeProperty(handle, 3, "duration", 2)
+        _ = runtime.observeProperty(handle, 4, "paused-for-cache", 1)
+        _ = runtime.observeProperty(handle, 5, "eof-reached", 1)
+        _ = runtime.observeProperty(handle, 6, "demuxer-cache-time", 2)
+        _ = runtime.observeProperty(handle, 7, "dwidth", 3)
+        _ = runtime.observeProperty(handle, 8, "dheight", 3)
+        _ = runtime.setPropertyDouble(handle, "speed", Double(rate))
         AppLogger.shared.log("PLAYER", "mpv 已初始化（gpu-next/moltenvk + videotoolbox + 低探针/Shader缓存）")
         return true
     }
@@ -461,16 +698,16 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
     /// http headers 透传：每次换源先清空上一集的 user-agent/referrer，避免跨集泄漏；
     /// 其余经 change-list 逐条 append（避开逗号分隔对 Cookie 的破坏）。
     private func applyHeaders(_ headers: [String: String]) {
-        guard let mpv else { return }
+        guard let mpv, let api else { return }
         _ = command(["change-list", "http-header-fields", "clr", ""])
-        mpv_set_property_string(mpv, "user-agent", HTTPClient.browserUserAgent)
-        mpv_set_property_string(mpv, "referrer", "")
+        _ = api.setPropertyString(mpv, "user-agent", HTTPClient.browserUserAgent)
+        _ = api.setPropertyString(mpv, "referrer", "")
         for (key, value) in headers {
             switch key.lowercased() {
             case "user-agent":
-                mpv_set_property_string(mpv, "user-agent", value)
+                _ = api.setPropertyString(mpv, "user-agent", value)
             case "referer", "referrer":
-                mpv_set_property_string(mpv, "referrer", value)
+                _ = api.setPropertyString(mpv, "referrer", value)
             default:
                 _ = command(["change-list", "http-header-fields", "append", "\(key): \(value)"])
             }
@@ -479,56 +716,72 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
 
     private func setPaused(_ paused: Bool) {
         mpvQueue.async { [weak self] in
-            guard let self, let mpv = self.mpv else { return }
-            var flag: Int32 = paused ? 1 : 0
-            mpv_set_property(mpv, "pause", MPV_FORMAT_FLAG, &flag)
+            guard let self, let mpv = self.mpv, let api = self.api else { return }
+            _ = api.setPropertyFlag(mpv, "pause", paused ? 1 : 0)
         }
     }
 
     @discardableResult
     private func command(_ args: [String]) -> Int32 {
-        guard let mpv else { return -1 }
+        guard let mpv, let api else { return -1 }
         var cArgs: [UnsafePointer<CChar>?] = args.map { strdup($0).map { UnsafePointer($0) } }
         cArgs.append(nil)
         defer { cArgs.forEach { if let p = $0 { free(UnsafeMutablePointer(mutating: p)) } } }
-        return mpv_command(mpv, &cArgs)
+        return api.command(mpv, &cArgs)
     }
 
-    private static func errorString(_ code: Int32) -> String {
-        guard let cString = mpv_error_string(code) else { return "错误码 \(code)" }
+    private static func errorString(_ code: Int32, api: MPVRuntimeAPI? = MPVRuntimeAPI.load()) -> String {
+        guard let api, let cString = api.errorString(code) else { return "错误码 \(code)" }
         return String(cString: cString)
     }
 
     // MARK: - 事件排空（mpvQueue）
 
     fileprivate func drainEvents() {
-        guard let mpv else { return }
-        while let event = mpv_wait_event(mpv, 0), event.pointee.event_id != MPV_EVENT_NONE {
-            handle(event: event.pointee)
+        guard let mpv, let api else { return }
+        var kind: Int32 = 0
+        var replyUserdata: UInt64 = 0
+        var formatKind: Int32 = 0
+        var intVal: Int32 = 0
+        var doubleVal: Double = 0
+        var int64Val: Int64 = 0
+        var strVal: UnsafePointer<CChar>? = nil
+        while api.pollEvent(mpv, &kind, &replyUserdata, &formatKind, &intVal, &doubleVal, &int64Val, &strVal) != 0 {
+            handleEvent(kind: kind,
+                        replyUserdata: replyUserdata,
+                        formatKind: formatKind,
+                        intVal: intVal,
+                        doubleVal: doubleVal,
+                        int64Val: int64Val,
+                        strVal: strVal)
         }
     }
 
-    private func handle(event: mpv_event) {
+    private func handleEvent(kind: Int32,
+                             replyUserdata: UInt64,
+                             formatKind: Int32,
+                             intVal: Int32,
+                             doubleVal: Double,
+                             int64Val: Int64,
+                             strVal: UnsafePointer<CChar>?) {
         // 本事件所属 load 代次（mpvQueue 侧 eventGeneration）；
         // 回主线程更新 @Published 前与 loadGeneration 校验，
         // 旧集事件一律丢弃，不污染新集状态。
         let generation = eventGeneration
-        switch event.event_id {
-        case MPV_EVENT_PROPERTY_CHANGE:
-            guard let data = event.data else { return }
-            let property = data.assumingMemoryBound(to: mpv_event_property.self).pointee
-            guard property.format != MPV_FORMAT_NONE, let value = property.data else { return }
-            switch event.reply_userdata {
+        switch kind {
+        case 1: // PROPERTY_CHANGE
+            switch replyUserdata {
             case 1: // pause
-                let paused = value.assumingMemoryBound(to: Int32.self).pointee != 0
+                guard formatKind == 1 else { return }
+                let paused = intVal != 0
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.loadGeneration == generation else { return }
                     self.isPaused = paused
                     self.refreshState()
                 }
             case 2: // time-pos（在 mpvQueue 侧先行节流，避免 60Hz 刷爆主线程）
-                let time = value.assumingMemoryBound(to: Double.self).pointee
-                guard time.isFinite else { return }
+                guard formatKind == 2, doubleVal.isFinite else { return }
+                let time = doubleVal
                 if lastDispatchedTime >= 0 && abs(time - lastDispatchedTime) < 0.25 { return }
                 lastDispatchedTime = time
                 DispatchQueue.main.async { [weak self] in
@@ -552,20 +805,22 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
                     self.currentTime = max(time, 0)
                 }
             case 3: // duration
-                let value = value.assumingMemoryBound(to: Double.self).pointee
+                guard formatKind == 2 else { return }
+                let value = doubleVal
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.loadGeneration == generation else { return }
                     if value.isFinite, value > 0 { self.duration = value }
                 }
             case 4: // paused-for-cache
-                let buffering = value.assumingMemoryBound(to: Int32.self).pointee != 0
+                guard formatKind == 1 else { return }
+                let buffering = intVal != 0
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.loadGeneration == generation else { return }
                     self.pausedForCache = buffering
                     self.refreshState()
                 }
             case 5: // eof-reached（keep-open 下 END_FILE 不触发，靠它报 ended）
-                if value.assumingMemoryBound(to: Int32.self).pointee != 0 {
+                if formatKind == 1, intVal != 0 {
                     DispatchQueue.main.async { [weak self] in
                         guard let self, self.loadGeneration == generation else { return }
                         self.isPlaying = false
@@ -574,8 +829,8 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
                     }
                 }
             case 6: // demuxer-cache-time（mpvQueue 侧节流，>=0.5s 才推主线程）
-                let value = value.assumingMemoryBound(to: Double.self).pointee
-                guard value.isFinite else { return }
+                guard formatKind == 2, doubleVal.isFinite else { return }
+                let value = doubleVal
                 if lastDispatchedCache >= 0 && abs(value - lastDispatchedCache) < 0.5 { return }
                 lastDispatchedCache = value
                 DispatchQueue.main.async { [weak self] in
@@ -583,8 +838,9 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
                     self.bufferedTime = max(value, 0)
                 }
             case 7, 8: // dwidth / dheight
-                let dimension = value.assumingMemoryBound(to: Int64.self).pointee
-                let isWidth = event.reply_userdata == 7
+                guard formatKind == 3 else { return }
+                let dimension = int64Val
+                let isWidth = replyUserdata == 7
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.loadGeneration == generation else { return }
                     if isWidth { self.pendingVideoWidth = dimension }
@@ -606,7 +862,7 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
             default:
                 break
             }
-        case MPV_EVENT_FILE_LOADED:
+        case 2: // FILE_LOADED
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.loadGeneration == generation else { return }
                 self.fileLoaded = true
@@ -625,7 +881,7 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
                     AppLogger.shared.log("PLAYER", "mpv file-loaded 耗时=\(ms)ms")
                 }
             }
-        case MPV_EVENT_PLAYBACK_RESTART:
+        case 3: // PLAYBACK_RESTART
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.loadGeneration == generation else { return }
                 // 首帧以 PLAYBACK_RESTART + 表面已挂载为准，
@@ -648,33 +904,29 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
                     AppLogger.shared.log("PLAYER", "mpv 首帧(playback-restart) load→首帧=\(ms)ms")
                     // 首帧已出，把预读缓冲从 5s 恢复到 20s 增强抗抖动。
                     self.mpvQueue.async { [weak self] in
-                        guard let self, let mpv = self.mpv else { return }
-                        mpv_set_property_string(mpv, "demuxer-readahead-secs", "20")
+                        guard let self, let mpv = self.mpv, let api = self.api else { return }
+                        _ = api.setPropertyString(mpv, "demuxer-readahead-secs", "20")
                     }
                 }
                 self.refreshState()
             }
-        case MPV_EVENT_END_FILE:
-            guard let data = event.data else { return }
-            let endFile = data.assumingMemoryBound(to: mpv_event_end_file.self).pointee
-            switch endFile.reason {
-            case MPV_END_FILE_REASON_EOF:
+        case 4: // END_FILE
+            switch intVal {
+            case 1: // EOF
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.loadGeneration == generation else { return }
                     self.isPlaying = false
                     self.isBuffering = false
                     self.state = .ended
                 }
-            case MPV_END_FILE_REASON_ERROR:
-                failOnMain("mpv 播放失败：\(Self.errorString(endFile.error))",
+            case 2: // ERROR
+                failOnMain("mpv 播放失败：\(Self.errorString(formatKind, api: api))",
                            generation: generation)
             default:
                 break // STOP/REDIRECT：换文件或手动停止，不报状态
             }
-        case MPV_EVENT_LOG_MESSAGE:
-            guard let data = event.data else { return }
-            let log = data.assumingMemoryBound(to: mpv_event_log_message.self).pointee
-            if let text = log.text {
+        case 5: // LOG_MESSAGE
+            if let text = strVal {
                 let message = String(cString: text).trimmingCharacters(in: .whitespacesAndNewlines)
                 if !message.isEmpty {
                     AppLogger.shared.log("MPV", message)
@@ -691,11 +943,11 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
     /// 被卡死。FILE_LOADED 与 PLAYBACK_RESTART 时各拉一次。
     private func refreshVideoSize(generation: Int) {
         mpvQueue.async { [weak self] in
-            guard let self, let mpv = self.mpv else { return }
+            guard let self, let mpv = self.mpv, let api = self.api else { return }
             var width: Int64 = 0
             var height: Int64 = 0
-            _ = mpv_get_property(mpv, "dwidth", MPV_FORMAT_INT64, &width)
-            _ = mpv_get_property(mpv, "dheight", MPV_FORMAT_INT64, &height)
+            _ = api.getPropertyInt64(mpv, "dwidth", &width)
+            _ = api.getPropertyInt64(mpv, "dheight", &height)
             guard width > 0, height > 0 else { return }
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.loadGeneration == generation else { return }
@@ -962,6 +1214,9 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
         metalView.layoutIfNeeded()
         AppLogger.shared.log("PLAYER", "mpv 表面重挂 frame=\(Int(frame.width))x\(Int(frame.height))")
     }
+
+    static var isRuntimeLoaded: Bool { false }
+    static func runRuntimeSelfTest() -> (ok: Bool, loadMs: Double, detail: String)? { nil }
 
     func setAspect(_ mode: PlayerAspectMode) {}
     func refreshTracks() {}
