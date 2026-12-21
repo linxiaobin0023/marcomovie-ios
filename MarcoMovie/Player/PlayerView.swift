@@ -181,6 +181,7 @@ struct PlayerView: View {
          session: PlayerSession? = nil,
          reusingLoadedPlayback: Bool = false,
          returnsToInline: Bool = false,
+         initialDidAutoFallback: Bool = false,
          onEpisodeCommitted: ((PlayLine, PlayEpisode, PlayResult) -> Void)? = nil,
          onPreloadNextEpisode: ((PlayLine, PlayEpisode) -> Void)? = nil) {
         self.mediaTitle = mediaTitle ?? title
@@ -217,6 +218,7 @@ struct PlayerView: View {
         // 会话无此记录才按格式推导待加载引擎。
         let initialKind = resolvedSession.kind(for: result)
         _kind = State(initialValue: initialKind)
+        _didAutoFallback = State(initialValue: initialDidAutoFallback)
     }
 
     /// 当前线路内下一集（选集上下文优先，无上下文用详情页传入的 hasNextEpisode）。
@@ -411,7 +413,7 @@ struct PlayerView: View {
                             // 再卡死仍无限转圈。
                             timeoutMessage = nil
                             didAutoFallback = false
-                            loadCurrent(startAt: currentTime)
+                            loadCurrent(startAt: currentTime, forceFreshAsset: true)
                             playCurrent()
                             scheduleFallbackWatchdog()
                         } label: {
@@ -519,7 +521,8 @@ struct PlayerView: View {
                 // 用户恢复播放后继续累计（此前暂停态进入、恢复后
                 // 无看门狗兜底，卡死无限转圈）。复用已卡死 item 同理。
                 if !hasFirstFrameCurrent { scheduleFallbackWatchdog() }
-                triggerNextEpisodePreloadIfNeeded()
+                // 首帧未出前不预解析下一集，避免抢当前集首帧带宽；出帧后由 onChange(hasFirstFrameCurrent) 触发。
+                if hasFirstFrameCurrent { triggerNextEpisodePreloadIfNeeded() }
             } else {
                 AppLogger.shared.log("PLAYER", "自动选引擎 \(kind.displayName) format=\(result.format ?? "未知")")
                 // 片头跳过点直接作为起播点，免先缓冲片头再 seek 丢弃。
@@ -576,6 +579,7 @@ struct PlayerView: View {
                 fallbackWatchdog?.cancel()
                 fallbackWatchdog = nil
                 timeoutMessage = nil
+                triggerNextEpisodePreloadIfNeeded()
             }
         }
         .onChange(of: isBuffering) { buffering in
@@ -593,7 +597,8 @@ struct PlayerView: View {
         }
         .onChange(of: errorMessage) { msg in
             guard msg != nil, isViewVisible, !didAutoFallback,
-                  PlayerEngineSelection.isMPVAvailable else { return }
+                  PlayerEngineSelection.isMPVAvailable,
+                  !EngineFailureMemory.isKnownFailed(kind: otherKind, result: result) else { return }
             fallbackWatchdog?.cancel()
             fallbackWatchdog = Task { @MainActor in
                 try? await Task.sleep(nanoseconds: 150_000_000)
@@ -625,9 +630,9 @@ struct PlayerView: View {
             if returnsToInline {
                 // 不暂停：播放意图（wantsToPlay）原样交回小窗。
             } else if kind == .mpv {
-                mpvEngine.pause()
+                mpvEngine.stop()
             } else if !isPictureInPictureActive, sharedAVEngine == nil {
-                avEngine.pause()
+                avEngine.stop()
             }
         }
         .onChange(of: kind == .avPlayer ? avEngine.state : mpvEngine.state) { newState in
@@ -664,17 +669,17 @@ struct PlayerView: View {
 
     private var otherKind: PlayerEngineKind { kind == .avPlayer ? .mpv : .avPlayer }
 
-    private func loadCurrent(startAt: Double) {
+    private func loadCurrent(startAt: Double, forceFreshAsset: Bool = false) {
         // 真加载（切集/重试/初载）作废在飞的旧续播切换。
         cancelPendingSwitch()
         ownedSession.activeURL = result.url
         ownedSession.activeKind = kind
         switch kind {
         case .avPlayer:
-            mpvEngine.pause()
-            avEngine.load(result: result, startAt: startAt)
+            mpvEngine.stop()
+            avEngine.load(result: result, startAt: startAt, forceFreshAsset: forceFreshAsset)
         case .mpv:
-            avEngine.pause()
+            avEngine.stop()
             mpvEngine.load(result: result, startAt: startAt)
         }
     }
@@ -708,7 +713,10 @@ struct PlayerView: View {
                 waited += 0.5
                 let buffered = kind == .avPlayer
                     ? avEngine.bufferedTime : mpvEngine.bufferedTime
-                let noProgress = duration == 0 && buffered <= currentTime + 0.5
+                let noProgress: Bool = kind == .avPlayer
+                    ? !avEngine.hasLoadingProgress
+                    : (!mpvEngine.hasFileLoaded && duration == 0 && buffered <= currentTime + 0.5)
+                let otherFailed = EngineFailureMemory.isKnownFailed(kind: otherKind, result: result)
                 let budget = max(PlaybackSignals.firstFrameBudget(
                     kind: kind, noProgress: noProgress,
                     downloadSpeed: kind == .avPlayer ? avEngine.downloadSpeed : 0),
@@ -717,17 +725,21 @@ struct PlayerView: View {
                     waited: waited, budget: budget,
                     allowAutoSwitch: allowSwitch,
                     hasFirstFrame: hasFirstFrameCurrent,
-                    wantsToPlay: wantsToPlayCurrent) {
+                    wantsToPlay: wantsToPlayCurrent,
+                    otherEngineKnownFailed: otherFailed) {
                 case .wait:
                     continue
                 case .switchEngine:
                     didAutoFallback = true
+                    if noProgress {
+                        EngineFailureMemory.recordFailure(kind: kind, result: result)
+                    }
                     AppLogger.shared.log("PLAYER", "首帧看门狗触发(\(Int(waited))s \(noProgress ? "无进展" : "无首帧"))，自动切换 -> \(otherKind.displayName)")
                     switchEngine(to: otherKind, isAutoFallback: true)
                     return
                 case .timeoutError:
                     timeoutMessage = "加载超时：双引擎均未出画，源站响应过慢或不支持断点续传，请换一条线路或稍后重试。"
-                    pauseCurrent()
+                    stopCurrent()
                     AppLogger.shared.log("PLAYER", "第二引擎首帧超时报错 engine=\(kind.displayName) waited=\(Int(waited))s")
                     return
                 }
@@ -794,6 +806,13 @@ struct PlayerView: View {
         }
     }
 
+    private func stopCurrent() {
+        switch kind {
+        case .avPlayer: avEngine.stop()
+        case .mpv: mpvEngine.stop()
+        }
+    }
+
     private func seek(to seconds: Double) {
         switch kind {
         case .avPlayer: avEngine.seek(to: seconds)
@@ -829,26 +848,24 @@ struct PlayerView: View {
         }
         let position = currentTime
         switch kind {
-        case .avPlayer: avEngine.pause()
-        case .mpv: mpvEngine.pause()
+        case .avPlayer: avEngine.stop()
+        case .mpv: mpvEngine.stop()
         }
         kind = newKind
         AppLogger.shared.log("PLAYER", "\(isAutoFallback ? "自动兜底" : "手动")切换引擎 -> \(newKind.displayName) at=\(Int(position))s")
         if isAutoFallback {
             showToast("已自动切换至 \(newKind.displayName)")
         }
-        loadCurrent(startAt: position)
+        loadCurrent(startAt: position, forceFreshAsset: true)
         if wants {
             playCurrent()
             if isAutoFallback {
-                // 第二引擎预算盖过探针实测（mpv 25s/AV 21s），
-                // 15s 超时会误杀即将出画的慢源。
                 scheduleFallbackWatchdog(
-                    minBudget: newKind == .avPlayer ? 25 : 30,
+                    minBudget: newKind == .avPlayer ? 20 : 22,
                     allowAutoSwitch: false)
             } else {
                 didAutoFallback = false
-                scheduleFallbackWatchdog(minBudget: 20,
+                scheduleFallbackWatchdog(minBudget: 18,
                                          allowAutoSwitch: true)
             }
         }
@@ -913,8 +930,8 @@ struct PlayerView: View {
         pendingSwitchTask = nil
         pendingSwitchKind = nil
         switch kind {
-        case .avPlayer: avEngine.pause()
-        case .mpv: mpvEngine.pause()
+        case .avPlayer: avEngine.stop()
+        case .mpv: mpvEngine.stop()
         }
         kind = newKind
         ownedSession.activeURL = result.url
@@ -939,8 +956,8 @@ struct PlayerView: View {
         pendingSwitchTask = nil
         pendingSwitchKind = nil
         switch pending {
-        case .avPlayer: avEngine.pause()
-        case .mpv: mpvEngine.pause()
+        case .avPlayer: avEngine.stop()
+        case .mpv: mpvEngine.stop()
         }
         showToast(toast)
         AppLogger.shared.log("PLAYER", "旧续播切换放弃 -> \(pending.displayName)，继续 \(kind.displayName)")
@@ -952,8 +969,8 @@ struct PlayerView: View {
         if let pending = pendingSwitchKind {
             pendingSwitchKind = nil
             switch pending {
-            case .avPlayer: avEngine.pause()
-            case .mpv: mpvEngine.pause()
+            case .avPlayer: avEngine.stop()
+            case .mpv: mpvEngine.stop()
             }
         }
     }

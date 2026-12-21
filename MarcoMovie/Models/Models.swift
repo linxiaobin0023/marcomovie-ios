@@ -262,13 +262,16 @@ struct PlayResult: Codable, Equatable {
     /// 源随播放返回的弹幕地址（danmaku.mjs 类源 playerContent 的 danmaku 字段），
     /// 播放器自动拉取渲染；无则 nil（走弹弹Play 在线搜索）。
     var danmakuURL: String?
+    /// 302 预解析前的原始播放入口 URL（保留 host 与 line 参数供失败记忆按线路隔离）。
+    var sourceURL: String?
 
     init(url: String, headers: [String: String] = [:], format: String? = nil,
-         danmakuURL: String? = nil) {
+         danmakuURL: String? = nil, sourceURL: String? = nil) {
         self.url = url
         self.headers = headers
         self.format = format
         self.danmakuURL = danmakuURL
+        self.sourceURL = sourceURL
     }
 }
 
@@ -408,8 +411,8 @@ struct AppSettings: Codable, Equatable {
     var keepAliveEnabled: Bool = false
     /// App 更新检查 feed 地址（空 = 不检查）。
     var updateFeedURL: String = ""
-    /// 优先使用 MPV 播放器（否则系统 AVPlayer）。
-    var preferMPVPlayer: Bool = true
+    /// 优先使用 MPV 播放器（关闭则 MP4/HLS 优先系统 AVPlayer 硬解秒播，不兼容格式自动切 MPV）。
+    var preferMPVPlayer: Bool = false
     /// WebDAV 同步（坚果云等）：地址/账号/应用密码，空 = 未配置。
     var webdavURL: String = ""
     var webdavUsername: String = ""
@@ -438,7 +441,7 @@ struct AppSettings: Codable, Equatable {
 
     init(keepAliveEnabled: Bool = false,
          updateFeedURL: String = "",
-         preferMPVPlayer: Bool = true) {
+         preferMPVPlayer: Bool = false) {
         self.keepAliveEnabled = keepAliveEnabled
         self.updateFeedURL = updateFeedURL
         self.preferMPVPlayer = preferMPVPlayer
@@ -452,7 +455,7 @@ struct AppSettings: Codable, Equatable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         keepAliveEnabled = try container.decodeIfPresent(Bool.self, forKey: .keepAliveEnabled) ?? false
         updateFeedURL = try container.decodeIfPresent(String.self, forKey: .updateFeedURL) ?? ""
-        preferMPVPlayer = try container.decodeIfPresent(Bool.self, forKey: .preferMPVPlayer) ?? true
+        preferMPVPlayer = try container.decodeIfPresent(Bool.self, forKey: .preferMPVPlayer) ?? false
         webdavURL = try container.decodeIfPresent(String.self, forKey: .webdavURL) ?? ""
         webdavUsername = try container.decodeIfPresent(String.self, forKey: .webdavUsername) ?? ""
         // 旧明文原样读入（迁移标记由 AppStore 检测后触发加密重存）。

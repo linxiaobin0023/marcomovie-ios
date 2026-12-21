@@ -336,14 +336,28 @@ private final class WebViewResourcePool {
     private static let extractRulesJSON = """
     [
       {"trigger":{"url-filter":".*","resource-type":["image","font","style-sheet","media"]},"action":{"type":"block"}},
-      {"trigger":{"url-filter":".*(doubleclick|googlesyndication|google-analytics|googletagmanager|cnzz\\\\.com|hm\\\\.baidu\\\\.com|umeng\\\\.com|51\\\\.la).*"},"action":{"type":"block"}}
+      {"trigger":{"url-filter":".*doubleclick\\\\.net.*"},"action":{"type":"block"}},
+      {"trigger":{"url-filter":".*googlesyndication\\\\.com.*"},"action":{"type":"block"}},
+      {"trigger":{"url-filter":".*google-analytics\\\\.com.*"},"action":{"type":"block"}},
+      {"trigger":{"url-filter":".*googletagmanager\\\\.com.*"},"action":{"type":"block"}},
+      {"trigger":{"url-filter":".*cnzz\\\\.com.*"},"action":{"type":"block"}},
+      {"trigger":{"url-filter":".*hm\\\\.baidu\\\\.com.*"},"action":{"type":"block"}},
+      {"trigger":{"url-filter":".*umeng\\\\.com.*"},"action":{"type":"block"}},
+      {"trigger":{"url-filter":".*51\\\\.la.*"},"action":{"type":"block"}}
     ]
     """
 
     private static let sniffRulesJSON = """
     [
       {"trigger":{"url-filter":".*","resource-type":["image","font"]},"action":{"type":"block"}},
-      {"trigger":{"url-filter":".*(doubleclick|googlesyndication|google-analytics|googletagmanager|cnzz\\\\.com|hm\\\\.baidu\\\\.com|umeng\\\\.com|51\\\\.la).*"},"action":{"type":"block"}}
+      {"trigger":{"url-filter":".*doubleclick\\\\.net.*"},"action":{"type":"block"}},
+      {"trigger":{"url-filter":".*googlesyndication\\\\.com.*"},"action":{"type":"block"}},
+      {"trigger":{"url-filter":".*google-analytics\\\\.com.*"},"action":{"type":"block"}},
+      {"trigger":{"url-filter":".*googletagmanager\\\\.com.*"},"action":{"type":"block"}},
+      {"trigger":{"url-filter":".*cnzz\\\\.com.*"},"action":{"type":"block"}},
+      {"trigger":{"url-filter":".*hm\\\\.baidu\\\\.com.*"},"action":{"type":"block"}},
+      {"trigger":{"url-filter":".*umeng\\\\.com.*"},"action":{"type":"block"}},
+      {"trigger":{"url-filter":".*51\\\\.la.*"},"action":{"type":"block"}}
     ]
     """
 

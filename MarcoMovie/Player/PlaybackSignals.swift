@@ -50,27 +50,29 @@ enum PlaybackSignals {
                                budget: Double,
                                allowAutoSwitch: Bool,
                                hasFirstFrame: Bool,
-                               wantsToPlay: Bool) -> WatchdogAction {
+                               wantsToPlay: Bool,
+                               otherEngineKnownFailed: Bool = false) -> WatchdogAction {
         if hasFirstFrame || !wantsToPlay { return .wait }
         guard waited >= budget else { return .wait }
-        return allowAutoSwitch ? .switchEngine : .timeoutError
+        return (allowAutoSwitch && !otherEngineKnownFailed) ? .switchEngine : .timeoutError
     }
 
-    /// 首帧看门狗预算（秒）：mpv 探针实测可达 25s，给满 25s
-    /// 不误切慢引擎；AV 看下载速度——真在下数据（>256KB/s）
-    /// 给 15s、慢速下载 10s、有进展 8s、无进展且无速度 3s
-    /// 即切 mpv（卡 moov/Range 时等下去无意义）。
+    /// 首帧看门狗预算（秒）：
+    /// - AVPlayer 在首个分片或 moov 下完前 accessLog 为空（downloadSpeed=0），
+    ///   旧值 3s 会在 4.5s~7.5s 正常出画的流上精准误杀并引发乒乓切换；改为无进展 8s、
+    ///   有进展/下载中 12s、高速下载 15s，给足单引擎一次出画窗口。
+    /// - mpv 旧值无脑给 25s，遇官方S 类卡死流白等 25.7s；改为无进展 10s 立刻切 AVPlayer，
+    ///   已加载文件/有缓冲进展给 18s。
     static func firstFrameBudget(kind: PlayerEngineKind,
                                  noProgress: Bool,
                                  downloadSpeed: Double) -> Double {
         switch kind {
         case .mpv:
-            return 25
+            return noProgress ? 10 : 18
         case .avPlayer:
             if downloadSpeed > 256 * 1024 { return 15 }
-            if downloadSpeed > 64 * 1024 { return 10 }
-            if noProgress && downloadSpeed < 10 * 1024 { return 3 }
-            return 8
+            if downloadSpeed > 64 * 1024 || !noProgress { return 12 }
+            return 10
         }
     }
 

@@ -19,7 +19,7 @@ final class ModelTests: XCTestCase {
         let settings = AppSettings()
         XCTAssertFalse(settings.keepAliveEnabled)
         XCTAssertEqual(settings.updateFeedURL, "")
-        XCTAssertTrue(settings.preferMPVPlayer)
+        XCTAssertFalse(settings.preferMPVPlayer)
     }
 
     func testAppSettingsDecodesMissingFieldsWithDefaults() throws {
@@ -31,7 +31,7 @@ final class ModelTests: XCTestCase {
     func testAppSettingsRoundTrip() throws {
         let settings = AppSettings(keepAliveEnabled: true,
                                    updateFeedURL: "https://example.com/feed.json",
-                                   preferMPVPlayer: false)
+                                   preferMPVPlayer: true)
         XCTAssertEqual(try roundTrip(settings), settings)
     }
 

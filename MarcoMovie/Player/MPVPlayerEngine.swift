@@ -42,6 +42,10 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
     @Published private(set) var hasPlaybackRestarted = false
     /// 渲染表面（metalView）是否已挂在窗口上且尺寸有效。
     @Published private(set) var isSurfaceReady = false
+    /// 当前已加载直链（用于同集复用校验，stop 后清空）。
+    private(set) var loadedURL: String?
+    /// 当前文件是否已触发 FILE_LOADED（供首帧看门狗判断加载进展）。
+    var hasFileLoaded: Bool { fileLoaded }
 
     /// 渲染视图（CAMetalLayer 承载），供 MPVRenderView 挂载。
     let metalView = MPVMetalView()
@@ -85,6 +89,13 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
         // isSurfaceReady，hasFirstFrame 随之双向重置，不假报出画。
         metalView.onSurfaceReadyChange = { [weak self] ready in
             guard let self else { return }
+            if ready, self.metalView.voSurfaceSize.width <= 1,
+               self.metalView.bounds.width > 1 {
+                // 离屏预缓冲期间 PLAYBACK_RESTART 可能先于挂载到达，
+                // 表面首次有效挂载时补记 voSurfaceSize 保证清晰渲染。
+                self.metalView.voSurfaceSize = self.metalView.bounds.size
+                self.metalView.setNeedsLayout()
+            }
             let frame = ready && self.playbackRestarted
             guard self.isSurfaceReady != ready || self.hasFirstFrame != frame
             else { return }
@@ -152,6 +163,7 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
         guard let url = URL(string: result.url),
               ["http", "https", "file"].contains(url.scheme ?? "") else {
             let message = "播放地址不合法：\(result.url)"
+            loadedURL = nil
             errorMessage = message
             isBuffering = false
             isPlaying = false
@@ -169,6 +181,7 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
             }
             return
         }
+        loadedURL = result.url
         isBuffering = true
         state = .loading
         AppLogger.shared.log("PLAYER", "mpv load host=\(url.host ?? "local") format=\(result.format ?? "未知") headers=\(result.headers.count)个 startAt=\(Int(clampedStart))s")
@@ -183,6 +196,7 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
             self.lastDispatchedCache = -1
             self.applyHeaders(result.headers)
             if let mpv = self.mpv {
+                mpv_set_property_string(mpv, "demuxer-readahead-secs", "5")
                 let startSpec = clampedStart > 0 ? String(format: "+%.2f", clampedStart) : "none"
                 mpv_set_property_string(mpv, "start", startSpec)
                 // 显式 pause=!wantsToPlay，不继承上一文件的 pause 残留。
@@ -207,6 +221,43 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
     func pause() {
         wantsToPlay = false
         setPaused(true)
+    }
+
+    /// 彻底停止 mpv 当前文件拉流并断开底层 HTTP 连接，防止切引擎/离页/超时后僵尸流继续抢占带宽或死循环重连。
+    func stop() {
+        loadGeneration += 1
+        let generation = loadGeneration
+        wantsToPlay = false
+        isPaused = true
+        isPlaying = false
+        isBuffering = false
+        hasFirstFrame = false
+        hasPlaybackRestarted = false
+        playbackRestarted = false
+        fileLoaded = false
+        pausedForCache = false
+        loadedURL = nil
+        loadStartedAt = nil
+        firstFrameLogged = false
+        pendingStartAt = 0
+        currentTime = 0
+        duration = 0
+        bufferedTime = 0
+        videoSize = .zero
+        metalView.videoSize = .zero
+        pendingVideoWidth = 0
+        pendingVideoHeight = 0
+        tracks = []
+        errorMessage = nil
+        seekHoldTarget = nil
+        seekHoldDeadline = nil
+        state = .idle
+        mpvQueue.async { [weak self] in
+            guard let self else { return }
+            self.eventGeneration = generation
+            guard self.mpv != nil else { return }
+            _ = self.command(["stop"])
+        }
     }
 
     func seek(to seconds: Double) {
@@ -333,29 +384,36 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             return dir.path
         }()
+        #if targetEnvironment(simulator)
+        let hwdecValue = "no"
+        #else
+        let hwdecValue = "videotoolbox"
+        #endif
         let options: [(String, String)] = [
             ("config", "no"),
             ("vo", "gpu-next"),
             ("gpu-api", "vulkan"),
             ("gpu-context", "moltenvk"),
             ("gpu-shader-cache-dir", shaderCacheDir),
-            ("hwdec", "videotoolbox"),
+            ("hwdec", hwdecValue),
             ("keep-open", "yes"),
             ("idle", "yes"),
-            ("osc", "no"),
             ("input-default-bindings", "no"),
             ("input-vo-keyboard", "no"),
-            ("ytdl", "no"),
             ("cache", "yes"),
             ("cache-pause-initial", "no"),
             ("cache-pause-wait", "0"),
             ("demuxer-max-bytes", "64MiB"),
             ("demuxer-max-back-bytes", "16MiB"),
-            ("demuxer-readahead-secs", "20"),
+            // 首帧前先控制预读为 5s，首帧出画后再升至 20s，减少起播阶段带宽竞争。
+            ("demuxer-readahead-secs", "5"),
+            // 4K HLS 实测 64KB/0.3s 偶发 AAC 采样率探不出，保持 128KB/0.5s 兼顾首帧与稳健性。
             ("demuxer-lavf-probesize", "131072"),
             ("demuxer-lavf-analyzeduration", "0.5"),
-            ("stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_delay_max=2,http_persistent=1"),
-            ("network-timeout", "12"),
+            // 去掉 reconnect_streamed=1 避免分片 EOF 触发 0s 无限重连死循环（实测刷屏 60s+）；
+            // 仅保留有限次断线重连 + 长连接复用。
+            ("stream-lavf-o", "reconnect=1,reconnect_delay_max=1,reconnect_max_retries=2,http_persistent=1"),
+            ("network-timeout", "8"),
             // 源站分片常挂自签/过期/域名不符证书（真机 m3u8 全灭
             // tls Peer certificate failed）；TVBox 源不可信模型下
             // 与安卓 mpv/Exo 一致不校验证书，否则整类线路不可播。
@@ -365,7 +423,7 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
             // 续播 start 精确 seek 要从关键帧逐帧解码到落点，4K 明显
             // 拖首帧；关 hr-seek 落邻近关键帧即播（与 seek 命令一致）。
             ("hr-seek", "no"),
-            ("sub-auto", "fuzzy"),
+            ("sub-auto", "no"),
         ]
         for (name, value) in options {
             let rc = mpv_set_option_string(handle, name, value)
@@ -588,6 +646,11 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
                     self.firstFrameLogged = true
                     let ms = Int(Date().timeIntervalSince(start) * 1000)
                     AppLogger.shared.log("PLAYER", "mpv 首帧(playback-restart) load→首帧=\(ms)ms")
+                    // 首帧已出，把预读缓冲从 5s 恢复到 20s 增强抗抖动。
+                    self.mpvQueue.async { [weak self] in
+                        guard let self, let mpv = self.mpv else { return }
+                        mpv_set_property_string(mpv, "demuxer-readahead-secs", "20")
+                    }
                 }
                 self.refreshState()
             }
@@ -837,6 +900,8 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
     @Published private(set) var hasFirstFrame = false
     @Published private(set) var hasPlaybackRestarted = false
     @Published private(set) var isSurfaceReady = false
+    private(set) var loadedURL: String?
+    var hasFileLoaded: Bool { false }
     private(set) var wantsToPlay = false
     private var loadGeneration = 0
     var secondsSinceLoad: TimeInterval { 0 }
@@ -864,6 +929,17 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
         wantsToPlay = false
         isPlaying = false
         AppLogger.shared.log("PLAYER", "MPVPlayerEngine 占位 pause（无操作）")
+    }
+
+    func stop() {
+        wantsToPlay = false
+        isPlaying = false
+        isBuffering = false
+        hasFirstFrame = false
+        hasPlaybackRestarted = false
+        loadedURL = nil
+        errorMessage = nil
+        state = .idle
     }
 
     func seek(to seconds: Double) {

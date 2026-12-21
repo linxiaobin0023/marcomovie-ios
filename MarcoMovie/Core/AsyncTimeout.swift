@@ -38,8 +38,9 @@ enum AsyncTimeout {
             try? await Task.sleep(
                 nanoseconds: UInt64(max(seconds, 0) * 1_000_000_000))
             guard !Task.isCancelled else { return }
-            workTask.cancel()
+            // 先提交 TimeoutError 再取消 workTask，避免 workTask 抢先抛出 CancellationError 覆盖超时错误。
             resumeOnce(.failure(TimeoutError(seconds: seconds)))
+            workTask.cancel()
         }
 
         return try await withTaskCancellationHandler {

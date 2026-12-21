@@ -130,7 +130,7 @@ final class AppStore: ObservableObject {
         }
     }
 
-    private static let currentVersion = 3
+    private static let currentVersion = 4
     private let fileURL: URL
     private let saveQueue = DispatchQueue(label: "app.marcomovie.store.save", qos: .utility)
     private var pendingSaveWork: DispatchWorkItem?
@@ -193,13 +193,20 @@ final class AppStore: ObservableObject {
             reconcileCurrentSource()
             AppLogger.shared.log("STORE", "已加载 store.json v\(file.version)：源 \(sources.count) / 收藏 \(favorites.count) / 历史 \(history.count)")
 
-            // 仅对 v1/v2 旧版本做一次明文凭据迁移检测，升级为 v3 后冷启动零正则扫描。
+            // v3 → v4 一次性迁移：将默认播放器从旧版 preferMPV=true 切回系统 AVPlayer 秒播
+            // （用户后续在设置页手动开启 preferMPV 仍会持久化生效）。
+            if file.version < 4, settings.preferMPVPlayer {
+                settings.preferMPVPlayer = false
+                AppLogger.shared.log("STORE", "v\(file.version)→v4 迁移：默认播放器切为系统 AVPlayer（MP4/HLS 秒播）")
+            }
+
+            // 仅对 v1/v2 旧版本做一次明文凭据迁移检测，升级后冷启动零正则扫描。
             if file.version < Self.currentVersion {
                 let rawCopy = data
+                let oldVersion = file.version
                 saveQueue.async { [weak self] in
                     guard let self else { return }
-                    let needsMigration = AppSettings.storedJSONHasPlaintextSecrets(rawCopy)
-                    if needsMigration {
+                    if oldVersion < 3, AppSettings.storedJSONHasPlaintextSecrets(rawCopy) {
                         AppLogger.shared.log("STORE", "检测到旧版明文凭据，后台加密迁移升级至 v\(Self.currentVersion)")
                     }
                     DispatchQueue.main.async {

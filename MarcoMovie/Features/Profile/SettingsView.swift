@@ -38,7 +38,7 @@ struct SettingsView: View {
                 MMToggleRow(title: "下载时后台保活", isOn: keepAliveBinding)
             }
             MMFormSection(title: "播放",
-                          footer: "关闭则使用系统 AVPlayer。MPV 对格式与字幕兼容性更好。") {
+                          footer: "关闭时 MP4/HLS 优先用系统 AVPlayer 硬解秒播（不兼容格式自动切 MPV）；开启后 MP4 也优先走 MPV。") {
                 MMToggleRow(title: "优先 MPV 播放器", isOn: binding(\.preferMPVPlayer))
             }
             MMFormSection(title: "更新",

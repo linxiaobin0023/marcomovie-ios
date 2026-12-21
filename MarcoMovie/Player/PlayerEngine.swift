@@ -25,6 +25,9 @@ protocol PlayerEngine: AnyObject {
     /// 暂停播放（保留进度）。
     func pause()
 
+    /// 彻底停止播放并释放当前网络拉流/缓冲，避免切引擎、切集或离页后后台僵尸下载抢占带宽。
+    func stop()
+
     /// 跳转到指定秒数。
     func seek(to seconds: Double)
 }
@@ -73,6 +76,22 @@ final class PlayerSession: ObservableObject {
     func pauseAll() {
         avEngine.pause()
         mpvEngine.pause()
+    }
+
+    /// 彻底停止双引擎拉流并清空会话记录（关闭小窗/离页/切集/超时用）。
+    func stopAll() {
+        avEngine.stop()
+        mpvEngine.stop()
+        activeURL = nil
+        activeKind = nil
+    }
+
+    /// 停止非活动引擎，杜绝双引擎并发抢占限速带宽。
+    func stopInactive(keeping kind: PlayerEngineKind) {
+        switch kind {
+        case .avPlayer: mpvEngine.stop()
+        case .mpv: avEngine.stop()
+        }
     }
 }
 

@@ -118,9 +118,11 @@ enum EngineFailureMemory {
     private static func key(kind: PlayerEngineKind, result: PlayResult) -> String {
         // 含 line 参数：同 host 不同线路后端不同，一条线失败不能
         // 封杀同 host 全部同格式线路（逐线验证实测）。
-        let line = URLComponents(string: result.url)?.queryItems?
+        // 优先读 302 预解析前的 sourceURL，保留原始 host 与 line 标识。
+        let keyURL = result.sourceURL ?? result.url
+        let line = URLComponents(string: keyURL)?.queryItems?
             .first(where: { $0.name == "line" })?.value ?? ""
-        return "\(URL(string: result.url)?.host ?? "?")|\(formatClass(result))|\(line)|\(kind.rawValue)"
+        return "\(URL(string: keyURL)?.host ?? "?")|\(formatClass(result))|\(line)|\(kind.rawValue)"
     }
     static func recordFailure(kind: PlayerEngineKind, result: PlayResult) {
         failures[key(kind: kind, result: result)] = Date()
