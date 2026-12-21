@@ -10,29 +10,60 @@ final class PosterImageCache {
     static let shared = PosterImageCache()
     private let cache = NSCache<NSString, UIImage>()
 
-    private init() {
-        cache.countLimit = 240
-        cache.totalCostLimit = 64 * 1024 * 1024 // 64 MB 解码后像素上限
+    /// 统一海报缓存档位：仅保留 480（卡片/Hero/列表/历史/收藏）与 960（详情大图）两档，
+    /// 彻底消除 420 / 480 / 240 / 180 跨视图不同 maxPixel 导致的缓存未命中与重复下载。
+    static func canonicalMaxPixel(_ requested: Int) -> Int {
+        requested > 480 ? 960 : 480
     }
 
+    private init() {
+        cache.countLimit = 400
+        cache.totalCostLimit = 96 * 1024 * 1024 // 96 MB 解码后像素上限
+    }
+
+    /// 精确或更高清档位命中（请求 480 时可直接复用已缓存的 960 大图）。
     func image(for url: URL, maxPixel: Int = 480) -> UIImage? {
-        cache.object(forKey: key(url: url, maxPixel: maxPixel))
-            ?? (maxPixel <= 480 ? cache.object(forKey: key(url: url, maxPixel: 960)) : nil)
+        let tier = Self.canonicalMaxPixel(maxPixel)
+        if let exact = cache.object(forKey: key(url: url, tier: tier)) {
+            return exact
+        }
+        if tier <= 480 {
+            return cache.object(forKey: key(url: url, tier: 960))
+        }
+        return nil
+    }
+
+    /// 展示层即时可用图：详情大图（960）就绪前直接复用已缓存的 480 图，零灰框闪烁并后台无缝升级 960。
+    func bestAvailableImage(for url: URL, maxPixel: Int = 480) -> UIImage? {
+        if let exact = image(for: url, maxPixel: maxPixel) {
+            return exact
+        }
+        let tier = Self.canonicalMaxPixel(maxPixel)
+        if tier > 480 {
+            return cache.object(forKey: key(url: url, tier: 480))
+        }
+        return nil
     }
 
     func store(_ image: UIImage, for url: URL, maxPixel: Int = 480) {
+        let tier = Self.canonicalMaxPixel(maxPixel)
         let cost = Int(image.size.width * image.scale * image.size.height * image.scale * 4)
-        cache.setObject(image, forKey: key(url: url, maxPixel: maxPixel), cost: max(cost, 1))
+        cache.setObject(image, forKey: key(url: url, tier: tier), cost: max(cost, 1))
     }
 
-    private func key(url: URL, maxPixel: Int) -> NSString {
-        "\(maxPixel)|\(url.absoluteString)" as NSString
+    func removeAllForTests() {
+        cache.removeAllObjects()
+    }
+
+    private func key(url: URL, tier: Int) -> NSString {
+        "\(tier)|\(url.absoluteString)" as NSString
     }
 }
 
 /// 独立海报网络与解码管线：
-/// - 延迟后台建独立 URLSession（12 并发/域 + 180MB 磁盘 URLCache），冷启首帧零主线程 SQLite 初始化；
-/// - 成品缩略图 L2 磁盘缓存（~15–30KB 已降采样+去黑边 JPEG），冷启与淘汰后免重读 1.8MB 原图与重跑去黑边；
+/// - 统一 480 / 960 双档持久化缩略图缓存（`BingTVPosterThumbs`），跨页面 100% 共享、不受 CDN Cache-Control 影响；
+/// - 冷启动支持首屏同步零灰框预热（<=4ms 硬预算）+ 并发 `.userInteractive` 本地盘预水合；
+/// - 延迟后台建独立 URLSession（12 并发/域 + 120MB 磁盘 URLCache），冷启首帧零主线程 SQLite 初始化；
 /// - in-flight 并发合并 + 64px 快速黑边探针（95%+ 无黑边海报零全图 CGContext.draw）；
 /// - ImageIO 后台降采样 + `preparingForDisplay()` 后台解码，主线程零解码掉帧。
 final class PosterImageLoader {
@@ -42,6 +73,9 @@ final class PosterImageLoader {
     private var _session: URLSession?
     private let thumbDir: URL
     private let thumbWriteQueue = DispatchQueue(label: "app.marcomovie.poster.thumb", qos: .utility)
+    private let prehydrateQueue = DispatchQueue(label: "app.marcomovie.poster.prehydrate",
+                                                qos: .userInteractive,
+                                                attributes: .concurrent)
     private static let hexTable: [UInt8] = Array("0123456789abcdef".utf8)
     private let lock = NSLock()
     private var inFlight: [String: Task<UIImage?, Never>] = [:]
@@ -87,11 +121,130 @@ final class PosterImageLoader {
         return thumbDir.appendingPathComponent("\(hex).jpg")
     }
 
-    func load(url: URL, maxPixel: Int = 480) async -> UIImage? {
-        if let hit = PosterImageCache.shared.image(for: url, maxPixel: maxPixel) {
+    /// 磁盘成品缩略图是否已存在（含 480 请求复用 960 大图）。
+    func hasDiskThumb(url: URL, maxPixel: Int = 480) -> Bool {
+        let tier = PosterImageCache.canonicalMaxPixel(maxPixel)
+        let primary = thumbURL(for: "\(tier)|\(url.absoluteString)")
+        if FileManager.default.fileExists(atPath: primary.path) { return true }
+        if tier <= 480 {
+            let highRes = thumbURL(for: "960|\(url.absoluteString)")
+            return FileManager.default.fileExists(atPath: highRes.path)
+        }
+        return false
+    }
+
+    private func readCachedThumbFromDisk(url: URL, tier: Int) -> UIImage? {
+        let primary = thumbURL(for: "\(tier)|\(url.absoluteString)")
+        if let thumbData = try? Data(contentsOf: primary),
+           let fastImg = Self.decodePreparedThumb(data: thumbData) {
+            return fastImg
+        }
+        if tier <= 480 {
+            let highRes = thumbURL(for: "960|\(url.absoluteString)")
+            if let thumbData = try? Data(contentsOf: highRes),
+               let fastImg = Self.decodePreparedThumb(data: thumbData) {
+                return fastImg
+            }
+        }
+        return nil
+    }
+
+    /// 同步快读本地成品缩略图并写入内存缓存（零网络、零 URLCache SQLite，仅用于冷启动首屏 Hero 零灰框直出）。
+    @discardableResult
+    func loadThumbSyncIfCached(url: URL, maxPixel: Int = 480) -> UIImage? {
+        let tier = PosterImageCache.canonicalMaxPixel(maxPixel)
+        if let hit = PosterImageCache.shared.image(for: url, maxPixel: tier) {
             return hit
         }
-        let key = "\(maxPixel)|\(url.absoluteString)"
+        guard let fastImg = readCachedThumbFromDisk(url: url, tier: tier) else { return nil }
+        PosterImageCache.shared.store(fastImg, for: url, maxPixel: tier)
+        return fastImg
+    }
+
+    /// 冷启动首屏预水合：前 `syncCount` 张（Hero 首图 + 接着看首卡）在严格时间预算内同步解码进内存
+    /// 实现第 0 帧零灰框直出；其余首屏可见海报并发从本地 `BingTVPosterThumbs` 预读进内存（零网络）。
+    func prehydrateVisibleFromDisk(urls: [String?],
+                                   maxPixel: Int = 480,
+                                   syncCount: Int = 2,
+                                   syncBudgetMs: Double = 4.0) {
+        let tier = PosterImageCache.canonicalMaxPixel(maxPixel)
+        var uniqueURLs: [URL] = []
+        uniqueURLs.reserveCapacity(urls.count)
+        var seen = Set<String>()
+        for raw in urls {
+            guard let url = PosterView.normalizedURL(raw),
+                  seen.insert(url.absoluteString).inserted else { continue }
+            if PosterImageCache.shared.image(for: url, maxPixel: tier) == nil {
+                uniqueURLs.append(url)
+            }
+        }
+        guard !uniqueURLs.isEmpty else { return }
+
+        let deadline = CFAbsoluteTimeGetCurrent() + syncBudgetMs / 1000.0
+        var asyncStart = 0
+        for idx in 0..<min(syncCount, uniqueURLs.count) {
+            if idx > 0 && CFAbsoluteTimeGetCurrent() >= deadline { break }
+            _ = loadThumbSyncIfCached(url: uniqueURLs[idx], maxPixel: tier)
+            asyncStart = idx + 1
+        }
+        guard asyncStart < uniqueURLs.count else { return }
+        let remaining = Array(uniqueURLs[asyncStart...])
+        prehydrateQueue.async { [weak self] in
+            guard let self else { return }
+            DispatchQueue.concurrentPerform(iterations: remaining.count) { i in
+                let url = remaining[i]
+                if PosterImageCache.shared.image(for: url, maxPixel: tier) != nil { return }
+                if let img = self.readCachedThumbFromDisk(url: url, tier: tier) {
+                    PosterImageCache.shared.store(img, for: url, maxPixel: tier)
+                }
+            }
+        }
+    }
+
+    /// 定期裁剪本地成品缩略图缓存上限（由 AppDelegate 启动 3s 后后台触发，LRU 淘汰最久未访问文件）。
+    @discardableResult
+    func trimDiskThumbCacheIfNeeded(maxBytes: Int64 = 80 * 1024 * 1024, maxFiles: Int = 2000) -> Int {
+        let fm = FileManager.default
+        guard let urls = try? fm.contentsOfDirectory(
+            at: thumbDir,
+            includingPropertiesForKeys: [.fileSizeKey, .contentAccessDateKey, .contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else { return 0 }
+
+        var entries: [(url: URL, size: Int64, date: Date)] = []
+        entries.reserveCapacity(urls.count)
+        var totalBytes: Int64 = 0
+        for fileURL in urls {
+            let values = try? fileURL.resourceValues(forKeys: [.fileSizeKey, .contentAccessDateKey, .contentModificationDateKey])
+            let size = Int64(values?.fileSize ?? 0)
+            let date = values?.contentAccessDate ?? values?.contentModificationDate ?? .distantPast
+            totalBytes += size
+            entries.append((fileURL, size, date))
+        }
+        guard totalBytes > maxBytes || entries.count > maxFiles else { return 0 }
+
+        entries.sort { $0.date < $1.date }
+        let targetBytes = Int64(Double(maxBytes) * 0.8)
+        let targetFiles = Int(Double(maxFiles) * 0.8)
+        var remainingFiles = entries.count
+        var removed = 0
+        for entry in entries {
+            if totalBytes <= targetBytes && remainingFiles <= targetFiles { break }
+            if (try? fm.removeItem(at: entry.url)) != nil {
+                totalBytes -= entry.size
+                remainingFiles -= 1
+                removed += 1
+            }
+        }
+        return removed
+    }
+
+    func load(url: URL, maxPixel: Int = 480) async -> UIImage? {
+        let tier = PosterImageCache.canonicalMaxPixel(maxPixel)
+        if let hit = PosterImageCache.shared.image(for: url, maxPixel: tier) {
+            return hit
+        }
+        let key = "\(tier)|\(url.absoluteString)"
         let sharedTask: Task<UIImage?, Never> = lock.withLock {
             if let existing = inFlight[key] {
                 return existing
@@ -99,10 +252,9 @@ final class PosterImageLoader {
             let thumbFile = thumbURL(for: key)
             let task = Task.detached(priority: .userInitiated) { [weak self] () -> UIImage? in
                 guard let self else { return nil }
-                // L2 成品缩略图快速命中：已降采样且已去黑边（~15-30KB），免去读 1.8MB 原图和去黑边。
-                if let thumbData = try? Data(contentsOf: thumbFile),
-                   let fastImg = Self.decodePreparedThumb(data: thumbData) {
-                    PosterImageCache.shared.store(fastImg, for: url, maxPixel: maxPixel)
+                // L2 成品缩略图快速命中（含 480 复用 960）：已降采样且已去黑边（~15-30KB），零网络免重解码。
+                if let fastImg = self.readCachedThumbFromDisk(url: url, tier: tier) {
+                    PosterImageCache.shared.store(fastImg, for: url, maxPixel: tier)
                     return fastImg
                 }
                 let session = self.getSession()
@@ -119,11 +271,11 @@ final class PosterImageLoader {
                     if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
                         return nil
                     }
-                    guard let image = Self.decodeDownsampled(data: data, maxPixel: maxPixel) else {
+                    guard let image = Self.decodeDownsampled(data: data, maxPixel: tier) else {
                         return nil
                     }
-                    PosterImageCache.shared.store(image, for: url, maxPixel: maxPixel)
-                    // 后台写入轻量缩略图缓存（不透明图写 JPEG ~20KB，透明图跳过以免丢 alpha）。
+                    PosterImageCache.shared.store(image, for: url, maxPixel: tier)
+                    // 后台持久化轻量成品图（不透明写 JPEG ~20KB，含透明通道写 PNG，100% 跨重启持久化）。
                     self.persistThumbAsync(image: image, to: thumbFile)
                     return image
                 } catch {
@@ -143,20 +295,49 @@ final class PosterImageLoader {
         return result
     }
 
-    private func persistThumbAsync(image: UIImage, to fileURL: URL) {
-        thumbWriteQueue.async {
-            if let alpha = image.cgImage?.alphaInfo {
-                switch alpha {
-                case .first, .last, .premultipliedFirst, .premultipliedLast, .alphaOnly:
-                    // 保留透明通道的稀少海报走原始 URLCache，避免 JPEG 涂黑底。
-                    if Self.imageHasActualTransparency(image.cgImage) { return }
-                default:
-                    break
-                }
+    /// 供测试直接写入成品缩略图并同步落盘验证跨重启与跨尺寸命中。
+    func persistThumbSyncForTests(_ image: UIImage, for url: URL, maxPixel: Int = 480) {
+        let tier = PosterImageCache.canonicalMaxPixel(maxPixel)
+        let file = thumbURL(for: "\(tier)|\(url.absoluteString)")
+        thumbWriteQueue.sync {
+            try? FileManager.default.createDirectory(at: thumbDir, withIntermediateDirectories: true)
+            if let data = Self.encodedThumbData(for: image) {
+                try? data.write(to: file, options: .atomic)
             }
-            guard let jpeg = image.jpegData(compressionQuality: 0.84) else { return }
-            try? jpeg.write(to: fileURL, options: .atomic)
         }
+    }
+
+    func removeDiskThumbForTests(url: URL, maxPixel: Int = 480) {
+        let tier = PosterImageCache.canonicalMaxPixel(maxPixel)
+        let file = thumbURL(for: "\(tier)|\(url.absoluteString)")
+        thumbWriteQueue.sync {
+            try? FileManager.default.removeItem(at: file)
+        }
+    }
+
+    private func persistThumbAsync(image: UIImage, to fileURL: URL) {
+        thumbWriteQueue.async { [thumbDir] in
+            guard let encoded = Self.encodedThumbData(for: image) else { return }
+            if (try? encoded.write(to: fileURL, options: .atomic)) == nil {
+                try? FileManager.default.createDirectory(at: thumbDir, withIntermediateDirectories: true)
+                try? encoded.write(to: fileURL, options: .atomic)
+            }
+        }
+    }
+
+    private static func encodedThumbData(for image: UIImage) -> Data? {
+        if let alpha = image.cgImage?.alphaInfo {
+            switch alpha {
+            case .first, .last, .premultipliedFirst, .premultipliedLast, .alphaOnly:
+                // 极少数透明海报保留 PNG 字节（ImageIO 按魔数识别解码），同样 100% 落盘持久化。
+                if imageHasActualTransparency(image.cgImage) {
+                    return image.pngData()
+                }
+            default:
+                break
+            }
+        }
+        return image.jpegData(compressionQuality: 0.85)
     }
 
     private static func imageHasActualTransparency(_ cg: CGImage?) -> Bool {
@@ -191,13 +372,17 @@ final class PosterImageLoader {
         return ui.preparingForDisplay() ?? ui
     }
 
-    /// 后台预取海报（不阻塞主流程）。
+    /// 后台预取海报落盘（已命中内存或本地成品缩略图的自动跳过，零冗余解码与请求）。
     func prefetch(urls: [String?], maxPixel: Int = 480) {
+        let tier = PosterImageCache.canonicalMaxPixel(maxPixel)
+        var seen = Set<String>()
         for raw in urls {
-            guard let url = PosterView.normalizedURL(raw) else { continue }
-            if PosterImageCache.shared.image(for: url, maxPixel: maxPixel) != nil { continue }
+            guard let url = PosterView.normalizedURL(raw),
+                  seen.insert(url.absoluteString).inserted else { continue }
+            if PosterImageCache.shared.image(for: url, maxPixel: tier) != nil { continue }
+            if hasDiskThumb(url: url, maxPixel: tier) { continue }
             Task.detached(priority: .utility) {
-                _ = await PosterImageLoader.shared.load(url: url, maxPixel: maxPixel)
+                _ = await PosterImageLoader.shared.load(url: url, maxPixel: tier)
             }
         }
     }
@@ -410,7 +595,7 @@ struct PosterView: View {
         if let loadedImage, loadedURLString == urlKey {
             return loadedImage
         }
-        if let url { return PosterImageCache.shared.image(for: url, maxPixel: maxPixel) }
+        if let url { return PosterImageCache.shared.bestAvailableImage(for: url, maxPixel: maxPixel) }
         return nil
     }
 
@@ -443,9 +628,11 @@ struct PosterView: View {
     }
 
     private func load() async {
-        // URL 变化（cell 复用/刷新换图）：先清旧图，避免旧海报冒充新条目。
-        loadedImage = nil
-        loadedURLString = nil
+        // URL 变化（cell 复用/刷新换图）：仅在确实换 URL 时清旧图，避免同图重触发闪烁。
+        if loadedURLString != urlKey {
+            loadedImage = nil
+            loadedURLString = nil
+        }
         loadFailed = false
         guard let url, let requested = urlKey else { return }
         if let cached = PosterImageCache.shared.image(for: url, maxPixel: maxPixel) {
@@ -454,13 +641,17 @@ struct PosterView: View {
             onImageLoaded?(cached)
             return
         }
+        // 详情大图（960）未就绪前，先用已缓存的 480 图回传主色提取，同时后台无缝拉取 960。
+        if let preview = PosterImageCache.shared.bestAvailableImage(for: url, maxPixel: maxPixel) {
+            onImageLoaded?(preview)
+        }
         let image = await PosterImageLoader.shared.load(url: url, maxPixel: maxPixel)
         guard !Task.isCancelled, requested == self.urlKey else { return }
         if let image {
             loadedImage = image
             loadedURLString = requested
             onImageLoaded?(image)
-        } else {
+        } else if PosterImageCache.shared.bestAvailableImage(for: url, maxPixel: maxPixel) == nil {
             loadFailed = true
         }
     }

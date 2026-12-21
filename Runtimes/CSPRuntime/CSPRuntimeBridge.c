@@ -1,39 +1,87 @@
-// JNI C 桥实现：JNI_CreateJavaVM 起 OpenJDK Zero，调用 SpiderHost 静态方法。
-// 仅 MM_CSP_JVM 开启时编译（project.yml CSP JVM 块注入
-// GCC_PREPROCESSOR_DEFINITIONS）；降级剥离时本文件为空。
+// CSPRuntime.framework JNI C 桥：按需 dlopen 加载 OpenJDK Zero JVM（冷启动零预加载、零静态构造器）。
+// 所有内部拦截（dlopen / mprotect）均声明为 hidden，仅作用于本框架内静态链入的 libdevice.a / libsim.a，
+// 绝不污染宿主进程或其他框架。
 #ifdef MM_CSP_JVM
-#include "JvmBridge.h"
 #include "jni.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <stdbool.h>
 #include <pthread.h>
 #include <errno.h>
 #include <dlfcn.h>
 #include <sys/mman.h>
 
-// ---- mprotect 可执行页降级（CodeCache 点火修复，2026-12-18 实测）----
-// ios-tools 的 OpenJDK Zero 快照缺 Nucleus jdk-mobile 的 os_bsd.cpp
-// 补丁（code cache 改 RW commit）：HotSpot 初始化 CodeCache 时
-// os::pd_commit_memory(exec=true) 对 PROT_NONE 预留区 mprotect RWX，
-// iOS/模拟器无 JIT entitlement 且映射未带 MAP_JIT，内核一律
-// EACCES，于是 JNI_CreateJavaVM 在初始化期退出
-// "Could not reserve enough space in CodeCache (160K)"。
-// VM options（-Xint/-XX:-UseCompiler/-XX:-SegmentedCodeCache/
-// InitialCodeCacheSize 极小/UseCodeCacheFlushing）与 ad-hoc 签名带
-// allow-jit/allow-unsigned-executable-memory entitlements 均无效
-// （模拟器 harness 逐项实测）；hardened runtime 签名在模拟器直接
-// DYLD 崩溃。Zero 纯解释、从不执行 CodeCache 内容，RW 足够。
-// 本文件定义 mprotect 拦截主二进制内静态链入代码（HotSpot）的
-// 调用：带 PROT_EXEC 的请求被拒时去掉 EXEC 重试；成功路径与
-// 非 EXEC 请求原样透传。动态框架（mpv/Python 等）经两级命名空间
-// 绑定 libSystem，不受影响。
+// 导出函数前向声明（供 dladdr 定位本框架路径）
+bool mm_jvm_start(const char *javaHome, const char *hostJar, const char *workDir,
+                  char *errBuf, int errBufLen);
+bool mm_jvm_is_started(void);
+char *mm_jvm_call_host(const char *method, const char *arg1, const char *arg2,
+                       char *errBuf, int errBufLen);
+void mm_jvm_free_str(char *ptr);
+void mm_jvm_set_self_handle(void *handle);
+
+// ---- dlopen(NULL, ...) 重定向到 CSPRuntime 自身句柄 ----
+// OpenJDK Zero 的 os::get_default_process_handle()（os_posix.o）与
+// _getProcessHandle()（jni_util_md.o）硬编码调用 dlopen(NULL, RTLD_FIRST)。
+// 在 Darwin dyld4 上 dlopen(NULL, RTLD_FIRST) 返回 RTLD_MAIN_ONLY，仅搜索主程序、
+// 即使宿主以 RTLD_GLOBAL 加载框架也绝对搜不到框架内的 _JIMAGE_* / _JNI_OnLoad_* / _Java_*！
+// 优先返回宿主 dlopen CSPRuntime.framework 后直传的原始句柄（完全免疫 LiveContainer 路径重映射），
+// 回退使用 dladdr + RTLD_NOLOAD 获取自身句柄，确保全部 JNI/JIMAGE/ZIP 符号零延迟命中。
+static void *g_self_handle = NULL;
+static void *(*g_real_dlopen)(const char *, int) = NULL;
+static pthread_once_t g_dlopen_once = PTHREAD_ONCE_INIT;
+static void *resolve_system_symbol(const char *name, const void *self_fn) {
+    // 本框架内的 dlopen/mprotect 均为 hidden（不进导出表），先查 RTLD_DEFAULT
+    // 再回退 RTLD_NEXT，可 100% 命中 libSystem/libdyld 真实现（避免后置 dlopen 时 RTLD_NEXT 返回 NULL）。
+    void *fn = dlsym(RTLD_DEFAULT, name);
+    if (fn && fn != self_fn) return fn;
+    fn = dlsym(RTLD_NEXT, name);
+    if (fn && fn != self_fn) return fn;
+    return NULL;
+}
+
+__attribute__((visibility("hidden")))
+void *dlopen(const char *path, int mode);
+__attribute__((visibility("hidden")))
+int mprotect(void *addr, size_t len, int prot);
+
+static void resolve_real_dlopen(void) {
+    g_real_dlopen = (void *(*)(const char *, int))resolve_system_symbol("dlopen", (const void *)&dlopen);
+}
+
+__attribute__((visibility("default")))
+void mm_jvm_set_self_handle(void *handle) {
+    if (handle) g_self_handle = handle;
+}
+
+__attribute__((visibility("hidden")))
+void *dlopen(const char *path, int mode) {
+    pthread_once(&g_dlopen_once, resolve_real_dlopen);
+    if (!g_real_dlopen) return NULL;
+    if (path == NULL) {
+        if (g_self_handle) return g_self_handle;
+        Dl_info info;
+        if (dladdr((const void *)&mm_jvm_start, &info) && info.dli_fname) {
+            void *self_handle = g_real_dlopen(info.dli_fname, RTLD_NOLOAD | RTLD_LAZY);
+            if (self_handle) {
+                g_self_handle = self_handle;
+                return self_handle;
+            }
+        }
+    }
+    return g_real_dlopen(path, mode);
+}
+
+// ---- mprotect 可执行页降级（CodeCache 点火修复，仅框架内部生效）----
+// Zero 纯解释、从不执行 CodeCache 内容，RW 足够；iOS/模拟器无 JIT 权限时 RWX 被拒 EACCES，
+// 拦截后去掉 PROT_EXEC 重试即可正常点火。
 static int (*g_real_mprotect)(void *, size_t, int) = NULL;
 static pthread_once_t g_mprotect_once = PTHREAD_ONCE_INIT;
 static void resolve_real_mprotect(void) {
-    g_real_mprotect =
-        (int (*)(void *, size_t, int))dlsym(RTLD_NEXT, "mprotect");
+    g_real_mprotect = (int (*)(void *, size_t, int))resolve_system_symbol("mprotect", (const void *)&mprotect);
 }
+__attribute__((visibility("hidden")))
 int mprotect(void *addr, size_t len, int prot) {
     pthread_once(&g_mprotect_once, resolve_real_mprotect);
     if (!g_real_mprotect) { errno = ENOSYS; return -1; }
@@ -51,23 +99,11 @@ int mprotect(void *addr, size_t len, int prot) {
     return rc;
 }
 
-// OpenJDK.xcframework 的 symbol_keeper.o：调用它强制保留
-// libjava/libnet/libnio/libzip/libjimage 的静态 JNI 注册符号，
-// 必须在 JNI_CreateJavaVM 之前调用（scripts/openjdk-接入说明.md）。
+// OpenJDK.xcframework 的 symbol_keeper.o：强制保留静态 JNI 注册符号。
 extern void loadfunctions(void);
 
-// ---- name-bound JNI native 保活 ----
-// libnet 等静态库里一批 native 方法不走 RegisterNatives，而是
-// HotSpot 首次调用时按 Java_<类>_<方法> 符号名在主二进制里
-// dlsym 绑定；symbol_keeper 的 loadfunctions 只保住注册型符号，
-// 这批对象文件没人引用就被链接器丢弃，调用时抛
-// UnsatisfiedLinkError（2026-12-19 模拟器 homeContent 实测：
-// Inet6AddressImpl.lookupAllHostAddr，DNS 解析第一步）。
-// 下表为 libsim.a 与 App 二进制符号差集的全部 26 个 name-bound
-// native（Inet4/6AddressImpl、NetworkInterface、sun.net、
-// Console）；取地址引用强制拉入对应对象文件。换 OpenJDK 快照时
-// 须重算差集（strings libsim.a | grep _Java_ 与 nm App 对比）。
-#define MM_KEEP_JNI_SYMBOL(name) extern char name; 
+// ---- name-bound JNI native 保活（全部 26 个 libnet/Console 按名绑定符号）----
+#define MM_KEEP_JNI_SYMBOL(name) extern char name;
 MM_KEEP_JNI_SYMBOL(Java_java_io_Console_ttyStatus)
 MM_KEEP_JNI_SYMBOL(Java_java_net_Inet4AddressImpl_getHostByAddr)
 MM_KEEP_JNI_SYMBOL(Java_java_net_Inet4AddressImpl_getLocalHostName)
@@ -95,8 +131,7 @@ MM_KEEP_JNI_SYMBOL(Java_sun_net_dns_ResolverConfigurationImpl_fallbackDomain0)
 MM_KEEP_JNI_SYMBOL(Java_sun_net_spi_DefaultProxySelector_getSystemProxies)
 MM_KEEP_JNI_SYMBOL(Java_sun_net_spi_DefaultProxySelector_init)
 #undef MM_KEEP_JNI_SYMBOL
-// used + 外部链接：static const 表会被编译器整表优化掉
-// （2026-12-19 实测，符号仍未拉入）。
+
 __attribute__((used)) void *const g_jni_keepalive[] = {
     &Java_java_io_Console_ttyStatus,
     &Java_java_net_Inet4AddressImpl_getHostByAddr,
@@ -130,7 +165,6 @@ static JavaVM *g_vm = NULL;
 static jclass g_hostClass = NULL;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 
-// 预缓存 SpiderHost 静态方法 ID，消除每次 JNI 调用的 GetStaticMethodID 查找开销。
 typedef struct {
     const char *name;
     jmethodID mid;
@@ -177,11 +211,6 @@ static jmethodID lookup_host_method(JNIEnv *env, const char *method) {
 static void set_err(char *buf, int len, const char *msg) {
     if (buf && len > 0) snprintf(buf, len, "%s", msg ? msg : "unknown");
 }
-
-// ---- UTF-8 <-> Java String ----
-// 不用 NewStringUTF/GetStringUTFChars：那是 modified UTF-8，
-// 增补平面字符（emoji 等，ext/标题里常见）会被编成代理对三字节序列，
-// 与 Swift 侧标准 UTF-8 不一致。走 UTF-16 中转做标准转换。
 
 static jstring utf8_to_jstring(JNIEnv *env, const char *utf8) {
     if (!utf8) return NULL;
@@ -254,7 +283,6 @@ static char *jstring_to_utf8(JNIEnv *env, jstring s) {
     return buf;
 }
 
-// 异常 -> "类名: 消息 <- cause …" + 前若干栈帧（定位缺失 shim 用）。
 static char *exception_to_string(JNIEnv *env) {
     jthrowable ex = (*env)->ExceptionOccurred(env);
     if (!ex) return NULL;
@@ -276,7 +304,6 @@ static char *exception_to_string(JNIEnv *env) {
         free(text);
         if (n > 0) used += (size_t)n < cap - used ? (size_t)n : cap - used - 1;
         if (depth == 0) {
-            // 顶层异常附前 10 个栈帧
             jmethodID getStack = (*env)->GetMethodID(
                 env, cls, "getStackTrace", "()[Ljava/lang/StackTraceElement;");
             jobjectArray frames = getStack
@@ -314,19 +341,14 @@ static char *exception_to_string(JNIEnv *env) {
     return out;
 }
 
+__attribute__((visibility("default")))
 bool mm_jvm_is_started(void) { return g_vm != NULL; }
 
-// ---- java.util.logging shim 安装（bootstrap 定义）----
-// iOS 镜像只有 java.base，无 java.logging 模块：OkHttp TaskRunner
-// 静态初始化取 java/util/logging/Logger，缺失时 homeContent 抛
-// NoClassDefFoundError（2026-12-19 模拟器实测）。shim 源码在
-// host/src/java/util/logging，随 host.jar 分发（app classpath 仅作
-// 载体）：java.* 包不能由 app classloader 定义（SecurityException:
-// Prohibited package name），-Xbootclasspath/a:logging.jar 又让
-// HotSpot 打开 bootstrap zip 崩溃（禁止再用）。正解：点火后从
-// host.jar 取 shim 类字节（LoggingShimInstall 供给），以 JNI
-// DefineClass(NULL loader) 定义到 bootstrap，OkHttp/插件经父委派
-// 命中。镜像将来若自带 java.logging，FindClass 命中即跳过。
+__attribute__((visibility("default")))
+void mm_jvm_free_str(char *ptr) {
+    if (ptr) free(ptr);
+}
+
 static bool install_logging_shim(JNIEnv *env, char *errBuf, int errBufLen) {
     jclass existing = (*env)->FindClass(env, "java/util/logging/Logger");
     if (existing) {
@@ -406,6 +428,7 @@ static bool install_logging_shim(JNIEnv *env, char *errBuf, int errBufLen) {
     return true;
 }
 
+__attribute__((visibility("default")))
 bool mm_jvm_start(const char *javaHome, const char *hostJar, const char *workDir,
                   char *errBuf, int errBufLen) {
     pthread_mutex_lock(&g_lock);
@@ -413,63 +436,28 @@ bool mm_jvm_start(const char *javaHome, const char *hostJar, const char *workDir
     char optHome[1024], optClasspath[1024], optUserHome[1024], optTmp[1024];
     snprintf(optHome, sizeof(optHome), "-Djava.home=%s", javaHome);
     snprintf(optClasspath, sizeof(optClasspath), "-Djava.class.path=%s", hostJar);
-    // java.logging 不在镜像内：shim 随 host.jar 分发，点火后由
-    // install_logging_shim 以 DefineClass(NULL) 定义到 bootstrap。
-    // 禁止 -Xbootclasspath/a:logging.jar（HotSpot 打开 bootstrap
-    // zip 崩溃，2026-12-19 模拟器实测）。
     snprintf(optUserHome, sizeof(optUserHome), "-Duser.home=%s", workDir);
     snprintf(optTmp, sizeof(optTmp), "-Djava.io.tmpdir=%s/tmp", workDir);
     JavaVMOption options[] = {
         {optHome, NULL}, {optClasspath, NULL},
         {optUserHome, NULL}, {optTmp, NULL},
         {"-Xms32m", NULL}, {"-Xmx256m", NULL}, {"-Xss2m", NULL},
-        // Zero 纯解释：关分层编译。CodeCache 大小与点火无关
-        // （160K 默认值与 32m 同样在 commit RWX 时被拒，修复见文件头
-        // mprotect 降级）；显式给足免得 dex 转换期频繁扩容 commit。
         {"-Xint", NULL}, {"-XX:-TieredCompilation", NULL},
-        // 花卷站 SIGABRT(2026-12-19 模拟器): -Xint 下热方法仍进
-        // CompilationPolicy::compile_if_required 并在 PAC 指针上崩。
-        // 显式关编译器/后台编译/分层上限, 彻底不走 compile 路径。
         {"-XX:-UseCompiler", NULL}, {"-XX:-BackgroundCompilation", NULL},
         {"-XX:TieredStopAtLevel=0", NULL},
-        // compile_if_required 仍被热计数触发(Zero 内部路径, -Xint/
-        // -UseCompiler 都拦不住, hs_err os_bsd_zero ShouldNotCall):
-        // 阈值拉满让计数永不溢出触发编译判定。
         {"-XX:CompileThreshold=100000000", NULL},
-        // AiNew/花卷实锤（2026-12-19 .ips 原生栈）：LinkResolver
-        // 虚调用解析 -> CompilationPolicy::compile_if_required 内
-        // PAC 指针解引用崩溃，信号处理再撞 ucontext_get_pc
-        // ShouldNotCall 叠加 abort。-Xint/-UseCompiler 下
-        // must_be_compiled 本应早退，但崩溃就发生在该判定内部
-        // （can_be_compiled/CompilerOracle 匹配路径）。
-        // CompileOnly 限定到不存在的方法 + CompileCommand 全排除，
-        // 让 can_be_compiled 对一切方法最短路径返回 false，
-        // compile_if_required 不再触碰问题方法表。
         {"-XX:CompileOnly=com/marcomovie/host/NeverCompile.never", NULL},
         {"-XX:CompileCommand=exclude,*.*", NULL},
         {"-XX:-ProfileInterpreter", NULL},
-        // Zero 纯解释绝不生成 JIT 机器码，将 CodeCache 收缩至 8MB（原 32MB），省下 ~24MB RSS。
         {"-XX:ReservedCodeCacheSize=8m", NULL},
         {"-XX:InitialCodeCacheSize=2m", NULL},
         {"-XX:NonNMethodCodeHeapSize=4m", NULL},
         {"-XX:NonProfiledCodeHeapSize=2m", NULL},
         {"-XX:ProfiledCodeHeapSize=2m", NULL},
         {"-XX:+UseSerialGC", NULL},
-        // ios-tools XCFramework 合并库不含 libverify，类验证时
-        // verify_byte_codes 符号缺失抛 VerifyError: Could not link
-        // verifier（2026-12-18 模拟器 convertDex 12s 后实测）。
-        // 插件 jar 本就是用户自备代码、且经 dex2jar+ASM 重写，
-        // 关验证绕过；正解是换带 verify 的运行时（Nucleus jdk-mobile
-        // 链接清单含 libverify.a）或自建补 libverify。
         {"-XX:+UnlockDiagnosticVMOptions", NULL},
         {"-XX:-BytecodeVerificationLocal", NULL},
         {"-XX:-BytecodeVerificationRemote", NULL},
-        // jdk.unsupported 类（sun.misc.Unsafe 等）合并进 host.jar 后
-        // 落在 unnamed module，java.base 对 jdk.unsupported 的限定
-        // exports 不覆盖 unnamed：Unsafe 静态初始化访问
-        // jdk.internal.reflect.Reflection 抛 IllegalAccessError
-        // （2026-12-19 模拟器 homeContent 实测，DNS 修复后暴露）。
-        // 插件/Gson/Kotlin 反射面一并放开常用包。
         {"--add-exports=java.base/jdk.internal.reflect=ALL-UNNAMED", NULL},
         {"--add-exports=java.base/jdk.internal.misc=ALL-UNNAMED", NULL},
         {"--add-opens=java.base/java.lang=ALL-UNNAMED", NULL},
@@ -489,7 +477,6 @@ bool mm_jvm_start(const char *javaHome, const char *hostJar, const char *workDir
     args.options = options;
     args.ignoreUnrecognized = JNI_FALSE;
     loadfunctions();
-    // 保活表防 dead-strip（见文件头 name-bound JNI native 说明）
     if (!g_jni_keepalive[0]) {
         set_err(errBuf, errBufLen, "JNI keepalive table empty");
         pthread_mutex_unlock(&g_lock);
@@ -525,6 +512,7 @@ bool mm_jvm_start(const char *javaHome, const char *hostJar, const char *workDir
     return true;
 }
 
+__attribute__((visibility("default")))
 char *mm_jvm_call_host(const char *method, const char *arg1, const char *arg2,
                        char *errBuf, int errBufLen) {
     if (!g_vm || !g_hostClass) { set_err(errBuf, errBufLen, "JVM not started"); return NULL; }
@@ -539,8 +527,6 @@ char *mm_jvm_call_host(const char *method, const char *arg1, const char *arg2,
         attached = true;
     }
     char *result = NULL;
-    // 本地引用帧：单次调用内创建的 jstring/异常对象统一释放，
-    // 长驻串行队列线程不累积 local ref。
     if ((*env)->PushLocalFrame(env, 64) != JNI_OK) {
         (*env)->ExceptionClear(env);
         set_err(errBuf, errBufLen, "PushLocalFrame failed");

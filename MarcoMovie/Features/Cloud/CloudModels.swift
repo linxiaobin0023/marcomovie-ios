@@ -59,9 +59,27 @@ struct CloudAccount: Identifiable, Codable, Equatable {
     /// 媒体库服务器地址（网盘为空）。
     var serverURL: String
     var username: String
+    /// 延迟解密存储：冷启动解码保留密文 blob 不触发 Keychain XPC，首次访问 secrets 时按需解密。
+    private var _secretsStorage: [String: String]?
+    private var _encryptedSecretsBlob: String?
     /// 凭据字典：password / token / refreshToken / cookie / userId / driveId …
-    /// 内存明文，落盘整体加密。
-    var secrets: [String: String]
+    /// 对外读写均为明文，落盘整体加密。
+    var secrets: [String: String] {
+        get {
+            if let resolved = _secretsStorage { return resolved }
+            guard let stored = _encryptedSecretsBlob, !stored.isEmpty else { return [:] }
+            let plain = SecretVault.decryptCached(stored)
+            if let data = plain.data(using: .utf8),
+               let dict = try? JSONDecoder().decode([String: String].self, from: data) {
+                return dict
+            }
+            return [:]
+        }
+        set {
+            _secretsStorage = newValue
+            _encryptedSecretsBlob = nil
+        }
+    }
     var createdAt: Date
 
     init(id: UUID = UUID(),
@@ -76,8 +94,23 @@ struct CloudAccount: Identifiable, Codable, Equatable {
         self.name = name
         self.serverURL = serverURL
         self.username = username
-        self.secrets = secrets
+        self._secretsStorage = secrets
+        self._encryptedSecretsBlob = nil
         self.createdAt = createdAt
+    }
+
+    static func == (lhs: CloudAccount, rhs: CloudAccount) -> Bool {
+        guard lhs.id == rhs.id,
+              lhs.kind == rhs.kind,
+              lhs.name == rhs.name,
+              lhs.serverURL == rhs.serverURL,
+              lhs.username == rhs.username,
+              lhs.createdAt == rhs.createdAt else { return false }
+        if lhs._secretsStorage == nil, rhs._secretsStorage == nil,
+           lhs._encryptedSecretsBlob == rhs._encryptedSecretsBlob {
+            return true
+        }
+        return lhs.secrets == rhs.secrets
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -93,12 +126,20 @@ struct CloudAccount: Identifiable, Codable, Equatable {
         username = try c.decodeIfPresent(String.self, forKey: .username) ?? ""
         createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
         let stored = try c.decodeIfPresent(String.self, forKey: .secrets) ?? ""
-        let plain = SecretVault.decrypt(stored)
-        if let data = plain.data(using: .utf8),
-           let dict = try? JSONDecoder().decode([String: String].self, from: data) {
-            secrets = dict
+        if stored.isEmpty {
+            _secretsStorage = [:]
+            _encryptedSecretsBlob = nil
+        } else if SecretVault.isEncrypted(stored) {
+            _secretsStorage = nil
+            _encryptedSecretsBlob = stored
         } else {
-            secrets = [:]
+            if let data = stored.data(using: .utf8),
+               let dict = try? JSONDecoder().decode([String: String].self, from: data) {
+                _secretsStorage = dict
+            } else {
+                _secretsStorage = [:]
+            }
+            _encryptedSecretsBlob = nil
         }
     }
 
@@ -110,11 +151,16 @@ struct CloudAccount: Identifiable, Codable, Equatable {
         try c.encode(serverURL, forKey: .serverURL)
         try c.encode(username, forKey: .username)
         try c.encode(createdAt, forKey: .createdAt)
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = .sortedKeys
-        let json = (try? encoder.encode(secrets))
+        if _secretsStorage == nil, let blob = _encryptedSecretsBlob {
+            try c.encode(blob, forKey: .secrets)
+            return
+        }
+        let dict = _secretsStorage ?? [:]
+        let jsonEncoder = JSONEncoder()
+        jsonEncoder.outputFormatting = .sortedKeys
+        let json = (try? jsonEncoder.encode(dict))
             .flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
-        try c.encode(secrets.isEmpty ? "" : SecretVault.encryptCached(json), forKey: .secrets)
+        try c.encode(dict.isEmpty ? "" : SecretVault.encryptCached(json), forKey: .secrets)
     }
 }
 

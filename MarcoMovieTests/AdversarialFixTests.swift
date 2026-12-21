@@ -463,6 +463,12 @@ final class AdversarialFixTests: XCTestCase {
             XCTAssertTrue(btResult.ok, "BTRuntime.framework 按需 dlopen 自检失败: \(btResult.detail)")
             XCTAssertTrue(TorrentManager.isRuntimeLoaded)
         }
+
+        XCTAssertFalse(NativeJvmRuntime.isRuntimeLoaded, "冷启动阶段不应提前加载 CSPRuntime.framework")
+        if let cspResult = NativeJvmRuntime.runRuntimeSelfTest() {
+            XCTAssertTrue(cspResult.ok, "CSPRuntime.framework 按需 dlopen 自检失败: \(cspResult.detail)")
+            XCTAssertTrue(NativeJvmRuntime.isRuntimeLoaded)
+        }
     }
 
     // MARK: - Phase 1+2 流畅性与零阻塞回归守卫
@@ -526,6 +532,87 @@ final class AdversarialFixTests: XCTestCase {
             XCTFail("期望 lookupAsync 返回 fresh")
         }
         LocalCache.shared.remove(namespace: "test_async", key: key)
+    }
+
+    func testPosterCanonicalTierAndDiskThumbHit() {
+        XCTAssertEqual(PosterImageCache.canonicalMaxPixel(180), 480)
+        XCTAssertEqual(PosterImageCache.canonicalMaxPixel(240), 480)
+        XCTAssertEqual(PosterImageCache.canonicalMaxPixel(420), 480)
+        XCTAssertEqual(PosterImageCache.canonicalMaxPixel(480), 480)
+        XCTAssertEqual(PosterImageCache.canonicalMaxPixel(960), 960)
+
+        let opaqueURL = URL(string: "https://example.com/poster-phase3-\(UUID().uuidString).jpg")!
+        let alphaURL = URL(string: "https://example.com/poster-alpha-\(UUID().uuidString).png")!
+        defer {
+            PosterImageLoader.shared.removeDiskThumbForTests(url: opaqueURL, maxPixel: 480)
+            PosterImageLoader.shared.removeDiskThumbForTests(url: alphaURL, maxPixel: 480)
+            PosterImageCache.shared.removeAllForTests()
+        }
+
+        let opaqueFormat = UIGraphicsImageRendererFormat()
+        opaqueFormat.opaque = true
+        opaqueFormat.scale = 1
+        let opaqueImg = UIGraphicsImageRenderer(size: CGSize(width: 24, height: 36), format: opaqueFormat).image { ctx in
+            UIColor.systemBlue.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 24, height: 36))
+        }
+        let alphaFormat = UIGraphicsImageRendererFormat()
+        alphaFormat.opaque = false
+        alphaFormat.scale = 1
+        let alphaImg = UIGraphicsImageRenderer(size: CGSize(width: 24, height: 36), format: alphaFormat).image { ctx in
+            UIColor.systemRed.withAlphaComponent(0.35).setFill()
+            ctx.fill(CGRect(x: 4, y: 4, width: 16, height: 28))
+        }
+
+        PosterImageLoader.shared.persistThumbSyncForTests(opaqueImg, for: opaqueURL, maxPixel: 480)
+        PosterImageLoader.shared.persistThumbSyncForTests(alphaImg, for: alphaURL, maxPixel: 480)
+        PosterImageCache.shared.removeAllForTests()
+
+        // 模拟冷重启后跨尺寸命中：存 480，用 420 / 240 / 180 / 960(预览) 全部直出，零网络。
+        XCTAssertTrue(PosterImageLoader.shared.hasDiskThumb(url: opaqueURL, maxPixel: 420))
+        XCTAssertNotNil(PosterImageLoader.shared.loadThumbSyncIfCached(url: opaqueURL, maxPixel: 420))
+        XCTAssertNotNil(PosterImageCache.shared.image(for: opaqueURL, maxPixel: 180))
+        XCTAssertNotNil(PosterImageCache.shared.image(for: opaqueURL, maxPixel: 240))
+        XCTAssertNotNil(PosterImageCache.shared.image(for: opaqueURL, maxPixel: 480))
+        XCTAssertNotNil(PosterImageCache.shared.bestAvailableImage(for: opaqueURL, maxPixel: 960))
+
+        // 含透明通道的海报同样持久化落盘并命中。
+        XCTAssertNotNil(PosterImageLoader.shared.loadThumbSyncIfCached(url: alphaURL, maxPixel: 420))
+    }
+
+    func testLazySecretVaultDecryptionSkipsDecryptOnDecode() throws {
+        var settings = AppSettings()
+        settings.aiBaseURL = "https://api.deepseek.com/v1"
+        settings.aiAPIKey = "sk-lazy-key-999"
+        settings.aiModel = "deepseek-chat"
+        settings.webdavPassword = "wd-lazy-password"
+        let settingsData = try JSONEncoder().encode(settings)
+
+        let account = CloudAccount(kind: .quark, name: "夸克测试", secrets: ["cookie": "qk-lazy-cookie"])
+        let accountData = try JSONEncoder().encode(account)
+
+        // 清空进程内明/密文缓存，完整模拟冷启动首次解码 store.json。
+        SecretVault.clearCachesForTests()
+        let beforeDecode = SecretVault.decryptInvocationCountForTests
+
+        let decodedSettings = try JSONDecoder().decode(AppSettings.self, from: settingsData)
+        let decodedAccount = try JSONDecoder().decode(CloudAccount.self, from: accountData)
+        XCTAssertTrue(decodedSettings.hasConfiguredAIAPIKey)
+        // 未碰凭据直接重新落盘也不触发解密。
+        let reEncodedSettings = try JSONEncoder().encode(decodedSettings)
+        let reEncodedAccount = try JSONEncoder().encode(decodedAccount)
+        XCTAssertEqual(SecretVault.decryptInvocationCountForTests, beforeDecode,
+                       "冷启解码与未改密文重编码不应触发 AES-GCM/Keychain 解密")
+        XCTAssertFalse((String(data: reEncodedSettings, encoding: .utf8) ?? "").contains("sk-lazy-key-999"))
+        XCTAssertFalse((String(data: reEncodedAccount, encoding: .utf8) ?? "").contains("qk-lazy-cookie"))
+
+        // 真正读取凭据时按需解密且返回正确明文，Equatable 语义与原值一致。
+        XCTAssertEqual(decodedSettings.aiAPIKey, "sk-lazy-key-999")
+        XCTAssertEqual(decodedSettings.webdavPassword, "wd-lazy-password")
+        XCTAssertEqual(decodedAccount.secrets["cookie"], "qk-lazy-cookie")
+        XCTAssertEqual(decodedSettings, settings)
+        XCTAssertEqual(decodedAccount, account)
+        XCTAssertGreaterThan(SecretVault.decryptInvocationCountForTests, beforeDecode)
     }
 }
 

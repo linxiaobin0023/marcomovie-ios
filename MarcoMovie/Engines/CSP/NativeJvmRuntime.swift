@@ -1,26 +1,122 @@
+import Darwin
 import Foundation
 
-/// JvmRuntime 真实现：经 JvmBridge C 桥调内嵌 OpenJDK Zero。
+#if MM_CSP_JVM
+/// CSPRuntime.framework 按需动态加载器：
+/// 将 ~6.5MB、含 3,968 个 Pre-main 静态构造器的 OpenJDK Zero 彻底移出主二进制；
+/// 冷启动零映射、零构造器开销，仅首次使用 CSP 源时在 CspWorker 后台大栈线程 dlopen(RTLD_LOCAL)。
+final class CSPRuntimeAPI {
+    typealias StartFn = @convention(c) (
+        UnsafePointer<CChar>?, UnsafePointer<CChar>?, UnsafePointer<CChar>?,
+        UnsafeMutablePointer<CChar>?, Int32
+    ) -> Bool
+    typealias IsStartedFn = @convention(c) () -> Bool
+    typealias CallHostFn = @convention(c) (
+        UnsafePointer<CChar>?, UnsafePointer<CChar>?, UnsafePointer<CChar>?,
+        UnsafeMutablePointer<CChar>?, Int32
+    ) -> UnsafeMutablePointer<CChar>?
+    typealias FreeStrFn = @convention(c) (UnsafeMutablePointer<CChar>?) -> Void
+    typealias SetSelfHandleFn = @convention(c) (UnsafeMutableRawPointer?) -> Void
+
+    let start: StartFn
+    let isStarted: IsStartedFn
+    let callHost: CallHostFn
+    let freeStr: FreeStrFn
+
+    private static let lock = NSLock()
+    private static var cached: CSPRuntimeAPI?
+    private static var lastError: String?
+
+    static var isLoaded: Bool {
+        lock.withLock { cached != nil }
+    }
+
+    static var loadError: String? {
+        lock.withLock { lastError }
+    }
+
+    static func load() -> CSPRuntimeAPI? {
+        lock.lock()
+        if let cached {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+
+        let t0 = CFAbsoluteTimeGetCurrent()
+        // 优先 privateFrameworksURL（兼容 LiveContainer 路径重映射），再回退 @rpath。
+        var candidates: [String] = []
+        if let fwDir = Bundle.main.privateFrameworksURL {
+            candidates.append(fwDir.appendingPathComponent("CSPRuntime.framework/CSPRuntime").path)
+        }
+        candidates.append(Bundle.main.bundleURL.appendingPathComponent("Frameworks/CSPRuntime.framework/CSPRuntime").path)
+        candidates.append("@rpath/CSPRuntime.framework/CSPRuntime")
+
+        var handle: UnsafeMutableRawPointer?
+        var errMsg = ""
+        for path in candidates {
+            if let h = dlopen(path, RTLD_NOW | RTLD_GLOBAL) {
+                handle = h
+                break
+            }
+            if let cErr = dlerror() {
+                errMsg = String(cString: cErr)
+            }
+        }
+        guard let handle else {
+            let msg = "CSPRuntime.framework dlopen 失败: \(errMsg)"
+            lock.withLock { lastError = msg }
+            AppLogger.shared.log("CSP", msg)
+            return nil
+        }
+        func sym<T>(_ name: String) -> T? {
+            guard let ptr = dlsym(handle, name) else {
+                errMsg = "缺少导出符号 \(name)"
+                return nil
+            }
+            return unsafeBitCast(ptr, to: T.self)
+        }
+        guard let fnStart: StartFn = sym("mm_jvm_start"),
+              let fnIsStarted: IsStartedFn = sym("mm_jvm_is_started"),
+              let fnCallHost: CallHostFn = sym("mm_jvm_call_host"),
+              let fnFreeStr: FreeStrFn = sym("mm_jvm_free_str") else {
+            let msg = "CSPRuntime.framework 符号解析失败: \(errMsg)"
+            lock.withLock { lastError = msg }
+            AppLogger.shared.log("CSP", msg)
+            return nil
+        }
+        if let setHandlePtr = dlsym(handle, "mm_jvm_set_self_handle") {
+            let fnSetSelf = unsafeBitCast(setHandlePtr, to: SetSelfHandleFn.self)
+            fnSetSelf(handle)
+        }
+        let api = CSPRuntimeAPI(start: fnStart, isStarted: fnIsStarted, callHost: fnCallHost, freeStr: fnFreeStr)
+        let ms = Int((CFAbsoluteTimeGetCurrent() - t0) * 1000)
+        lock.withLock {
+            if cached == nil {
+                cached = api
+                lastError = nil
+            }
+        }
+        AppLogger.shared.log("CSP", "CSPRuntime.framework 按需 dlopen 就绪 (\(ms)ms)")
+        return lock.withLock { cached }
+    }
+
+    private init(start: StartFn, isStarted: IsStartedFn, callHost: CallHostFn, freeStr: FreeStrFn) {
+        self.start = start
+        self.isStarted = isStarted
+        self.callHost = callHost
+        self.freeStr = freeStr
+    }
+}
+#endif
+
+/// JvmRuntime 真实现：经 CSPRuntime.framework 按需 dlopen 调内嵌 OpenJDK Zero。
 /// MM_CSP_JVM 未开启（Vendor/OpenJDK 未就位，CI 降级剥离）时退化为
 /// Unavailable 行为，保证骨架可独立编译。全部调用走 CspWorker 当前代
-/// 大栈串行执行器（插件非线程安全；GCD 小栈会让 Zero 深递归溢出崩溃，
-/// 见 CspBigStackExecutor 注释）。
+/// 大栈串行执行器（插件非线程安全；GCD 小栈会让 Zero 深递归溢出崩溃）。
 ///
-/// SpiderHost 契约（host/src/com/marcomovie/host/SpiderHost.java，全部
-/// 静态方法 (String, String) -> String）：
-///   configure(workDir, androidId)
-///   ping("", "")
-///   convertDex(spiderJarPath, {"output":…, "dexEntries":[…]})
-///   createSpider(convertedJarPath, {"className":…, "ext":…})
-///   invokeSpider(handle, {"method":…, "args":[…]})   // args 是数组，不是字符串
-///   destroySpider(handle, "")
-///   missingClassReport("", "")  // 返回 JSON 数组字符串
-///
-/// 资源布局（scripts/csp-xcode-postbuild.sh 安装，java.home = App 根）：
-///   <App>.app/lib/modules + release  ← Vendor/OpenJDK/java_bundle-<平台>
-///   <App>.app/host.jar               ← build/host.jar
-/// HotSpot boot path 按可执行文件相对路径探测 lib/modules，
-/// java.home 子目录布局会 Failed setting boot class path（模拟器实测）。
+/// 资源布局（scripts/csp-xcode-postbuild.sh 安装，java.home = CSPRuntime.framework 根）：
+///   <App>.app/Frameworks/CSPRuntime.framework/lib/lib/modules + lib/modules + release + host.jar
 final class NativeJvmRuntime: JvmRuntime {
     // JVM 进程内只能点火一次：锁与配置状态进程级（Codex 269c299），
     // 即使未来增加运行时包装实例也不能重复 JNI_CreateJavaVM/configure。
@@ -29,9 +125,34 @@ final class NativeJvmRuntime: JvmRuntime {
     private static var cachedProxyPort: Int?
     private var workDir: URL?
 
+    static var isRuntimeLoaded: Bool {
+        #if MM_CSP_JVM
+        return CSPRuntimeAPI.isLoaded
+        #else
+        return false
+        #endif
+    }
+
+    /// 供单元测试验证按需 dlopen CSPRuntime.framework 与导出符号完整性（不重复点火 JVM）。
+    static func runRuntimeSelfTest() -> (ok: Bool, loadMs: Double, detail: String)? {
+        #if MM_CSP_JVM
+        let t0 = CFAbsoluteTimeGetCurrent()
+        guard let api = CSPRuntimeAPI.load() else {
+            return (false, 0, CSPRuntimeAPI.loadError ?? "load failed")
+        }
+        let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+        let started = api.isStarted()
+        return (true, ms, "loaded started=\(started)")
+        #else
+        return nil
+        #endif
+    }
+
     var isStarted: Bool {
         #if MM_CSP_JVM
-        return mm_jvm_is_started()
+        // 关键：未 dlopen 前直接返回 false，绝不为了查询状态误触发加载 OpenJDK Zero！
+        guard CSPRuntimeAPI.isLoaded, let api = CSPRuntimeAPI.load() else { return false }
+        return api.isStarted()
         #else
         return false
         #endif
@@ -50,11 +171,14 @@ final class NativeJvmRuntime: JvmRuntime {
         Self.startLock.lock()
         defer { Self.startLock.unlock() }
         if isStarted && Self.configured { return }
+        guard let api = CSPRuntimeAPI.load() else {
+            throw EngineError.parse(CSPRuntimeAPI.loadError ?? "CSPRuntime.framework 加载失败")
+        }
         try FileManager.default.createDirectory(
             at: workDir.appendingPathComponent("tmp"), withIntermediateDirectories: true)
-        if !isStarted {
+        if !api.isStarted() {
             var err = [CChar](repeating: 0, count: 2048)
-            let ok = mm_jvm_start(javaHome.path, hostJar.path, workDir.path, &err, Int32(err.count))
+            let ok = api.start(javaHome.path, hostJar.path, workDir.path, &err, Int32(err.count))
             guard ok else {
                 throw EngineError.parse("JVM 点火失败：\(String(cString: err))")
             }
@@ -88,23 +212,23 @@ final class NativeJvmRuntime: JvmRuntime {
         #endif
     }
 
-    /// 确保 JVM 已点火并 configure：从 bundle 取 java.home 与 host.jar，
+    /// 确保 JVM 已点火并 configure：从 CSPRuntime.framework 取 java.home 与 host.jar，
     /// workDir 为沙盒 Application Support/csp。
     func ensureStarted() throws {
         if isStarted && Self.configured { return }
-        guard let resource = Bundle.main.resourceURL else {
-            throw EngineError.parse("bundle resourceURL 为空")
-        }
-        let javaHome = resource
-        let hostJar = resource.appendingPathComponent("host.jar")
+        let frameworkDir = (Bundle.main.privateFrameworksURL
+                            ?? Bundle.main.bundleURL.appendingPathComponent("Frameworks", isDirectory: true))
+            .appendingPathComponent("CSPRuntime.framework", isDirectory: true)
+        let javaHome = frameworkDir
+        let hostJar = frameworkDir.appendingPathComponent("host.jar")
         #if MM_CSP_JVM
         guard FileManager.default.fileExists(
             atPath: javaHome.appendingPathComponent("lib/modules").path) else {
             throw EngineError.parse(
-                "bundle 内缺 lib/modules（csp-xcode-postbuild 未安装 java_bundle？）")
+                "CSPRuntime.framework 内缺 lib/modules（csp-xcode-postbuild 未安装 java_bundle？）")
         }
         guard FileManager.default.fileExists(atPath: hostJar.path) else {
-            throw EngineError.parse("bundle 内缺 host.jar（先跑 scripts/build-host-jar.sh）")
+            throw EngineError.parse("CSPRuntime.framework 内缺 host.jar（先跑 scripts/build-host-jar.sh）")
         }
         #endif
         let support = try FileManager.default.url(
@@ -125,12 +249,15 @@ final class NativeJvmRuntime: JvmRuntime {
     /// 调用方须保证 JVM 已点火；内部走大栈串行执行器。
     private func rawCallHost(_ method: String, _ arg1: String, _ arg2: String) throws -> String {
         #if MM_CSP_JVM
+        guard let api = CSPRuntimeAPI.load() else {
+            throw EngineError.parse(CSPRuntimeAPI.loadError ?? "CSPRuntime.framework 未加载")
+        }
         return try CspWorker.executeSync {
             var err = [CChar](repeating: 0, count: 8192)
-            guard let raw = mm_jvm_call_host(method, arg1, arg2, &err, Int32(err.count)) else {
+            guard let raw = api.callHost(method, arg1, arg2, &err, Int32(err.count)) else {
                 throw EngineError.parse("CSP 调用 \(method) 失败：\(String(cString: err))")
             }
-            defer { free(raw) }
+            defer { api.freeStr(raw) }
             return String(cString: raw)
         }
         #else

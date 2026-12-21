@@ -115,6 +115,22 @@ struct HomeView: View {
     /// 加载失败单独态（与「暂无内容」空态区分，带重试）。
     @State private var loadFailure: String? = nil
 
+    /// 组装冷启动首屏可见海报顺序：Hero 首图置顶（第 0 帧同步直出），其后为接着看与前 12 张海报卡。
+    private static func firstScreenPosterURLs(homeItems: [MediaItem], history: [HistoryRecord]) -> [String?] {
+        var urls: [String?] = []
+        urls.reserveCapacity(18)
+        if let heroFirst = homeItems.first(where: { PosterView.normalizedURL($0.posterURL) != nil }) {
+            urls.append(heroFirst.posterURL)
+        }
+        for record in history.prefix(3) {
+            urls.append(record.item.posterURL)
+        }
+        for item in homeItems.prefix(15) {
+            urls.append(item.posterURL)
+        }
+        return urls
+    }
+
     /// 冷启动首帧同步命中二级缓存：避免第 0 帧先画问候头、第 1 帧再切 Hero 造成整页跳变/重叠。
     init() {
         let cache = HomeDataCache.shared
@@ -129,6 +145,11 @@ struct HomeView: View {
                 let lookup = cache.lookupHome(source: source)
                 let isFresh: Bool
                 if case .fresh = lookup { isFresh = true } else { isFresh = false }
+                PosterImageLoader.shared.prehydrateVisibleFromDisk(
+                    urls: Self.firstScreenPosterURLs(homeItems: cache.items, history: appStore.history),
+                    maxPixel: 480,
+                    syncCount: 2
+                )
                 _categories = State(initialValue: cache.categories)
                 _homeItems = State(initialValue: cache.items)
                 _items = State(initialValue: cache.items)
@@ -148,6 +169,11 @@ struct HomeView: View {
                 cache.fingerprint = fp
                 cache.categories = snap.categories
                 cache.items = snap.items
+                PosterImageLoader.shared.prehydrateVisibleFromDisk(
+                    urls: Self.firstScreenPosterURLs(homeItems: snap.items, history: appStore.history),
+                    maxPixel: 480,
+                    syncCount: 2
+                )
                 _categories = State(initialValue: snap.categories)
                 _homeItems = State(initialValue: snap.items)
                 _items = State(initialValue: snap.items)
@@ -374,7 +400,14 @@ struct HomeView: View {
                     initialSeedFresh = false
                     initialSeedStale = false
                     if wasFresh {
-                        // init() 已同步命中 fresh 缓存：零重复写 @State、零网络请求。
+                        // init() 已同步命中 fresh 缓存：零重复写 @State、零首页网络请求；
+                        // 延后把未落盘的首两屏海报补写进 BingTVPosterThumbs，供下次秒出。
+                        let urls = Array(homeItems.prefix(18).map(\.posterURL))
+                            + store.history.prefix(6).map(\.item.posterURL)
+                        Task.detached(priority: .utility) {
+                            try? await Task.sleep(nanoseconds: 500_000_000)
+                            PosterImageLoader.shared.prefetch(urls: urls)
+                        }
                         return
                     }
                     // stale 或 miss 都跳过二次同步盘查，直接走网络（stale 走 0.8s 延后静默刷新）。
@@ -821,6 +854,11 @@ struct HomeView: View {
             return
         }
         if cache.matches(source), !cache.items.isEmpty {
+            PosterImageLoader.shared.prehydrateVisibleFromDisk(
+                urls: Self.firstScreenPosterURLs(homeItems: cache.items, history: store.history),
+                maxPixel: 480,
+                syncCount: 1
+            )
             categories = cache.categories
             homeItems = cache.items
             homeStamp = homeStampValue
@@ -831,6 +869,11 @@ struct HomeView: View {
             return
         }
         if let snap = cache.lookupHome(source: source).value, !snap.items.isEmpty {
+            PosterImageLoader.shared.prehydrateVisibleFromDisk(
+                urls: Self.firstScreenPosterURLs(homeItems: snap.items, history: store.history),
+                maxPixel: 480,
+                syncCount: 1
+            )
             categories = snap.categories
             homeItems = snap.items
             homeStamp = homeStampValue
@@ -934,7 +977,9 @@ struct HomeView: View {
                 return
             }
             applyHomeResult(source: source, categories: result.categories, items: result.items, persist: true)
-            PosterImageLoader.shared.prefetch(urls: result.items.prefix(6).map(\.posterURL))
+            let prefetchURLs = Array(result.items.prefix(18).map(\.posterURL))
+                + store.history.prefix(6).map(\.item.posterURL)
+            PosterImageLoader.shared.prefetch(urls: prefetchURLs)
             AppLogger.shared.log("HOME", "源 \(source.name) 首页加载完成: 分类 \(result.categories.count) / 条目 \(result.items.count) \(Int(elapsedMs))ms")
         } catch {
             let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000

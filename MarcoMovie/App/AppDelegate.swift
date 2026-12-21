@@ -26,12 +26,14 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
                 DownloadManager.shared.reconnectBackgroundSessionIfNeeded()
             }
         }
-        // 启动 3s 后低优先级后台清一次过期临时目录（zero-lazy-* / mm-shot-* / 过期容器 UUID pycache），零冷启开销。
+        // 启动 3s 后低优先级后台清一次过期临时目录（zero-lazy-* / mm-shot-* / 过期容器 UUID pycache）
+        // 并裁剪海报本地缩略图缓存上限（80MB / 2000 张），零冷启开销。
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 3.0) {
             let removed = TempStorageCleaner.cleanStaleTempItems()
             let pyRemoved = TempStorageCleaner.cleanStalePythonBytecodeCache()
-            if removed + pyRemoved > 0 {
-                AppLogger.shared.log("APP", "后台清理过期临时项 \(removed) 个 / 失效 pycache \(pyRemoved) 个")
+            let thumbsRemoved = PosterImageLoader.shared.trimDiskThumbCacheIfNeeded()
+            if removed + pyRemoved + thumbsRemoved > 0 {
+                AppLogger.shared.log("APP", "后台清理过期临时项 \(removed) 个 / 失效 pycache \(pyRemoved) 个 / 超限海报缓存 \(thumbsRemoved) 张")
             }
         }
         return true

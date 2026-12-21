@@ -406,6 +406,8 @@ struct DownloadRecord: Identifiable, Codable, Equatable {
 }
 
 /// App 设置。解码时缺失字段回落默认值，便于后续版本加字段不丢旧数据。
+/// 敏感字段采用延迟解密（`enc:v1:` 原样暂存，首次读取再解密并进进程内缓存），
+/// 彻底移除冷启动主线程 Keychain XPC 阻塞且保持对外属性与 Codable/Equatable 100% 兼容。
 struct AppSettings: Codable, Equatable {
     /// 静音音频后台保活开关。
     var keepAliveEnabled: Bool = false
@@ -416,28 +418,60 @@ struct AppSettings: Codable, Equatable {
     /// WebDAV 同步（坚果云等）：地址/账号/应用密码，空 = 未配置。
     var webdavURL: String = ""
     var webdavUsername: String = ""
-    /// 内存中为明文；落盘时经 SecretVault 加密（enc:v1: 前缀）。
-    var webdavPassword: String = ""
-    /// TMDB API Key（BYOK，用户自填；落盘加密同上）。空 = 不启用 TMDB 元数据。
-    var tmdbAPIKey: String = ""
+    /// 内部原始值（可能为 enc:v1: 密文或明文）；对外属性按需解密。
+    private var _webdavPassword: String = ""
+    private var _tmdbAPIKey: String = ""
     /// 首次启动引导是否已完成（开始使用/导入成功后置 true）。
     var hasCompletedOnboarding: Bool = false
     /// 弹弹Play 在线弹幕（BYOK；AppSecret 落盘加密）。空 = 未启用。
     var dandanplayAppId: String = ""
-    var dandanplayAppSecret: String = ""
-    /// assrt 字幕 Token（BYOK；落盘加密）。空 = 未启用。
-    var assrtToken: String = ""
-    /// OpenSubtitles（BYOK；ApiKey/密码落盘加密）。下载需账号登录。
-    var openSubtitlesApiKey: String = ""
+    private var _dandanplayAppSecret: String = ""
+    private var _assrtToken: String = ""
+    private var _openSubtitlesApiKey: String = ""
     var openSubtitlesUsername: String = ""
-    var openSubtitlesPassword: String = ""
+    private var _openSubtitlesPassword: String = ""
     /// AI 助手 BYOK（OpenAI 兼容接口）：地址/模型明文，Key 落盘加密。
     /// Key 或模型为空 = 未启用，AI 入口隐藏且零请求。
     var aiBaseURL: String = "https://api.openai.com/v1"
-    var aiAPIKey: String = ""
+    private var _aiAPIKey: String = ""
     var aiModel: String = ""
     /// 外观模式：system 跟随系统 / light 浅色 / dark 深色。
     var appearanceMode: String = "system"
+
+    /// 对外读写均为明文；未读取时不触发 Keychain 解密，回写未变更密文零加密开销。
+    var webdavPassword: String {
+        get { SecretVault.decryptCached(_webdavPassword) }
+        set { _webdavPassword = newValue }
+    }
+    var tmdbAPIKey: String {
+        get { SecretVault.decryptCached(_tmdbAPIKey) }
+        set { _tmdbAPIKey = newValue }
+    }
+    var dandanplayAppSecret: String {
+        get { SecretVault.decryptCached(_dandanplayAppSecret) }
+        set { _dandanplayAppSecret = newValue }
+    }
+    var assrtToken: String {
+        get { SecretVault.decryptCached(_assrtToken) }
+        set { _assrtToken = newValue }
+    }
+    var openSubtitlesApiKey: String {
+        get { SecretVault.decryptCached(_openSubtitlesApiKey) }
+        set { _openSubtitlesApiKey = newValue }
+    }
+    var openSubtitlesPassword: String {
+        get { SecretVault.decryptCached(_openSubtitlesPassword) }
+        set { _openSubtitlesPassword = newValue }
+    }
+    var aiAPIKey: String {
+        get { SecretVault.decryptCached(_aiAPIKey) }
+        set { _aiAPIKey = newValue }
+    }
+
+    /// 供 HomeView 首帧零 Keychain 判断是否配置了 AI Key。
+    var hasConfiguredAIAPIKey: Bool {
+        !_aiAPIKey.trimmingCharacters(in: .whitespaces).isEmpty
+    }
 
     init(keepAliveEnabled: Bool = false,
          updateFeedURL: String = "",
@@ -445,6 +479,32 @@ struct AppSettings: Codable, Equatable {
         self.keepAliveEnabled = keepAliveEnabled
         self.updateFeedURL = updateFeedURL
         self.preferMPVPlayer = preferMPVPlayer
+    }
+
+    private static func secretEquals(_ lhs: String, _ rhs: String) -> Bool {
+        if lhs == rhs { return true }
+        return SecretVault.decryptCached(lhs) == SecretVault.decryptCached(rhs)
+    }
+
+    static func == (lhs: AppSettings, rhs: AppSettings) -> Bool {
+        lhs.keepAliveEnabled == rhs.keepAliveEnabled
+            && lhs.updateFeedURL == rhs.updateFeedURL
+            && lhs.preferMPVPlayer == rhs.preferMPVPlayer
+            && lhs.webdavURL == rhs.webdavURL
+            && lhs.webdavUsername == rhs.webdavUsername
+            && lhs.hasCompletedOnboarding == rhs.hasCompletedOnboarding
+            && lhs.dandanplayAppId == rhs.dandanplayAppId
+            && lhs.openSubtitlesUsername == rhs.openSubtitlesUsername
+            && lhs.aiBaseURL == rhs.aiBaseURL
+            && lhs.aiModel == rhs.aiModel
+            && lhs.appearanceMode == rhs.appearanceMode
+            && secretEquals(lhs._webdavPassword, rhs._webdavPassword)
+            && secretEquals(lhs._tmdbAPIKey, rhs._tmdbAPIKey)
+            && secretEquals(lhs._dandanplayAppSecret, rhs._dandanplayAppSecret)
+            && secretEquals(lhs._assrtToken, rhs._assrtToken)
+            && secretEquals(lhs._openSubtitlesApiKey, rhs._openSubtitlesApiKey)
+            && secretEquals(lhs._openSubtitlesPassword, rhs._openSubtitlesPassword)
+            && secretEquals(lhs._aiAPIKey, rhs._aiAPIKey)
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -458,26 +518,19 @@ struct AppSettings: Codable, Equatable {
         preferMPVPlayer = try container.decodeIfPresent(Bool.self, forKey: .preferMPVPlayer) ?? false
         webdavURL = try container.decodeIfPresent(String.self, forKey: .webdavURL) ?? ""
         webdavUsername = try container.decodeIfPresent(String.self, forKey: .webdavUsername) ?? ""
-        // 旧明文原样读入（迁移标记由 AppStore 检测后触发加密重存）。
-        webdavPassword = SecretVault.decrypt(
-            try container.decodeIfPresent(String.self, forKey: .webdavPassword) ?? "")
-        tmdbAPIKey = SecretVault.decrypt(
-            try container.decodeIfPresent(String.self, forKey: .tmdbAPIKey) ?? "")
+        // 延迟解密：原样暂存密文（或旧明文），冷启动主线程零 Keychain XPC。
+        _webdavPassword = try container.decodeIfPresent(String.self, forKey: .webdavPassword) ?? ""
+        _tmdbAPIKey = try container.decodeIfPresent(String.self, forKey: .tmdbAPIKey) ?? ""
         hasCompletedOnboarding = try container.decodeIfPresent(Bool.self, forKey: .hasCompletedOnboarding) ?? false
         dandanplayAppId = try container.decodeIfPresent(String.self, forKey: .dandanplayAppId) ?? ""
-        dandanplayAppSecret = SecretVault.decrypt(
-            try container.decodeIfPresent(String.self, forKey: .dandanplayAppSecret) ?? "")
-        assrtToken = SecretVault.decrypt(
-            try container.decodeIfPresent(String.self, forKey: .assrtToken) ?? "")
-        openSubtitlesApiKey = SecretVault.decrypt(
-            try container.decodeIfPresent(String.self, forKey: .openSubtitlesApiKey) ?? "")
+        _dandanplayAppSecret = try container.decodeIfPresent(String.self, forKey: .dandanplayAppSecret) ?? ""
+        _assrtToken = try container.decodeIfPresent(String.self, forKey: .assrtToken) ?? ""
+        _openSubtitlesApiKey = try container.decodeIfPresent(String.self, forKey: .openSubtitlesApiKey) ?? ""
         openSubtitlesUsername = try container.decodeIfPresent(String.self, forKey: .openSubtitlesUsername) ?? ""
-        openSubtitlesPassword = SecretVault.decrypt(
-            try container.decodeIfPresent(String.self, forKey: .openSubtitlesPassword) ?? "")
+        _openSubtitlesPassword = try container.decodeIfPresent(String.self, forKey: .openSubtitlesPassword) ?? ""
         aiBaseURL = try container.decodeIfPresent(String.self, forKey: .aiBaseURL)
             ?? "https://api.openai.com/v1"
-        aiAPIKey = SecretVault.decrypt(
-            try container.decodeIfPresent(String.self, forKey: .aiAPIKey) ?? "")
+        _aiAPIKey = try container.decodeIfPresent(String.self, forKey: .aiAPIKey) ?? ""
         aiModel = try container.decodeIfPresent(String.self, forKey: .aiModel) ?? ""
         appearanceMode = try container.decodeIfPresent(String.self, forKey: .appearanceMode) ?? "system"
     }
@@ -489,17 +542,17 @@ struct AppSettings: Codable, Equatable {
         try container.encode(preferMPVPlayer, forKey: .preferMPVPlayer)
         try container.encode(webdavURL, forKey: .webdavURL)
         try container.encode(webdavUsername, forKey: .webdavUsername)
-        try container.encode(SecretVault.encryptCached(webdavPassword), forKey: .webdavPassword)
-        try container.encode(SecretVault.encryptCached(tmdbAPIKey), forKey: .tmdbAPIKey)
+        try container.encode(SecretVault.encryptCached(_webdavPassword), forKey: .webdavPassword)
+        try container.encode(SecretVault.encryptCached(_tmdbAPIKey), forKey: .tmdbAPIKey)
         try container.encode(hasCompletedOnboarding, forKey: .hasCompletedOnboarding)
         try container.encode(dandanplayAppId, forKey: .dandanplayAppId)
-        try container.encode(SecretVault.encryptCached(dandanplayAppSecret), forKey: .dandanplayAppSecret)
-        try container.encode(SecretVault.encryptCached(assrtToken), forKey: .assrtToken)
-        try container.encode(SecretVault.encryptCached(openSubtitlesApiKey), forKey: .openSubtitlesApiKey)
+        try container.encode(SecretVault.encryptCached(_dandanplayAppSecret), forKey: .dandanplayAppSecret)
+        try container.encode(SecretVault.encryptCached(_assrtToken), forKey: .assrtToken)
+        try container.encode(SecretVault.encryptCached(_openSubtitlesApiKey), forKey: .openSubtitlesApiKey)
         try container.encode(openSubtitlesUsername, forKey: .openSubtitlesUsername)
-        try container.encode(SecretVault.encryptCached(openSubtitlesPassword), forKey: .openSubtitlesPassword)
+        try container.encode(SecretVault.encryptCached(_openSubtitlesPassword), forKey: .openSubtitlesPassword)
         try container.encode(aiBaseURL, forKey: .aiBaseURL)
-        try container.encode(SecretVault.encryptCached(aiAPIKey), forKey: .aiAPIKey)
+        try container.encode(SecretVault.encryptCached(_aiAPIKey), forKey: .aiAPIKey)
         try container.encode(aiModel, forKey: .aiModel)
         try container.encode(appearanceMode, forKey: .appearanceMode)
     }

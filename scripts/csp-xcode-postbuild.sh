@@ -51,8 +51,16 @@ if [ ! -s "$HOST_JAR" ]; then
   echo "error: 缺 $HOST_JAR，先跑 scripts/build-host-jar.sh（需 JDK 17）" >&2
   exit 1
 fi
+if [ ! -d "$DEST" ]; then
+  echo "error: 缺 $DEST（CSPRuntime.framework 尚未生成？）" >&2
+  exit 1
+fi
 
-rm -rf "$DEST/java.home" "$DEST/lib"
+# OpenJDK Zero 的 os::jvm_path() 经 dladdr 定位 CSPRuntime.framework/CSPRuntime 后，
+# 按相对路径探测 <CSPRuntime.framework>/lib/lib/modules；全部资源直接装入 CSPRuntime.framework
+# 自身构建产物（随后由主 target Embed Frameworks 原样带入 .app 并封签），
+# 同时兼容真机、模拟器、LiveContainer 与 xcodebuild test 的 DYLD_FRAMEWORK_PATH。
+rm -rf "$DEST/java.home" "$DEST/lib" "$DEST/conf" "$DEST/release" "$DEST/host.jar"
 mkdir -p "$DEST/lib/lib"
 cp "$SRC_BUNDLE/lib/modules" "$DEST/lib/lib/modules"
 # 用相对软链代替硬链接：zip/IPA 不支持硬链接，硬链接会让 30MB 的 modules 被打包两份白占 9.3MB IPA。

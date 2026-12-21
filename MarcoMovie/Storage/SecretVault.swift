@@ -11,6 +11,22 @@ enum SecretVault {
     private static let keychainAccount = "aes256gcm"
     private static let lock = NSLock()
     private static var cipherCache: [String: String] = [:]
+    private static var plainCache: [String: String] = [:]
+    private static var _decryptCallCount: Int = 0
+
+    /// 单测观测实际触发 AES-GCM/Keychain 解密的次数（缓存命中与延迟未访问不计入）。
+    static var decryptInvocationCountForTests: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return _decryptCallCount
+    }
+
+    static func clearCachesForTests() {
+        lock.lock()
+        cipherCache.removeAll()
+        plainCache.removeAll()
+        lock.unlock()
+    }
 
     // MARK: - 对外接口
 
@@ -43,7 +59,9 @@ enum SecretVault {
             let encoded = prefix + combined.base64EncodedString()
             lock.lock()
             if cipherCache.count > 128 { cipherCache.removeAll(keepingCapacity: true) }
+            if plainCache.count > 128 { plainCache.removeAll(keepingCapacity: true) }
             cipherCache[plaintext] = encoded
+            plainCache[encoded] = plaintext
             lock.unlock()
             return encoded
         } catch let error as VaultError {
@@ -76,9 +94,22 @@ enum SecretVault {
         return encrypt(plaintext)
     }
 
+    /// 进程内带缓存解密：同密文只解一次，配合模型层延迟解密避免计算属性重复触发 AES-GCM / Keychain。
+    static func decryptCached(_ stored: String) -> String {
+        guard isEncrypted(stored) else { return stored }
+        lock.lock()
+        let hit = plainCache[stored]
+        lock.unlock()
+        if let hit { return hit }
+        return decrypt(stored)
+    }
+
     /// 解密；非密文格式原样返回（旧明文兼容）。解密失败返回空串并记日志。
     static func decrypt(_ stored: String) -> String {
         guard isEncrypted(stored) else { return stored }
+        lock.lock()
+        _decryptCallCount += 1
+        lock.unlock()
         let b64 = String(stored.dropFirst(prefix.count))
         guard let combined = Data(base64Encoded: b64) else {
             AppLogger.shared.log("VAULT", "密文 base64 无效，保留原密文不覆盖")
@@ -87,12 +118,14 @@ enum SecretVault {
         do {
             let box = try AES.GCM.SealedBox(combined: combined)
             let data = try AES.GCM.open(box, using: try key())
-            // UTF-8 解码失败回落原密文（不覆盖凭据）；成功则填密文缓存。
+            // UTF-8 解码失败回落原密文（不覆盖凭据）；成功则双向填缓存。
             guard let plain = String(data: data, encoding: .utf8) else { return stored }
             if !plain.isEmpty {
                 lock.lock()
                 if cipherCache.count > 128 { cipherCache.removeAll(keepingCapacity: true) }
+                if plainCache.count > 128 { plainCache.removeAll(keepingCapacity: true) }
                 cipherCache[plain] = stored
+                plainCache[stored] = plain
                 lock.unlock()
             }
             return plain

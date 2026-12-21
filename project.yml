@@ -60,26 +60,29 @@ targets:
         link: false
       # END BT ENGINE
       # BEGIN CSP JVM（scripts/ci-build.sh 拉取/构建失败时整块剥离降级）
-      # OpenJDK Zero 静态库：只 link 不 embed（无动态库产物）；
-      # libz + libc++ 为未定义符号分析得出的额外系统库
-      # （scripts/openjdk-接入说明.md）。
-      - framework: Vendor/OpenJDK/OpenJDK.xcframework
-        embed: false
-        link: true
-      - sdk: libz.tbd
+      # OpenJDK Zero 封装在独立动态框架 CSPRuntime.framework，宿主仅 embed 不静态 link：
+      # 冷启动彻底清零 3,968 个 C++ 静态构造器与 ~6.5MB 代码段，首次用 CSP 源时按需 dlopen。
+      - target: CSPRuntime
+        embed: true
+        link: false
       # END CSP JVM
     postBuildScripts:
-      # 常驻项：Release 模式下剥离主二进制与嵌入动态库的本地调试符号（保留全局 Java_* JNI 符号）
+      # BEGIN PYTHON ENGINE
+      - name: Install Python stdlib
+        script: '/bin/bash "$SRCROOT/scripts/python-xcode-postbuild.sh"'
+      # END PYTHON ENGINE
+      # 常驻项：清理旧版 App 根残留 JVM 目录 + Release 模式下剥离本地调试符号并重签
       - name: MarcoMovie postbuild
         script: |
           echo "MarcoMovie postbuild ($CONFIGURATION)"
+          rm -rf "$CODESIGNING_FOLDER_PATH/java.home" "$CODESIGNING_FOLDER_PATH/lib" "$CODESIGNING_FOLDER_PATH/conf" "$CODESIGNING_FOLDER_PATH/release" "$CODESIGNING_FOLDER_PATH/host.jar" 2>/dev/null || true
           if [ "$CONFIGURATION" = "Release" ]; then
             SIGN_ID="${EXPANDED_CODE_SIGN_IDENTITY:--}"
             BIN="$TARGET_BUILD_DIR/$EXECUTABLE_PATH"
             if [ -f "$BIN" ]; then
               strip -x "$BIN" 2>/dev/null || true
             fi
-            for fw in Python LibTorrent OpenSSL MPVRuntime BTRuntime; do
+            for fw in Python LibTorrent OpenSSL MPVRuntime BTRuntime CSPRuntime; do
               FW_DIR="$CODESIGNING_FOLDER_PATH/Frameworks/${fw}.framework"
               FW_BIN="$FW_DIR/${fw}"
               if [ -f "$FW_BIN" ]; then
@@ -89,16 +92,6 @@ targets:
               fi
             done
           fi
-      # BEGIN PYTHON ENGINE
-      - name: Install Python stdlib
-        script: '/bin/bash "$SRCROOT/scripts/python-xcode-postbuild.sh"'
-      # END PYTHON ENGINE
-      # BEGIN CSP JVM
-      # 按平台把 java_bundle-<device|simulator> 装为 bundle 内 java.home，
-      # build/host.jar 装为 host.jar（NativeJvmRuntime 按此布局取）。
-      - name: Install CSP JVM resources
-        script: '/bin/bash "$SRCROOT/scripts/csp-xcode-postbuild.sh"'
-      # END CSP JVM
     settings:
       base:
         INFOPLIST_FILE: MarcoMovie/Info.plist
@@ -133,25 +126,9 @@ targets:
         "OTHER_SWIFT_FLAGS[sdk=iphonesimulator*]": "$(inherited) -D MM_BT_ENGINE"
         # END BT ENGINE
         # BEGIN CSP JVM
-        # Swift 条件走 sdk 条件键：与 PYTHON 块的无条件
-        # SWIFT_ACTIVE_COMPILATION_CONDITIONS 叠加（$(inherited) 带入
-        # MM_PYTHON_ENGINE），三块任意剥离互不影响、且不产生重复键。
+        # Swift 条件走 sdk 条件键：宿主仅按需 dlopen CSPRuntime.framework，不再静态链入 OpenJDK/libc++/libz。
         "SWIFT_ACTIVE_COMPILATION_CONDITIONS[sdk=iphoneos*]": "$(inherited) MM_CSP_JVM"
         "SWIFT_ACTIVE_COMPILATION_CONDITIONS[sdk=iphonesimulator*]": "$(inherited) MM_CSP_JVM"
-        # C 侧（JvmBridge.c）编译条件。
-        GCC_PREPROCESSOR_DEFINITIONS: "$(inherited) MM_CSP_JVM=1"
-        SWIFT_OBJC_BRIDGING_HEADER: MarcoMovie/Engines/CSP/JvmBridge.h
-        # jni.h 在 XCFramework 切片 Headers/ 下；两切片头文件相同，
-        # 都列上，任一平台构建都能命中（Xcode 本也会自动带，此为兜底）。
-        HEADER_SEARCH_PATHS:
-          - "$(inherited)"
-          - "$(SRCROOT)/Vendor/OpenJDK/OpenJDK.xcframework/ios-arm64/Headers"
-          - "$(SRCROOT)/Vendor/OpenJDK/OpenJDK.xcframework/ios-arm64_x86_64-simulator/Headers"
-        OTHER_LDFLAGS:
-          - "$(inherited)"
-          - "-lc++"
-        # 上游示例工程要求：debug dylib 会让静态 JVM 符号/启动路径出问题。
-        ENABLE_DEBUG_DYLIB: NO
         # END CSP JVM
         LD_RUNPATH_SEARCH_PATHS:
           - "$(inherited)"
@@ -280,6 +257,63 @@ targets:
           GCC_OPTIMIZATION_LEVEL: "z"
           DEBUG_INFORMATION_FORMAT: dwarf-with-dsym
 # END BT ENGINE
+# BEGIN CSP JVM
+  # 独立动态框架：封装 OpenJDK Zero 静态库（~6.5MB + 3,968 构造器）与 JNI 桥接，
+  # 宿主仅 embed 不 link，冷启动零映射；首次用 CSP 源时按需 dlopen(RTLD_LOCAL)。
+  CSPRuntime:
+    type: framework
+    platform: iOS
+    sources:
+      - path: Runtimes/CSPRuntime
+    dependencies:
+      - framework: Vendor/OpenJDK/OpenJDK.xcframework
+        embed: false
+        link: true
+      - sdk: CoreFoundation.framework
+      - sdk: libz.tbd
+    postBuildScripts:
+      - name: Install CSP JVM resources
+        script: '/bin/bash "$SRCROOT/scripts/csp-xcode-postbuild.sh"'
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: app.marcomovie.ios.cspruntime
+        PRODUCT_NAME: CSPRuntime
+        ARCHS: arm64
+        VALID_ARCHS: arm64
+        IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+        ENABLE_USER_SCRIPT_SANDBOXING: NO
+        INSTALL_PATH: "@rpath"
+        SKIP_INSTALL: YES
+        DEAD_CODE_STRIPPING: YES
+        ENABLE_DEBUG_DYLIB: NO
+        GCC_PREPROCESSOR_DEFINITIONS: "$(inherited) MM_CSP_JVM=1"
+        HEADER_SEARCH_PATHS:
+          - "$(inherited)"
+          - "$(SRCROOT)/Vendor/OpenJDK/OpenJDK.xcframework/ios-arm64/Headers"
+          - "$(SRCROOT)/Vendor/OpenJDK/OpenJDK.xcframework/ios-arm64_x86_64-simulator/Headers"
+        OTHER_LDFLAGS:
+          - "$(inherited)"
+          - "-lc++"
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/Frameworks"
+          - "@loader_path/Frameworks"
+      configs:
+        Debug:
+          ENABLE_TESTABILITY: NO
+        Release:
+          ENABLE_TESTABILITY: NO
+          ENABLE_CODE_COVERAGE: NO
+          CLANG_ENABLE_CODE_COVERAGE: NO
+          CLANG_COVERAGE_MAPPING: NO
+          DEPLOYMENT_POSTPROCESSING: YES
+          STRIP_INSTALLED_PRODUCT: YES
+          # non-global (strip -x)：保留全局 _mm_jvm_* / _Java_* / _JNI_OnLoad_* / _JIMAGE_* / _ZIP_* 符号
+          STRIP_STYLE: non-global
+          GCC_OPTIMIZATION_LEVEL: "z"
+          DEBUG_INFORMATION_FORMAT: dwarf-with-dsym
+# END CSP JVM
   # 单元测试 target：仅供本地 Xcode 运行，CI 不跑测试。
   MarcoMovieTests:
     type: bundle.unit-test
