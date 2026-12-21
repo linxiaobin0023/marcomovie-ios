@@ -642,7 +642,7 @@ final class AppStore: ObservableObject {
     func saveSettings(_ newSettings: AppSettings) {
         settings = newSettings
         scheduleSave(immediate: true)
-        AppLogger.shared.log("STORE", "设置已保存: keepAlive=\(settings.keepAliveEnabled) preferMPV=\(settings.preferMPVPlayer)")
+        AppLogger.shared.log("STORE", "设置已保存: keepAlive=\(settings.keepAliveEnabled) preferMPV=\(settings.preferMPVPlayer) mpvHWDec=\(settings.mpvHardwareDecode)")
     }
 
     func saveSettings() {

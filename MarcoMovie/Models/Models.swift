@@ -415,6 +415,8 @@ struct AppSettings: Codable, Equatable {
     var updateFeedURL: String = ""
     /// 优先使用 MPV 播放器（关闭则 MP4/HLS 优先系统 AVPlayer 硬解秒播，不兼容格式自动切 MPV）。
     var preferMPVPlayer: Bool = false
+    /// mpv 启用 VideoToolbox 硬件解码（默认开启；个别片源绿屏/花屏时可关闭回退软解）。
+    var mpvHardwareDecode: Bool = true
     /// WebDAV 同步（坚果云等）：地址/账号/应用密码，空 = 未配置。
     var webdavURL: String = ""
     var webdavUsername: String = ""
@@ -475,10 +477,12 @@ struct AppSettings: Codable, Equatable {
 
     init(keepAliveEnabled: Bool = false,
          updateFeedURL: String = "",
-         preferMPVPlayer: Bool = false) {
+         preferMPVPlayer: Bool = false,
+         mpvHardwareDecode: Bool = true) {
         self.keepAliveEnabled = keepAliveEnabled
         self.updateFeedURL = updateFeedURL
         self.preferMPVPlayer = preferMPVPlayer
+        self.mpvHardwareDecode = mpvHardwareDecode
     }
 
     private static func secretEquals(_ lhs: String, _ rhs: String) -> Bool {
@@ -490,6 +494,7 @@ struct AppSettings: Codable, Equatable {
         lhs.keepAliveEnabled == rhs.keepAliveEnabled
             && lhs.updateFeedURL == rhs.updateFeedURL
             && lhs.preferMPVPlayer == rhs.preferMPVPlayer
+            && lhs.mpvHardwareDecode == rhs.mpvHardwareDecode
             && lhs.webdavURL == rhs.webdavURL
             && lhs.webdavUsername == rhs.webdavUsername
             && lhs.hasCompletedOnboarding == rhs.hasCompletedOnboarding
@@ -508,7 +513,7 @@ struct AppSettings: Codable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case keepAliveEnabled, updateFeedURL, preferMPVPlayer, webdavURL, webdavUsername, webdavPassword, tmdbAPIKey, hasCompletedOnboarding, dandanplayAppId, dandanplayAppSecret, assrtToken, openSubtitlesApiKey, openSubtitlesUsername, openSubtitlesPassword, aiBaseURL, aiAPIKey, aiModel, appearanceMode
+        case keepAliveEnabled, updateFeedURL, preferMPVPlayer, mpvHardwareDecode, webdavURL, webdavUsername, webdavPassword, tmdbAPIKey, hasCompletedOnboarding, dandanplayAppId, dandanplayAppSecret, assrtToken, openSubtitlesApiKey, openSubtitlesUsername, openSubtitlesPassword, aiBaseURL, aiAPIKey, aiModel, appearanceMode
     }
 
     init(from decoder: Decoder) throws {
@@ -516,6 +521,7 @@ struct AppSettings: Codable, Equatable {
         keepAliveEnabled = try container.decodeIfPresent(Bool.self, forKey: .keepAliveEnabled) ?? false
         updateFeedURL = try container.decodeIfPresent(String.self, forKey: .updateFeedURL) ?? ""
         preferMPVPlayer = try container.decodeIfPresent(Bool.self, forKey: .preferMPVPlayer) ?? false
+        mpvHardwareDecode = try container.decodeIfPresent(Bool.self, forKey: .mpvHardwareDecode) ?? true
         webdavURL = try container.decodeIfPresent(String.self, forKey: .webdavURL) ?? ""
         webdavUsername = try container.decodeIfPresent(String.self, forKey: .webdavUsername) ?? ""
         // 延迟解密：原样暂存密文（或旧明文），冷启动主线程零 Keychain XPC。
@@ -540,6 +546,7 @@ struct AppSettings: Codable, Equatable {
         try container.encode(keepAliveEnabled, forKey: .keepAliveEnabled)
         try container.encode(updateFeedURL, forKey: .updateFeedURL)
         try container.encode(preferMPVPlayer, forKey: .preferMPVPlayer)
+        try container.encode(mpvHardwareDecode, forKey: .mpvHardwareDecode)
         try container.encode(webdavURL, forKey: .webdavURL)
         try container.encode(webdavUsername, forKey: .webdavUsername)
         try container.encode(SecretVault.encryptCached(_webdavPassword), forKey: .webdavPassword)

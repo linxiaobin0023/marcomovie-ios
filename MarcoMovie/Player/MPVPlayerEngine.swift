@@ -259,6 +259,8 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
     @Published private(set) var hasPlaybackRestarted = false
     /// 渲染表面（metalView）是否已挂在窗口上且尺寸有效。
     @Published private(set) var isSurfaceReady = false
+    /// 当前实际生效的解码模式（由 libmpv `hwdec-current` 实测映射：VT硬解 / 硬解 / 软解）。
+    @Published private(set) var activeDecodeMode: String = ""
     /// 当前已加载直链（用于同集复用校验，stop 后清空）。
     private(set) var loadedURL: String?
     /// 当前文件是否已触发 FILE_LOADED（供首帧看门狗判断加载进展）。
@@ -281,6 +283,13 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
         defer { runtime.terminateDestroy(ctx) }
         _ = runtime.setOptionString(ctx, "vo", "null")
         _ = runtime.setOptionString(ctx, "ao", "null")
+        // 校验全部 4K/60fps/HDR 调优选项名与值在当前 libmpv 构建中均被原生接受（rc >= 0）。
+        for (name, value) in playbackTuningOptions(hardwareDecodeEnabled: true, isSimulator: false) {
+            let optRc = runtime.setOptionString(ctx, name, value)
+            guard optRc >= 0 else {
+                return (false, loadMs, "setOption(\(name)=\(value)) rc=\(optRc)")
+            }
+        }
         let initRc = runtime.initialize(ctx)
         guard initRc == 0 else {
             return (false, loadMs, "mm_mpv_initialize rc=\(initRc)")
@@ -331,6 +340,8 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
     /// dwidth/dheight 分别到达，凑齐才发布 videoSize（主线程访问）。
     private var pendingVideoWidth: Int64 = 0
     private var pendingVideoHeight: Int64 = 0
+    /// mpvQueue 记录最近一次写入 libmpv 的硬解偏好，便于在设置变更后下次 load 立即同步。
+    private var appliedHardwareDecode: Bool?
 
     init() {
         // 表面挂载/尺寸变化（小窗↔全屏移交、让层、返回重挂）驱动
@@ -400,6 +411,7 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
         videoSize = .zero
         metalView.videoSize = .zero
         hasFirstFrame = false
+        activeDecodeMode = ""
         pendingVideoWidth = 0
         pendingVideoHeight = 0
         bufferedTime = 0
@@ -436,12 +448,21 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
         state = .loading
         AppLogger.shared.log("PLAYER", "mpv load host=\(url.host ?? "local") format=\(result.format ?? "未知") headers=\(result.headers.count)个 startAt=\(Int(clampedStart))s")
         let layerPointer = Int64(Int(bitPattern: Unmanaged.passUnretained(metalView.metalLayer).toOpaque()))
+        let preferHardwareDecode = AppStore.shared.settings.mpvHardwareDecode
         // 捕获 load 时刻的播放意图：调用方随后 play()/pause() 的
         // setPaused 在同一串行队列排在本块之后，最终状态以其为准。
         let pauseOnLoad = !wantsToPlay
         mpvQueue.async { [weak self] in
             guard let self else { return }
-            guard self.ensureInitialized(layerPointer: layerPointer) else { return }
+            guard self.ensureInitialized(layerPointer: layerPointer,
+                                         preferHardwareDecode: preferHardwareDecode) else { return }
+            if self.appliedHardwareDecode != preferHardwareDecode,
+               let mpv = self.mpv, let api = self.api {
+                let option = Self.hardwareDecodeOption(enabled: preferHardwareDecode,
+                                                       isSimulator: Self.isSimulatorBuild)
+                _ = api.setPropertyString(mpv, "hwdec", option)
+                self.appliedHardwareDecode = preferHardwareDecode
+            }
             self.lastDispatchedTime = -1
             self.lastDispatchedCache = -1
             self.applyHeaders(result.headers)
@@ -482,6 +503,7 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
         isBuffering = false
         hasFirstFrame = false
         hasPlaybackRestarted = false
+        activeDecodeMode = ""
         playbackRestarted = false
         fileLoaded = false
         pausedForCache = false
@@ -536,6 +558,24 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
         mpvQueue.async { [weak self] in
             guard let self, let mpv = self.mpv, let api = self.api else { return }
             _ = api.setPropertyDouble(mpv, "speed", value)
+        }
+    }
+
+    /// 运行时热切换 mpv 硬件/软件解码，并异步回读真实 `hwdec-current` 更新界面展示。
+    func setHardwareDecode(enabled: Bool) {
+        let generation = loadGeneration
+        mpvQueue.async { [weak self] in
+            guard let self else { return }
+            self.appliedHardwareDecode = enabled
+            guard let mpv = self.mpv, let api = self.api else { return }
+            let option = Self.hardwareDecodeOption(enabled: enabled, isSimulator: Self.isSimulatorBuild)
+            let rc = api.setPropertyString(mpv, "hwdec", option)
+            AppLogger.shared.log("PLAYER", "mpv 解码模式切换 -> hwdec=\(option) rc=\(rc)")
+            self.queryAndPublishDecodeModeOnQueue(generation: generation)
+            // libmpv 热切解码器后 `hwdec-current` 在下一解码帧就绪时更新，延迟复读一次保证显示真实状态。
+            self.mpvQueue.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                self?.queryAndPublishDecodeModeOnQueue(generation: generation)
+            }
         }
     }
 
@@ -618,7 +658,7 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
 
     // MARK: - libmpv 初始化（mpvQueue）
 
-    private func ensureInitialized(layerPointer: Int64) -> Bool {
+    private func ensureInitialized(layerPointer: Int64, preferHardwareDecode: Bool) -> Bool {
         if mpv != nil { return true }
         guard let runtime = MPVRuntimeAPI.load() else {
             failOnMain(MPVRuntimeAPI.loadError ?? "MPVRuntime.framework 加载失败")
@@ -636,18 +676,15 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             return dir.path
         }()
-        #if targetEnvironment(simulator)
-        let hwdecValue = "no"
-        #else
-        let hwdecValue = "videotoolbox"
-        #endif
+        let tuningOptions = Self.playbackTuningOptions(hardwareDecodeEnabled: preferHardwareDecode,
+                                                       isSimulator: Self.isSimulatorBuild)
         let options: [(String, String)] = [
             ("config", "no"),
             ("vo", "gpu-next"),
             ("gpu-api", "vulkan"),
             ("gpu-context", "moltenvk"),
             ("gpu-shader-cache-dir", shaderCacheDir),
-            ("hwdec", hwdecValue),
+        ] + tuningOptions + [
             ("keep-open", "yes"),
             ("idle", "yes"),
             ("input-default-bindings", "no"),
@@ -690,6 +727,7 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
             return false
         }
         mpv = handle
+        appliedHardwareDecode = preferHardwareDecode
         _ = runtime.requestLogMessages(handle, "warn")
         let box = MPVWakeupBox(engine: self, queue: mpvQueue)
         wakeupBox = box
@@ -705,7 +743,8 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
         _ = runtime.observeProperty(handle, 7, "dwidth", 3)
         _ = runtime.observeProperty(handle, 8, "dheight", 3)
         _ = runtime.setPropertyDouble(handle, "speed", Double(rate))
-        AppLogger.shared.log("PLAYER", "mpv 已初始化（gpu-next/moltenvk + videotoolbox + 低探针/Shader缓存）")
+        let hwOpt = Self.hardwareDecodeOption(enabled: preferHardwareDecode, isSimulator: Self.isSimulatorBuild)
+        AppLogger.shared.log("PLAYER", "mpv 已初始化（gpu-next/moltenvk hwdec=\(hwOpt) hwdec-codecs=all bilinear/framedrop=vo）")
         return true
     }
 
@@ -917,11 +956,13 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
                 if !self.firstFrameLogged, let start = self.loadStartedAt {
                     self.firstFrameLogged = true
                     let ms = Int(Date().timeIntervalSince(start) * 1000)
-                    AppLogger.shared.log("PLAYER", "mpv 首帧(playback-restart) load→首帧=\(ms)ms")
-                    // 首帧已出，把预读缓冲从 5s 恢复到 20s 增强抗抖动。
+                    // 首帧已出，把预读缓冲从 5s 恢复到 20s 增强抗抖动，同时记录实际生效的 hwdec-current。
                     self.mpvQueue.async { [weak self] in
                         guard let self, let mpv = self.mpv, let api = self.api else { return }
                         _ = api.setPropertyString(mpv, "demuxer-readahead-secs", "20")
+                        let hwdecRaw = self.readPropertyStringOnQueue(mpv: mpv, api: api, name: "hwdec-current") ?? "no"
+                        let label = Self.decodeModeLabel(hwdecCurrent: hwdecRaw)
+                        AppLogger.shared.log("PLAYER", "mpv 首帧(playback-restart) load→首帧=\(ms)ms decode=\(label)(hwdec-current=\(hwdecRaw))")
                     }
                 }
                 self.refreshState()
@@ -960,6 +1001,7 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
     private func refreshVideoSize(generation: Int) {
         mpvQueue.async { [weak self] in
             guard let self, let mpv = self.mpv, let api = self.api else { return }
+            self.queryAndPublishDecodeModeOnQueue(generation: generation)
             var width: Int64 = 0
             var height: Int64 = 0
             _ = api.getPropertyInt64(mpv, "dwidth", &width)
@@ -975,6 +1017,26 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
                     self.metalView.videoSize = size
                     self.metalView.setNeedsLayout()
                 }
+            }
+        }
+    }
+
+    private func readPropertyStringOnQueue(mpv: UnsafeMutableRawPointer,
+                                           api: MPVRuntimeAPI,
+                                           name: String) -> String? {
+        guard let cstr = api.getPropertyString(mpv, name) else { return nil }
+        defer { api.free(cstr) }
+        return String(cString: cstr)
+    }
+
+    private func queryAndPublishDecodeModeOnQueue(generation: Int) {
+        guard let mpv, let api else { return }
+        let raw = readPropertyStringOnQueue(mpv: mpv, api: api, name: "hwdec-current")
+        let label = Self.decodeModeLabel(hwdecCurrent: raw)
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.loadGeneration == generation else { return }
+            if self.activeDecodeMode != label {
+                self.activeDecodeMode = label
             }
         }
     }
@@ -1100,6 +1162,12 @@ final class MPVMetalView: UIView {
         backgroundColor = .black
         metalLayer.framebufferOnly = true
         metalLayer.backgroundColor = UIColor.black.cgColor
+        #if !targetEnvironment(simulator)
+        if #available(iOS 16.0, *) {
+            // 配合 mpv `target-colorspace-hint=yes` 解锁真机 HDR/EDR 高动态范围直出。
+            metalLayer.wantsExtendedDynamicRangeContent = true
+        }
+        #endif
         layer.addSublayer(metalLayer)
         contentScaleFactor = UIScreen.main.scale
     }
@@ -1181,6 +1249,7 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
     @Published private(set) var hasFirstFrame = false
     @Published private(set) var hasPlaybackRestarted = false
     @Published private(set) var isSurfaceReady = false
+    @Published private(set) var activeDecodeMode: String = ""
     private(set) var loadedURL: String?
     var hasFileLoaded: Bool { false }
     private(set) var wantsToPlay = false
@@ -1248,9 +1317,61 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
     static func runRuntimeSelfTest() -> (ok: Bool, loadMs: Double, detail: String)? { nil }
 
     func setAspect(_ mode: PlayerAspectMode) {}
+    func setHardwareDecode(enabled: Bool) {}
     func refreshTracks() {}
     func selectTrack(_ track: PlayerTrack) {}
     func captureFrame(completion: @escaping (Data?) -> Void) { completion(nil) }
 }
 
 #endif
+
+extension MPVPlayerEngine {
+    static var isSimulatorBuild: Bool {
+        #if targetEnvironment(simulator)
+        return true
+        #else
+        return false
+        #endif
+    }
+
+    /// 按用户偏好与运行环境生成 mpv `hwdec` 选项值（模拟器无 VideoToolbox 固定 `no`）。
+    static func hardwareDecodeOption(enabled: Bool, isSimulator: Bool) -> String {
+        (isSimulator || !enabled) ? "no" : "videotoolbox"
+    }
+
+    /// 将 libmpv `hwdec-current` 真实属性值映射为面向用户的解码标签。
+    static func decodeModeLabel(hwdecCurrent: String?) -> String {
+        let raw = (hwdecCurrent ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        if raw.isEmpty || raw == "no" || raw == "none" {
+            return "软解"
+        }
+        if raw.contains("videotoolbox") {
+            return "VT硬解"
+        }
+        return "硬解"
+    }
+
+    /// 4K 60fps 低发热 + 全硬解编码器白名单 + 真机 HDR/EDR 透传参数（单一权威来源）。
+    static func playbackTuningOptions(hardwareDecodeEnabled: Bool, isSimulator: Bool) -> [(String, String)] {
+        var opts: [(String, String)] = [
+            ("hwdec", hardwareDecodeOption(enabled: hardwareDecodeEnabled, isSimulator: isSimulator)),
+            // 放开所有 VideoToolbox 支持的编解码器（HEVC / VP9 / AV1 / H.264），不限于默认子集。
+            ("hwdec-codecs", "all"),
+            // 4K 60fps 轻量化 GPU 缩放：Retina 屏下走 Metal 硬件单次采样，明显降低 4K 60fps 发热与掉帧。
+            ("scale", "bilinear"),
+            ("cscale", "bilinear"),
+            ("dscale", "bilinear"),
+            // 60fps 高帧率允许显示端丢弃迟到帧以保音画同步流畅。
+            ("framedrop", "vo"),
+            // 软解兜底时自动利用全部 CPU 核心。
+            ("vd-lavc-threads", "0"),
+        ]
+        if !isSimulator {
+            // 配合 CAMetalLayer.wantsExtendedDynamicRangeContent 透传 HDR/EDR 色彩空间。
+            opts.append(("target-colorspace-hint", "yes"))
+        }
+        return opts
+    }
+}

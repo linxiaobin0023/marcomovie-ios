@@ -171,6 +171,8 @@ struct PlayerView: View {
     /// 全屏死线自动换线状态（最多顺延 2 条防断网死循环）。
     @State private var lineFailoverTried: Set<String> = []
     @State private var lineFailoverCount = 0
+    /// mpv 硬解设置镜像（避免直接订阅 AppStore.shared 导致每 5 秒历史落盘触发播放页重绘）。
+    @State private var mpvHardwareDecodeEnabled = AppStore.shared.settings.mpvHardwareDecode
 
     private static let rateOptions: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
     private static let rateDefaultsKey = "mm.playbackRate"
@@ -362,7 +364,10 @@ struct PlayerView: View {
                 onSearchDanmaku: { showDanmakuSearch = true },
                 onSearchSubtitle: { showSubtitleSearch = true },
                 hasError: errorMessage != nil,
-                suppressChrome: showEpisodes
+                suppressChrome: showEpisodes,
+                decodeModeLabel: kind == .avPlayer ? "硬解" : mpvEngine.activeDecodeMode,
+                mpvHardwareDecodeEnabled: mpvHardwareDecodeEnabled,
+                onToggleMPVHardwareDecode: { toggleMPVHardwareDecode() }
             )
 
             if showResumeToast && !showEpisodes {
@@ -511,6 +516,7 @@ struct PlayerView: View {
             }
             if ProcessInfo.processInfo.arguments.contains("player-drawer") { openEpisodes() }
             isViewVisible = true
+            mpvHardwareDecodeEnabled = AppStore.shared.settings.mpvHardwareDecode
             // onAppear 在 PiP/全屏返回时也会触发，只首次 load，避免进度被重置。
             guard !didLoad else { return }
             didLoad = true
@@ -1039,6 +1045,19 @@ struct PlayerView: View {
         }
         showToast(toast)
         AppLogger.shared.log("PLAYER", "旧续播切换放弃 -> \(pending.displayName)，继续 \(kind.displayName)")
+    }
+
+    private func toggleMPVHardwareDecode() {
+        var updated = AppStore.shared.settings
+        updated.mpvHardwareDecode.toggle()
+        AppStore.shared.saveSettings(updated)
+        mpvHardwareDecodeEnabled = updated.mpvHardwareDecode
+        mpvEngine.setHardwareDecode(enabled: updated.mpvHardwareDecode)
+        if MPVPlayerEngine.isSimulatorBuild {
+            showToast(updated.mpvHardwareDecode ? "已开启 mpv 硬解偏好（模拟器仅软解）" : "已切换为 mpv 软解")
+        } else {
+            showToast(updated.mpvHardwareDecode ? "已切换为 mpv 硬解 (VideoToolbox)" : "已切换为 mpv 软解")
+        }
     }
 
     private func cancelPendingSwitch() {

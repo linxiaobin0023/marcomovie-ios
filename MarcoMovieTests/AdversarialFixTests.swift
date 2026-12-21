@@ -621,6 +621,56 @@ final class AdversarialFixTests: XCTestCase {
         XCTAssertFalse(SecretVault.canGenerateNewKey(forKeychainStatus: errSecInteractionNotAllowed))
         XCTAssertFalse(SecretVault.canGenerateNewKey(forKeychainStatus: errSecAuthFailed))
     }
+
+    func testPlayerHardwareDecodeSettingsAndMPVTuningOptions() throws {
+        // 1. 默认开启 mpv 硬解；旧版 JSON 缺失字段向后兼容默认 true；false 可正常持久化。
+        XCTAssertTrue(AppSettings().mpvHardwareDecode)
+        let legacyDecoded = try JSONDecoder().decode(AppSettings.self, from: Data("{\"preferMPVPlayer\":true}".utf8))
+        XCTAssertTrue(legacyDecoded.mpvHardwareDecode)
+        var disabled = AppSettings()
+        disabled.mpvHardwareDecode = false
+        let roundTrip = try JSONDecoder().decode(AppSettings.self, from: try JSONEncoder().encode(disabled))
+        XCTAssertFalse(roundTrip.mpvHardwareDecode)
+        XCTAssertNotEqual(disabled, AppSettings())
+
+        // 2. 选项构造与 hwdec-current 状态标签映射。
+        XCTAssertEqual(MPVPlayerEngine.hardwareDecodeOption(enabled: true, isSimulator: false), "videotoolbox")
+        XCTAssertEqual(MPVPlayerEngine.hardwareDecodeOption(enabled: false, isSimulator: false), "no")
+        XCTAssertEqual(MPVPlayerEngine.hardwareDecodeOption(enabled: true, isSimulator: true), "no")
+        XCTAssertEqual(MPVPlayerEngine.decodeModeLabel(hwdecCurrent: "videotoolbox"), "VT硬解")
+        XCTAssertEqual(MPVPlayerEngine.decodeModeLabel(hwdecCurrent: "videotoolbox-copy"), "VT硬解")
+        XCTAssertEqual(MPVPlayerEngine.decodeModeLabel(hwdecCurrent: "no"), "软解")
+        XCTAssertEqual(MPVPlayerEngine.decodeModeLabel(hwdecCurrent: ""), "软解")
+        XCTAssertEqual(MPVPlayerEngine.decodeModeLabel(hwdecCurrent: nil), "软解")
+
+        let deviceOpts = Dictionary(uniqueKeysWithValues: MPVPlayerEngine.playbackTuningOptions(hardwareDecodeEnabled: true, isSimulator: false))
+        XCTAssertEqual(deviceOpts["hwdec"], "videotoolbox")
+        XCTAssertEqual(deviceOpts["hwdec-codecs"], "all")
+        XCTAssertEqual(deviceOpts["scale"], "bilinear")
+        XCTAssertEqual(deviceOpts["cscale"], "bilinear")
+        XCTAssertEqual(deviceOpts["dscale"], "bilinear")
+        XCTAssertEqual(deviceOpts["framedrop"], "vo")
+        XCTAssertEqual(deviceOpts["vd-lavc-threads"], "0")
+        XCTAssertEqual(deviceOpts["target-colorspace-hint"], "yes")
+
+        let simOpts = Dictionary(uniqueKeysWithValues: MPVPlayerEngine.playbackTuningOptions(hardwareDecodeEnabled: true, isSimulator: true))
+        XCTAssertEqual(simOpts["hwdec"], "no")
+        XCTAssertNil(simOpts["target-colorspace-hint"])
+
+        // 3. 真动态库校验：runRuntimeSelfTest 会把全部调优选项喂给真实 libmpv，确认零选项被拒。
+        if let res = MPVPlayerEngine.runRuntimeSelfTest() {
+            XCTAssertTrue(res.ok, "真实 libmpv 校验调优选项失败: \(res.detail)")
+        }
+
+        // 4. Info.plist 已开启 ProMotion 120Hz 高刷声明。
+        let plistURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("MarcoMovie/Info.plist")
+        let plistData = try Data(contentsOf: plistURL)
+        let plist = try XCTUnwrap(try PropertyListSerialization.propertyList(from: plistData, format: nil) as? [String: Any])
+        XCTAssertEqual(plist["CADisableMinimumFrameDurationOnPhone"] as? Bool, true)
+    }
 }
 
 /// 极简本地 POSIX Socket HTTP 桩（零外部依赖，仅单测测速探针用）。

@@ -52,6 +52,11 @@ struct PlayerControlsOverlay: View {
     var hasError: Bool = false
     /// 外部选集抽屉打开时临时隐藏主控制层，避免顶/底栏露出在抽屉背后打架。
     var suppressChrome: Bool = false
+    /// 当前解码状态文案（AVPlayer: 硬解；mpv: 来自 hwdec-current 的 VT硬解/软解）。
+    var decodeModeLabel: String = ""
+    /// mpv 硬解偏好状态（用于未出帧前在面板中展示预期状态）。
+    var mpvHardwareDecodeEnabled: Bool = true
+    var onToggleMPVHardwareDecode: (() -> Void)? = nil
 
     @State private var controlsVisible = true
     @State private var locked = false
@@ -192,10 +197,12 @@ struct PlayerControlsOverlay: View {
 
                 Spacer()
 
-                if isLandscape { Text(engineName)
-                    .font(.system(size: 11, weight: .bold)).foregroundColor(.white.opacity(0.9))
-                    .padding(.horizontal, 8).frame(height: 24)
-                    .mmPlayerGlass(radius: 12) }
+                if isLandscape {
+                    Text(decodeModeLabel.isEmpty ? engineName : "\(engineName) · \(decodeModeLabel)")
+                        .font(.system(size: 11, weight: .bold)).foregroundColor(.white.opacity(0.9))
+                        .padding(.horizontal, 8).frame(height: 24)
+                        .mmPlayerGlass(radius: 12)
+                }
                 if supportsPiPAndAirPlay {
                     PlayerAirPlayPicker()
                         .frame(width: 38, height: 38)
@@ -383,6 +390,14 @@ struct PlayerControlsOverlay: View {
                         }
                         panelSection("画面与播放") {
                             panelRow("play.rectangle", "播放引擎", value: engineName) { onSwitchEngine() }
+                            if engineName.lowercased() == "mpv", let onToggleMPVHardwareDecode {
+                                let label = decodeModeLabel.isEmpty
+                                    ? (mpvHardwareDecodeEnabled ? "VT硬解" : "软解")
+                                    : decodeModeLabel
+                                panelRow("cpu", "mpv 解码", value: label) { onToggleMPVHardwareDecode() }
+                            } else {
+                                panelRow("cpu", "视频解码", value: "系统硬解", enabled: false) {}
+                            }
                             panelRow("aspectratio", "画面比例", value: aspectLabel) { onCycleAspect?() }
                             if supportsPiPAndAirPlay {
                                 panelRow("pip.enter", "画中画") { onPictureInPicture?() }
