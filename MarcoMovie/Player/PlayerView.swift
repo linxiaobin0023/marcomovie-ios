@@ -95,6 +95,8 @@ struct PlayerView: View {
     /// 抽屉切集真正加载提交后回调（详情页据此写 fullscreenSync/
     /// 历史）；解析完成但未加载/被代次丢弃时绝不提前提交。
     var onEpisodeCommitted: ((PlayLine, PlayEpisode, PlayResult) -> Void)? = nil
+    /// 首帧确认出画回调（供详情页记录本源偏好线路）。
+    var onFirstFrameConfirmed: ((String) -> Void)? = nil
 
     @State private var title: String
     @State private var result: PlayResult
@@ -159,6 +161,9 @@ struct PlayerView: View {
     /// 不能劫持共享小窗引擎或让已退出播放复活出声。
     @State private var selectGeneration = 0
     @State private var endedHandled = false
+    /// 全屏死线自动换线状态（最多顺延 2 条防断网死循环）。
+    @State private var lineFailoverTried: Set<String> = []
+    @State private var lineFailoverCount = 0
 
     private static let rateOptions: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
     private static let rateDefaultsKey = "mm.playbackRate"
@@ -183,6 +188,7 @@ struct PlayerView: View {
          returnsToInline: Bool = false,
          initialDidAutoFallback: Bool = false,
          onEpisodeCommitted: ((PlayLine, PlayEpisode, PlayResult) -> Void)? = nil,
+         onFirstFrameConfirmed: ((String) -> Void)? = nil,
          onPreloadNextEpisode: ((PlayLine, PlayEpisode) -> Void)? = nil) {
         self.mediaTitle = mediaTitle ?? title
         self.resumePosition = resumePosition
@@ -200,6 +206,7 @@ struct PlayerView: View {
         self.reusingLoadedPlayback = reusingLoadedPlayback
         self.returnsToInline = returnsToInline
         self.onEpisodeCommitted = onEpisodeCommitted
+        self.onFirstFrameConfirmed = onFirstFrameConfirmed
         let resolvedSession = session ?? PlayerSession()
         _ownedSession = StateObject(wrappedValue: resolvedSession)
         // 本地共享引擎优先：详情小窗实际在播的是 sharedAVEngine，
@@ -579,6 +586,10 @@ struct PlayerView: View {
                 fallbackWatchdog?.cancel()
                 fallbackWatchdog = nil
                 timeoutMessage = nil
+                EngineFailureMemory.recordSuccess(kind: kind, result: result)
+                if lines.indices.contains(currentLineIndex) {
+                    onFirstFrameConfirmed?(lines[currentLineIndex].name)
+                }
                 triggerNextEpisodePreloadIfNeeded()
             }
         }
@@ -596,16 +607,26 @@ struct PlayerView: View {
             if isBuffering { armStallWatchdog() }
         }
         .onChange(of: errorMessage) { msg in
-            guard msg != nil, isViewVisible, !didAutoFallback,
-                  PlayerEngineSelection.isMPVAvailable,
-                  !EngineFailureMemory.isKnownFailed(kind: otherKind, result: result) else { return }
-            fallbackWatchdog?.cancel()
-            fallbackWatchdog = Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 150_000_000)
-                guard !Task.isCancelled, isViewVisible, errorMessage != nil, !didAutoFallback else { return }
-                didAutoFallback = true
-                EngineFailureMemory.recordFailure(kind: kind, result: result)
-                switchEngine(to: otherKind, isAutoFallback: true)
+            guard let msg, isViewVisible else { return }
+            let canSwitchEngine = !didAutoFallback
+                && PlayerEngineSelection.isMPVAvailable
+                && !EngineFailureMemory.isKnownFailed(kind: otherKind, result: result)
+            if canSwitchEngine {
+                fallbackWatchdog?.cancel()
+                fallbackWatchdog = Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 150_000_000)
+                    guard !Task.isCancelled, isViewVisible, errorMessage != nil, !didAutoFallback else { return }
+                    didAutoFallback = true
+                    EngineFailureMemory.recordFailure(
+                        kind: kind, result: result,
+                        persistent: EngineFailureMemory.isPersistentFailureMessage(msg)
+                    )
+                    switchEngine(to: otherKind, isAutoFallback: true)
+                }
+            } else if !hasFirstFrameCurrent {
+                fallbackWatchdog?.cancel()
+                fallbackWatchdog = nil
+                _ = tryAutoLineFailover()
             }
         }
         .onDisappear {
@@ -738,8 +759,9 @@ struct PlayerView: View {
                     switchEngine(to: otherKind, isAutoFallback: true)
                     return
                 case .timeoutError:
-                    timeoutMessage = "加载超时：双引擎均未出画，源站响应过慢或不支持断点续传，请换一条线路或稍后重试。"
                     stopCurrent()
+                    if tryAutoLineFailover() { return }
+                    timeoutMessage = "加载超时：双引擎均未出画，源站响应过慢或不支持断点续传，请换一条线路或稍后重试。"
                     AppLogger.shared.log("PLAYER", "第二引擎首帧超时报错 engine=\(kind.displayName) waited=\(Int(waited))s")
                     return
                 }
@@ -1189,10 +1211,43 @@ struct PlayerView: View {
         }
     }
 
+    /// 全屏死线自动顺延换线：双引擎均失败且未出画时自动跳到下一条含目标集的线路（最多 2 次）。
+    @discardableResult
+    private func tryAutoLineFailover() -> Bool {
+        guard onResolveEpisode != nil, lines.indices.contains(currentLineIndex) else { return false }
+        let failedLine = lines[currentLineIndex]
+        var tried = lineFailoverTried
+        tried.insert(failedLine.name)
+        let epIdx = failedLine.episodes.firstIndex(where: { $0.title == currentEpisodeTitle })
+        guard let candidate = LineFailoverPolicy.nextCandidate(
+            lines: lines,
+            currentLineIndex: currentLineIndex,
+            episodeTitle: currentEpisodeTitle,
+            episodeIndex: epIdx,
+            triedLineNames: tried,
+            switchesSoFar: lineFailoverCount
+        ) else {
+            return false
+        }
+        lineFailoverTried = tried
+        lineFailoverCount += 1
+        AppLogger.shared.log(
+            "PLAYER",
+            "全屏死线自动换线(\(lineFailoverCount)/\(LineFailoverPolicy.maxAutoSwitches)) \(failedLine.name) -> \(candidate.line.name) \(candidate.episode.title)"
+        )
+        selectEpisode(candidate.line, candidate.episode, isAutoLineFailover: true)
+        return true
+    }
+
     /// 抽屉内切换线路/剧集：经详情页回调解析直链，成功后换源续播。
     /// 同集换线路自动保留当前进度；切新集自动应用片头跳过点，减少双倍缓冲。
-    private func selectEpisode(_ line: PlayLine, _ episode: PlayEpisode) {
+    private func selectEpisode(_ line: PlayLine, _ episode: PlayEpisode,
+                               isAutoLineFailover: Bool = false) {
         guard let onResolveEpisode else { return }
+        if !isAutoLineFailover {
+            lineFailoverTried.removeAll()
+            lineFailoverCount = 0
+        }
         selectGeneration += 1
         let generation = selectGeneration
         resolvingEpisodeId = episode.id
@@ -1243,10 +1298,18 @@ struct PlayerView: View {
                 scheduleFallbackWatchdog()
                 loadSourceDanmakuDeferred()
                 closeEpisodes()
-                showToast(isSameEpisode ? "已切换线路 \(line.name)" : "已切换到 \(episode.title)")
+                if isAutoLineFailover {
+                    showToast("原线路不可用，已自动切换至 \(line.name)")
+                } else {
+                    showToast(isSameEpisode ? "已切换线路 \(line.name)" : "已切换到 \(episode.title)")
+                }
                 AppLogger.shared.log("PLAYER", "抽屉切换 \(line.name) \(episode.title) startAt=\(Int(startAt))s")
             } catch {
                 if generation == selectGeneration, isViewVisible {
+                    if isAutoLineFailover {
+                        currentLineIndex = lines.firstIndex(where: { $0.id == line.id }) ?? currentLineIndex
+                        if tryAutoLineFailover() { return }
+                    }
                     showToast("解析失败：\(error.localizedDescription)")
                 }
             }

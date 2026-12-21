@@ -17,6 +17,13 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
                 TorrentManager.shared.restoreOnLaunch()
             }
         }
+        // 启动 3s 后低优先级后台清一次过期临时目录（zero-lazy-* / mm-shot-*），零冷启开销。
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 3.0) {
+            let removed = TempStorageCleaner.cleanStaleTempItems()
+            if removed > 0 {
+                AppLogger.shared.log("APP", "后台清理过期临时项 \(removed) 个")
+            }
+        }
         return true
     }
 
@@ -154,5 +161,40 @@ enum OrientationManager {
                 apply(.portrait)
             }
         }
+    }
+}
+
+/// 过期临时文件清理：定期回收 CSP 懒加载残留目录（zero-lazy-*）与 mpv 临时截图（mm-shot-*），
+/// 仅清超过安全年龄阈值的项，避免长期使用占用存储空间。
+enum TempStorageCleaner {
+    static let targetPrefixes = ["zero-lazy-", "mm-shot-"]
+
+    @discardableResult
+    static func cleanStaleTempItems(
+        in directory: URL = FileManager.default.temporaryDirectory,
+        olderThan maxAge: TimeInterval = 3600,
+        now: Date = Date()
+    ) -> Int {
+        let fm = FileManager.default
+        guard let items = try? fm.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.contentModificationDateKey, .creationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return 0
+        }
+        var removed = 0
+        for url in items {
+            let name = url.lastPathComponent
+            guard targetPrefixes.contains(where: { name.hasPrefix($0) }) else { continue }
+            let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .creationDateKey])
+            let stamp = values?.contentModificationDate ?? values?.creationDate ?? .distantPast
+            if now.timeIntervalSince(stamp) >= maxAge {
+                if (try? fm.removeItem(at: url)) != nil {
+                    removed += 1
+                }
+            }
+        }
+        return removed
     }
 }

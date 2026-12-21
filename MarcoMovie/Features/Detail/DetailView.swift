@@ -69,6 +69,10 @@ struct DetailView: View {
     @State private var suppressNextLinePreload = false
     /// 小窗是否已经自动兜底切换过引擎（传给全屏防止反复乒乓切回刚失败引擎）。
     @State private var inlineDidAutoFallback = false
+    /// 死线自动换线状态（每次用户主动点播清零；单次点播最多自动顺延 2 条防断网死循环）。
+    @State private var lineFailoverTried: Set<String> = []
+    @State private var lineFailoverCount = 0
+    @State private var inlineAutoLineNotice: String? = nil
 
     private struct InlinePlayback: Identifiable {
         /// 全屏返回同步剧集时沿用同一 id，小窗视图不重建（重建会
@@ -275,6 +279,9 @@ struct DetailView: View {
                 onEpisodeCommitted: { line, episode, result in
                     commitFullscreenEpisode(line: line, episode: episode, result: result)
                 },
+                onFirstFrameConfirmed: { lineName in
+                    PreferredLineStore.record(lineName: lineName, for: source.id)
+                },
                 onPreloadNextEpisode: { line, episode in
                     startPreload(episode, lineName: line.name)
                 })
@@ -321,6 +328,17 @@ struct DetailView: View {
                 return
             }
             await loadDetail()
+            // 无观看历史时优先选中本源上次播通的偏好快线（测试指定 -MMDetailLine 时不干预），
+            // 避免每次新剧都默认预缓冲慢速首线。
+            if historyRecord == nil,
+               AcceptanceMode.arg("-MMDetailLine") == nil,
+               let detail,
+               let prefIdx = PreferredLineStore.preferredLineIndex(in: detail.lines, for: source.id),
+               prefIdx != selectedLineIndex {
+                suppressNextLinePreload = true
+                selectedLineIndex = prefIdx
+                AppLogger.shared.log("DETAIL", "自动选用偏好线路: \(detail.lines[prefIdx].name)")
+            }
             // 秒播预加载：详情一到就并行预解析「继续/首集」，与 TMDB 查询、
             // 用户浏览同时进行；点播放命中缓存直达小窗，不等解析。
             preloadContinueOrFirst()
@@ -544,12 +562,16 @@ struct DetailView: View {
                         episodeTitle: inline.episode.title,
                         playbackID: inline.id,
                         switchingTitle: switchingEpisodeTitle,
+                        autoLineNotice: inlineAutoLineNotice,
                         qualityLabel: qualityLabel(for: inline),
                         resume: inline.resume,
                         isHandingOff: handingOffToFullscreen,
                         onClose: {
                             playerSession.stopAll()
                             inlineDidAutoFallback = false
+                            lineFailoverTried.removeAll()
+                            lineFailoverCount = 0
+                            inlineAutoLineNotice = nil
                             withMMAnimation(MMDesign.Motion.spring) { self.inline = nil }
                         },
                         onFullscreen: { position, landscape in
@@ -559,6 +581,14 @@ struct DetailView: View {
                             store.updateHistoryProgress(itemId: displayItem.id, sourceId: source.id,
                                                         episodeTitle: inline.episode.title,
                                                         positionSeconds: position, durationSeconds: duration)
+                        },
+                        onFirstFrameConfirmed: {
+                            inlineAutoLineNotice = nil
+                            PreferredLineStore.record(lineName: inline.lineName, for: source.id)
+                        },
+                        onExhaustedEngines: {
+                            tryAutoLineFailover(failedLineName: inline.lineName,
+                                                episode: inline.episode)
                         },
                         onAutoFallbackChange: { didFallback in
                             inlineDidAutoFallback = didFallback
@@ -1580,18 +1610,57 @@ struct DetailView: View {
 
     /// 点播入口：同步（同帧）置解析状态让浮层立即出现，再起异步任务。
     /// 此前状态在 Task 里才置，任务调度+0.28s 淡入，感知为没反应。
-    private func beginPlay(_ episode: PlayEpisode, lineName: String) {
+    private func beginPlay(_ episode: PlayEpisode, lineName: String,
+                           isAutoLineFailover: Bool = false) {
+        if !isAutoLineFailover {
+            lineFailoverTried.removeAll()
+            lineFailoverCount = 0
+            inlineAutoLineNotice = nil
+        }
         playGeneration += 1
         let generation = playGeneration
         resolvingEpisodeId = episode.id
         resolvingSince = Date()
-        // 切集即时响应：彻底停掉旧集网络拉流（避免旧集抢新集带宽）+ 小窗显示
+        // 切集/换线即时响应：彻底停掉旧集网络拉流（避免旧集抢新集带宽）+ 小窗显示
         // 「正在切换到…」，不等解析回来才有动静；解析失败在 play() 里恢复旧集播放。
-        if let inline, inline.episode.id != episode.id {
+        if let inline, inline.episode.id != episode.id || inline.lineName != lineName {
             playerSession.stopAll()
         }
         inlineDidAutoFallback = false
-        Task { await play(episode, lineName: lineName, generation: generation) }
+        Task { await play(episode, lineName: lineName, generation: generation,
+                          isAutoLineFailover: isAutoLineFailover) }
+    }
+
+    /// 死线自动顺延换线：当前线路双引擎均失败且未出画时自动尝试下一条线路（最多 2 次）。
+    private func tryAutoLineFailover(failedLineName: String, episode: PlayEpisode) -> Bool {
+        guard let detail else { return false }
+        var tried = lineFailoverTried
+        tried.insert(failedLineName)
+        let curIdx = detail.lines.firstIndex(where: { $0.name == failedLineName }) ?? selectedLineIndex
+        let epIdx = detail.lines.indices.contains(curIdx)
+            ? detail.lines[curIdx].episodes.firstIndex(where: { $0.id == episode.id || $0.title == episode.title })
+            : nil
+        guard let candidate = LineFailoverPolicy.nextCandidate(
+            lines: detail.lines,
+            currentLineIndex: curIdx,
+            episodeTitle: episode.title,
+            episodeIndex: epIdx,
+            triedLineNames: tried,
+            switchesSoFar: lineFailoverCount
+        ) else {
+            return false
+        }
+        lineFailoverTried = tried
+        lineFailoverCount += 1
+        suppressNextLinePreload = true
+        selectedLineIndex = candidate.lineIndex
+        inlineAutoLineNotice = "原线路不可用，已自动切换至 \(candidate.line.name)…"
+        AppLogger.shared.log(
+            "DETAIL",
+            "死线自动换线(\(lineFailoverCount)/\(LineFailoverPolicy.maxAutoSwitches)) \(failedLineName) -> \(candidate.line.name) \(candidate.episode.title)"
+        )
+        beginPlay(candidate.episode, lineName: candidate.line.name, isAutoLineFailover: true)
+        return true
     }
 
     /// 切集/解析失败时恢复小窗当前集播放（按其引擎）。
@@ -1605,7 +1674,8 @@ struct DetailView: View {
     }
 
     private func play(_ episode: PlayEpisode, lineName: String,
-                      generation requestedGeneration: Int? = nil) async {
+                      generation requestedGeneration: Int? = nil,
+                      isAutoLineFailover: Bool = false) async {
         let generation: Int
         if let requestedGeneration {
             generation = requestedGeneration
@@ -1662,6 +1732,9 @@ struct DetailView: View {
         } catch {
             guard generation == playGeneration else { return }
             AppLogger.shared.log("DETAIL", "解析播放地址失败 \(episode.title): \(error.localizedDescription)")
+            if isAutoLineFailover, tryAutoLineFailover(failedLineName: lineName, episode: episode) {
+                return
+            }
             // 切集失败恢复旧集播放（beginPlay 时已暂停旧集）。
             resumeInlinePlayback()
             failedEpisode = (episode.title, lineName)
@@ -1773,6 +1846,8 @@ private struct InlineMiniPlayer: View {
     let playbackID: UUID
     /// 正在切换到的集名（解析中即时显示，不等结果回来）。
     let switchingTitle: String?
+    /// 死线自动换线提示（出画前展示，出画即清）。
+    var autoLineNotice: String? = nil
     let qualityLabel: String
     let resume: Double
     let isHandingOff: Bool
@@ -1780,6 +1855,8 @@ private struct InlineMiniPlayer: View {
     /// (续播位置, 是否横版)——方向由首帧分辨率宽高比决定。
     let onFullscreen: (Double, Bool) -> Void
     let onProgress: (Double, Double) -> Void
+    var onFirstFrameConfirmed: (() -> Void)? = nil
+    var onExhaustedEngines: (() -> Bool)? = nil
     var onAutoFallbackChange: ((Bool) -> Void)? = nil
 
     @State private var lastReported: Double = -10
@@ -1911,7 +1988,7 @@ private struct InlineMiniPlayer: View {
                 // 浮层以表面出画为准：引擎 isPlaying 但表面黑屏时
                 // 必须显示加载，不假装在播。
                 PlayerLoadingOverlay(
-                    title: fallbackNotice ?? (surfaceFrameReady ? "正在缓冲…" : "正在加载…"),
+                    title: fallbackNotice ?? autoLineNotice ?? (surfaceFrameReady ? "正在缓冲…" : "正在加载…"),
                     speedBytesPerSec: activeKind == .avPlayer ? avEngine.downloadSpeed : 0,
                     bufferedAhead: max(activeBufferedTime - currentTime, 0))
             }
@@ -2027,13 +2104,24 @@ private struct InlineMiniPlayer: View {
                 firstFrameWatchdog = nil
                 fallbackNotice = nil
                 timeoutMessage = nil
+                EngineFailureMemory.recordSuccess(kind: activeKind, result: result)
+                onFirstFrameConfirmed?()
             }
         }
         .onChange(of: activeErrorMessage) { message in
-            // 引擎明确报错也自动切另一引擎一次，不等用户手动重试。
-            guard message != nil, !didAutoFallback, !isHandingOff,
-                  PlayerEngineSelection.isMPVAvailable else { return }
-            autoFallbackToOtherEngine(reason: "引擎报错")
+            // 引擎明确报错先自动切另一引擎一次；双引擎耗尽且未出画则尝试死线顺延换线。
+            guard let message, !isHandingOff else { return }
+            let other: PlayerEngineKind = activeKind == .avPlayer ? .mpv : .avPlayer
+            let canSwitchEngine = !didAutoFallback
+                && PlayerEngineSelection.isMPVAvailable
+                && !EngineFailureMemory.isKnownFailed(kind: other, result: result)
+            if canSwitchEngine {
+                autoFallbackToOtherEngine(reason: "引擎报错", errorMessage: message)
+            } else if !surfaceFrameReady {
+                firstFrameWatchdog?.cancel()
+                firstFrameWatchdog = nil
+                if onExhaustedEngines?() == true { return }
+            }
         }
         .onChange(of: isHandingOff) { handingOff in
             // 让层即清出画标志，返回重挂前浮层如实显示加载。
@@ -2173,8 +2261,9 @@ private struct InlineMiniPlayer: View {
                     }
                 } else if activeErrorMessage == nil,
                           waited >= (expectedKind == .mpv ? 22 : 20) {
-                    timeoutMessage = "加载超时：源站响应过慢或不支持断点续传（4K MP4 常见），请换一条线路或稍后重试。"
                     session.stopAll()
+                    if onExhaustedEngines?() == true { return }
+                    timeoutMessage = "加载超时：源站响应过慢或不支持断点续传（4K MP4 常见），请换一条线路或稍后重试。"
                     AppLogger.shared.log("DETAIL", "小窗首帧超时报错 \(episodeTitle) engine=\(expectedKind.displayName)")
                     return
                 }
@@ -2182,9 +2271,10 @@ private struct InlineMiniPlayer: View {
         }
     }
 
-    private func autoFallbackToOtherEngine(reason: String) {
+    private func autoFallbackToOtherEngine(reason: String, errorMessage: String? = nil) {
         if reason == "引擎报错" || reason.contains("无进展") {
-            EngineFailureMemory.recordFailure(kind: activeKind, result: result)
+            let persistent = EngineFailureMemory.isPersistentFailureMessage(errorMessage)
+            EngineFailureMemory.recordFailure(kind: activeKind, result: result, persistent: persistent)
         }
         let other: PlayerEngineKind = activeKind == .avPlayer ? .mpv : .avPlayer
         didAutoFallback = true

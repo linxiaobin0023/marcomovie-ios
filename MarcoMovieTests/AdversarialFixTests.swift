@@ -169,4 +169,123 @@ final class AdversarialFixTests: XCTestCase {
         XCTAssertNotNil(PosterView.normalizedURL("https://example.com/a.jpg"))
         XCTAssertNotNil(PosterView.normalizedURL("//example.com/a.jpg"))
     }
+
+    // MARK: - 失败记忆分级持久化（24h 解码不兼容 vs 30m 瞬时网络错）
+
+    func testEngineFailureMemoryPersistentVsTransient() {
+        EngineFailureMemory.resetForTests()
+        defer { EngineFailureMemory.resetForTests() }
+
+        XCTAssertTrue(EngineFailureMemory.isPersistentFailureMessage("无画面（仅音频），切换引擎"))
+        XCTAssertFalse(EngineFailureMemory.isPersistentFailureMessage("resource unavailable"))
+        XCTAssertFalse(EngineFailureMemory.isPersistentFailureMessage(nil))
+
+        let hevcLine = PlayResult(url: "https://cdn.test/play/0.m3u8?line=4K-Y", headers: [:], format: "m3u8")
+        let transientLine = PlayResult(url: "https://cdn.test/play/0.mp4?line=V", headers: [:], format: "mp4")
+
+        EngineFailureMemory.recordFailure(kind: .avPlayer, result: hevcLine, persistent: true)
+        EngineFailureMemory.recordFailure(kind: .avPlayer, result: transientLine, persistent: false)
+        XCTAssertTrue(EngineFailureMemory.isKnownFailed(kind: .avPlayer, result: hevcLine))
+        XCTAssertTrue(EngineFailureMemory.isKnownFailed(kind: .avPlayer, result: transientLine))
+
+        // 模拟冷重启：持久化条目存活，瞬时网络错自动清空。
+        EngineFailureMemory.reloadFromDiskForTests()
+        XCTAssertTrue(EngineFailureMemory.isKnownFailed(kind: .avPlayer, result: hevcLine))
+        XCTAssertFalse(EngineFailureMemory.isKnownFailed(kind: .avPlayer, result: transientLine))
+        XCTAssertEqual(PlayerEngineSelection.preferredKind(for: hevcLine, preferMPV: false), .mpv)
+
+        // 手动切回成功后彻底清除持久化失败记录。
+        EngineFailureMemory.recordSuccess(kind: .avPlayer, result: hevcLine)
+        EngineFailureMemory.reloadFromDiskForTests()
+        XCTAssertFalse(EngineFailureMemory.isKnownFailed(kind: .avPlayer, result: hevcLine))
+    }
+
+    // MARK: - 按源偏好快线记忆
+
+    func testPreferredLineStorePerSource() {
+        PreferredLineStore.resetForTests()
+        defer { PreferredLineStore.resetForTests() }
+
+        let srcA = UUID()
+        let srcB = UUID()
+        let lines = [
+            PlayLine(id: "l0", name: "官方V", episodes: []),
+            PlayLine(id: "l1", name: "官方S", episodes: []),
+            PlayLine(id: "l2", name: "专享U", episodes: []),
+        ]
+        XCTAssertNil(PreferredLineStore.preferredLineIndex(in: lines, for: srcA))
+
+        PreferredLineStore.record(lineName: "官方S", for: srcA)
+        XCTAssertEqual(PreferredLineStore.preferredLineIndex(in: lines, for: srcA), 1)
+        XCTAssertNil(PreferredLineStore.preferredLineIndex(in: lines, for: srcB))
+
+        // 换到不含该线路名的新剧时安全回落 nil。
+        let otherLines = [PlayLine(id: "x0", name: "备用A", episodes: [])]
+        XCTAssertNil(PreferredLineStore.preferredLineIndex(in: otherLines, for: srcA))
+    }
+
+    // MARK: - 死线自动顺延换线策略
+
+    func testLineFailoverPolicy() {
+        let lines = [
+            PlayLine(id: "0", name: "L0", episodes: [PlayEpisode(id: "0-1", title: "第1集", urlHint: "u0")]),
+            PlayLine(id: "1", name: "L1", episodes: [PlayEpisode(id: "1-1", title: "第1集", urlHint: "u1")]),
+            PlayLine(id: "2", name: "L2", episodes: [PlayEpisode(id: "2-1", title: "第01集", urlHint: "u2")]),
+            PlayLine(id: "3", name: "L3", episodes: [PlayEpisode(id: "3-1", title: "第1集", urlHint: "u3")]),
+        ]
+        // L1 失败 -> 顺延到 L2（按集序号兜底匹配「第01集」）。
+        let hop1 = LineFailoverPolicy.nextCandidate(
+            lines: lines, currentLineIndex: 1, episodeTitle: "第1集",
+            episodeIndex: 0, triedLineNames: ["L1"], switchesSoFar: 0)
+        XCTAssertEqual(hop1?.lineIndex, 2)
+        XCTAssertEqual(hop1?.episode.title, "第01集")
+
+        // L2 再失败 -> 顺延到 L3（第 2 次自动换线，精确匹配集名）。
+        let hop2 = LineFailoverPolicy.nextCandidate(
+            lines: lines, currentLineIndex: 2, episodeTitle: "第1集",
+            episodeIndex: 0, triedLineNames: ["L1", "L2"], switchesSoFar: 1)
+        XCTAssertEqual(hop2?.lineIndex, 3)
+
+        // 达到上限 maxAutoSwitches(2) 后止损，防止断网死循环。
+        let hop3 = LineFailoverPolicy.nextCandidate(
+            lines: lines, currentLineIndex: 3, episodeTitle: "第1集",
+            episodeIndex: 0, triedLineNames: ["L1", "L2", "L3"], switchesSoFar: 2)
+        XCTAssertNil(hop3)
+
+        // 单线路剧集无候选。
+        XCTAssertNil(LineFailoverPolicy.nextCandidate(
+            lines: [lines[0]], currentLineIndex: 0, episodeTitle: "第1集",
+            episodeIndex: 0, triedLineNames: ["L0"], switchesSoFar: 0))
+    }
+
+    // MARK: - 过期临时目录后台清理
+
+    func testTempStorageCleanerOnlyRemovesStaleTargets() throws {
+        let fm = FileManager.default
+        let sandbox = fm.temporaryDirectory.appendingPathComponent("mm-clean-test-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: sandbox, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: sandbox) }
+
+        let now = Date()
+        let oldDate = now.addingTimeInterval(-7200)
+        let oldZero = sandbox.appendingPathComponent("zero-lazy-old", isDirectory: true)
+        let freshZero = sandbox.appendingPathComponent("zero-lazy-fresh", isDirectory: true)
+        let oldShot = sandbox.appendingPathComponent("mm-shot-123.jpg")
+        let oldOther = sandbox.appendingPathComponent("keep-me.txt")
+
+        try fm.createDirectory(at: oldZero, withIntermediateDirectories: true)
+        try fm.createDirectory(at: freshZero, withIntermediateDirectories: true)
+        try Data("x".utf8).write(to: oldShot)
+        try Data("y".utf8).write(to: oldOther)
+        try fm.setAttributes([.modificationDate: oldDate], ofItemAtPath: oldZero.path)
+        try fm.setAttributes([.modificationDate: oldDate], ofItemAtPath: oldShot.path)
+        try fm.setAttributes([.modificationDate: oldDate], ofItemAtPath: oldOther.path)
+
+        let removed = TempStorageCleaner.cleanStaleTempItems(in: sandbox, olderThan: 3600, now: now)
+        XCTAssertEqual(removed, 2)
+        XCTAssertFalse(fm.fileExists(atPath: oldZero.path))
+        XCTAssertFalse(fm.fileExists(atPath: oldShot.path))
+        XCTAssertTrue(fm.fileExists(atPath: freshZero.path))
+        XCTAssertTrue(fm.fileExists(atPath: oldOther.path))
+    }
 }

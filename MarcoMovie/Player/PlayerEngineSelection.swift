@@ -102,12 +102,29 @@ enum PlayerEngineSelection {
     }
 }
 
-/// 引擎失败记忆（会话内，30 分钟 TTL）：host + 格式类 + 引擎。
-/// 真机日志同一 host 的 m3u8 被 mpv 反复试、反复 TLS 失败再切 AV，
-/// 每条线路白等 2-7s。记住后同组合直接走另一引擎。
+/// 引擎失败记忆（分级持久化）：host + 格式类 + line + 引擎。
+/// - 瞬时网络失败（超时/502/断连）：仅内存态 30 分钟 TTL，避免节点恢复后被长期锁死；
+/// - 确定性解码不兼容（如 AVPlayer 播 HEVC-in-TS 有声无画）：持久化至 UserDefaults（24 小时 TTL），
+///   下次冷启动直接命中 mpv，跳过 5~7s 无画面等待；若手动切回成功则立刻清除记录。
 enum EngineFailureMemory {
-    private static var failures: [String: Date] = [:]
-    private static let ttl: TimeInterval = 30 * 60
+    private struct Entry {
+        let at: Date
+        let persistent: Bool
+    }
+
+    private static let lock = NSLock()
+    private static var loaded = false
+    private static var failures: [String: Entry] = [:]
+    private static let transientTTL: TimeInterval = 30 * 60
+    private static let persistentTTL: TimeInterval = 24 * 60 * 60
+    private static let maxPersistedEntries = 64
+    private static let defaultsKey = "mm.engineFailureMemory.v1"
+
+    /// 判定错误信息是否属于确定性引擎/编码不兼容（可安全持久化 24h）。
+    static func isPersistentFailureMessage(_ message: String?) -> Bool {
+        guard let message, !message.isEmpty else { return false }
+        return message.contains("无画面") || message.contains("仅音频")
+    }
 
     static func formatClass(_ result: PlayResult) -> String {
         let f = (result.format ?? URL(string: result.url)?.pathExtension ?? "").lowercased()
@@ -115,6 +132,7 @@ enum EngineFailureMemory {
         if f.contains("mp4") || f == "mov" || f == "m4v" { return "mp4" }
         return f.isEmpty ? "unknown" : f
     }
+
     private static func key(kind: PlayerEngineKind, result: PlayResult) -> String {
         // 含 line 参数：同 host 不同线路后端不同，一条线失败不能
         // 封杀同 host 全部同格式线路（逐线验证实测）。
@@ -124,20 +142,143 @@ enum EngineFailureMemory {
             .first(where: { $0.name == "line" })?.value ?? ""
         return "\(URL(string: keyURL)?.host ?? "?")|\(formatClass(result))|\(line)|\(kind.rawValue)"
     }
-    static func recordFailure(kind: PlayerEngineKind, result: PlayResult) {
-        failures[key(kind: kind, result: result)] = Date()
-        AppLogger.shared.log("PLAYER", "引擎失败记忆 \(key(kind: kind, result: result))，同组合不再重试")
-    }
-    static func recordSuccess(kind: PlayerEngineKind, result: PlayResult) {
-        failures.removeValue(forKey: key(kind: kind, result: result))
-    }
-    static func isKnownFailed(kind: PlayerEngineKind, result: PlayResult) -> Bool {
-        guard let at = failures[key(kind: kind, result: result)] else { return false }
-        if Date().timeIntervalSince(at) > ttl {
-            failures.removeValue(forKey: key(kind: kind, result: result))
-            return false
+
+    private static func loadIfNeededLocked(now: Date = Date()) {
+        guard !loaded else { return }
+        loaded = true
+        guard let raw = UserDefaults.standard.dictionary(forKey: defaultsKey) as? [String: Double] else {
+            return
         }
-        return true
+        var dirty = false
+        for (k, ts) in raw {
+            let at = Date(timeIntervalSince1970: ts)
+            if now.timeIntervalSince(at) <= persistentTTL {
+                failures[k] = Entry(at: at, persistent: true)
+            } else {
+                dirty = true
+            }
+        }
+        if dirty { savePersistedLocked(now: now) }
     }
-    static func resetForTests() { failures.removeAll() }
+
+    private static func savePersistedLocked(now: Date = Date()) {
+        let persisted = failures.compactMap { k, v -> (String, Date)? in
+            guard v.persistent, now.timeIntervalSince(v.at) <= persistentTTL else { return nil }
+            return (k, v.at)
+        }
+        if persisted.isEmpty {
+            UserDefaults.standard.removeObject(forKey: defaultsKey)
+            return
+        }
+        let trimmed = persisted.sorted { $0.1 > $1.1 }.prefix(maxPersistedEntries)
+        var dict: [String: Double] = [:]
+        dict.reserveCapacity(trimmed.count)
+        for (k, at) in trimmed {
+            dict[k] = at.timeIntervalSince1970
+        }
+        UserDefaults.standard.set(dict, forKey: defaultsKey)
+    }
+
+    static func recordFailure(kind: PlayerEngineKind,
+                              result: PlayResult,
+                              persistent: Bool = false) {
+        let k = key(kind: kind, result: result)
+        let now = Date()
+        let becamePersistent = lock.withLock { () -> Bool in
+            loadIfNeededLocked(now: now)
+            let keepPersistent = persistent || (failures[k]?.persistent == true)
+            failures[k] = Entry(at: now, persistent: keepPersistent)
+            if keepPersistent {
+                savePersistedLocked(now: now)
+            }
+            return keepPersistent
+        }
+        AppLogger.shared.log(
+            "PLAYER",
+            "引擎失败记忆 \(k)（\(becamePersistent ? "持久化24h" : "会话30m")），同组合不再重试"
+        )
+    }
+
+    static func recordSuccess(kind: PlayerEngineKind, result: PlayResult) {
+        let k = key(kind: kind, result: result)
+        lock.withLock {
+            loadIfNeededLocked()
+            guard let removed = failures.removeValue(forKey: k) else { return }
+            if removed.persistent {
+                savePersistedLocked()
+            }
+        }
+    }
+
+    static func isKnownFailed(kind: PlayerEngineKind, result: PlayResult) -> Bool {
+        let k = key(kind: kind, result: result)
+        let now = Date()
+        return lock.withLock {
+            loadIfNeededLocked(now: now)
+            guard let entry = failures[k] else { return false }
+            let ttl = entry.persistent ? persistentTTL : transientTTL
+            if now.timeIntervalSince(entry.at) > ttl {
+                failures.removeValue(forKey: k)
+                if entry.persistent { savePersistedLocked(now: now) }
+                return false
+            }
+            return true
+        }
+    }
+
+    static func resetForTests() {
+        lock.withLock {
+            failures.removeAll()
+            loaded = true
+            UserDefaults.standard.removeObject(forKey: defaultsKey)
+        }
+    }
+
+    /// 模拟冷启动：清空内存缓存，下次查询强制从 UserDefaults 重新加载。
+    static func reloadFromDiskForTests() {
+        lock.withLock {
+            failures.removeAll()
+            loaded = false
+        }
+    }
+}
+
+/// 按数据源记住上次真实出画的偏好线路，新剧自动优先选快线并预缓冲，
+/// 避免每次进详情页都默认落到慢速首线再手动切线。
+enum PreferredLineStore {
+    private static let lock = NSLock()
+    private static let defaultsKey = "mm.preferredLineBySource.v1"
+    private static let maxSources = 64
+
+    static func record(lineName: String, for sourceId: UUID) {
+        let trimmed = lineName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        lock.withLock {
+            var map = (UserDefaults.standard.dictionary(forKey: defaultsKey) as? [String: String]) ?? [:]
+            if map[sourceId.uuidString] == trimmed { return }
+            if map.count >= maxSources, map[sourceId.uuidString] == nil {
+                map.removeAll()
+            }
+            map[sourceId.uuidString] = trimmed
+            UserDefaults.standard.set(map, forKey: defaultsKey)
+        }
+    }
+
+    static func preferredLineName(for sourceId: UUID) -> String? {
+        lock.withLock {
+            let map = UserDefaults.standard.dictionary(forKey: defaultsKey) as? [String: String]
+            return map?[sourceId.uuidString]
+        }
+    }
+
+    static func preferredLineIndex(in lines: [PlayLine], for sourceId: UUID) -> Int? {
+        guard let name = preferredLineName(for: sourceId) else { return nil }
+        return lines.firstIndex(where: { $0.name == name })
+    }
+
+    static func resetForTests() {
+        lock.withLock {
+            UserDefaults.standard.removeObject(forKey: defaultsKey)
+        }
+    }
 }

@@ -114,3 +114,32 @@ final class LatestTokenGate {
         current += 1
     }
 }
+
+/// 死线自动顺延换线策略（纯逻辑，单测覆盖）：
+/// 当前线路双引擎均确认失败且未出首帧时，顺延尝试后续可用线路（单次点播最多自动跳 2 条），
+/// 既能无感绕开 502/407 上游死线，也能在整体断网时快速止损而不无限循环。
+enum LineFailoverPolicy {
+    static let maxAutoSwitches = 2
+
+    static func nextCandidate(lines: [PlayLine],
+                              currentLineIndex: Int,
+                              episodeTitle: String,
+                              episodeIndex: Int?,
+                              triedLineNames: Set<String>,
+                              switchesSoFar: Int) -> (lineIndex: Int, line: PlayLine, episode: PlayEpisode)? {
+        guard switchesSoFar < maxAutoSwitches, lines.count > 1 else { return nil }
+        let safeCurrent = lines.indices.contains(currentLineIndex) ? currentLineIndex : 0
+        for offset in 1..<lines.count {
+            let idx = (safeCurrent + offset) % lines.count
+            let line = lines[idx]
+            if triedLineNames.contains(line.name) { continue }
+            if let exact = line.episodes.first(where: { $0.title == episodeTitle }) {
+                return (idx, line, exact)
+            }
+            if let episodeIndex, line.episodes.indices.contains(episodeIndex) {
+                return (idx, line, line.episodes[episodeIndex])
+            }
+        }
+        return nil
+    }
+}
