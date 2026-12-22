@@ -65,7 +65,7 @@ final class FSPlayerEngineTests: XCTestCase {
     func testPlaybackSignalsForFSPlayer() {
         XCTAssertTrue(PlaybackSignals.surfaceFrameReady(kind: .fsPlayer, layerReady: false, engineFirstFrame: true))
         XCTAssertFalse(PlaybackSignals.surfaceFrameReady(kind: .fsPlayer, layerReady: true, engineFirstFrame: false))
-        XCTAssertEqual(PlaybackSignals.firstFrameBudget(kind: .fsPlayer, noProgress: true, downloadSpeed: 0), 10)
+        XCTAssertEqual(PlaybackSignals.firstFrameBudget(kind: .fsPlayer, noProgress: true, downloadSpeed: 0), 7)
         XCTAssertEqual(PlaybackSignals.firstFrameBudget(kind: .fsPlayer, noProgress: false, downloadSpeed: 0), 18)
         XCTAssertTrue(PlaybackSignals.pendingEngineReady(
             kind: .fsPlayer, hasFirstFrame: false, hasPlaybackRestarted: true,

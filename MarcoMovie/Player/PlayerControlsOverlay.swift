@@ -158,7 +158,14 @@ struct PlayerControlsOverlay: View {
         .mmAnimation(MMDesign.Motion.drawer, value: showMorePanel)
         .mmAnimation(MMDesign.Motion.spring, value: controlsVisible)
         .mmAnimation(MMDesign.Motion.spring, value: locked)
-        .onAppear { latestIsPlaying = isPlaying; scheduleHide() }
+        .onAppear {
+            latestIsPlaying = isPlaying; scheduleHide()
+            // 截图验证钩子：直达打开播放设置面板（无参数时不动作）。
+            if ProcessInfo.processInfo.arguments.contains("-MMOpenMorePanel") {
+                showMorePanel = true
+                hideTask?.cancel()
+            }
+        }
         // 切集/出错时旧目标作废，避免新集进度被钉在旧目标上
         .onChange(of: title) { _ in clearPendingSeek() }
         .onChange(of: hasError) { _ in clearPendingSeek() }
@@ -394,15 +401,8 @@ struct PlayerControlsOverlay: View {
                 HStack {
                     Text("播放设置").font(.system(size: 15, weight: .semibold)).foregroundColor(.white)
                     Spacer()
-                    Button {
-                        withMMAnimation(MMDesign.Motion.drawer) { showMorePanel = false }
-                        scheduleHide()
-                    } label: {
-                        Image(systemName: "xmark").font(.system(size: 12, weight: .bold))
-                            .foregroundColor(.white.opacity(0.8))
-                            .frame(width: 28, height: 28).contentShape(Circle())
-                    }
-                    .accessibilityLabel("关闭")
+                    // 关闭只保留右上角外层 X（moreMenu），面板内不再
+                    // 重复放关闭按钮；点面板外同样关闭。
                 }
                 .padding(.horizontal, 16).padding(.top, 14).padding(.bottom, 8)
                 ScrollView(showsIndicators: false) {
@@ -540,12 +540,15 @@ struct PlayerControlsOverlay: View {
             .frame(width: isLandscape ? 320 : 300)
             .frame(maxHeight: isLandscape ? .infinity : 520)
             .mmPlayerGlass(radius: 26)
+            // 手势隔离：面板内滑动/点按不穿透到下层手势层（防闪退/误触隐藏）。
+            // contentShape 必须在 padding 之前：此前在 padding 之后，
+            // 顶部 64pt 留白也被算进面板点击区，正好盖住右上角
+            // 外层 X，点 X 没反应（用户截图红圈处）。
+            .contentShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
+            .onTapGesture {}
             .padding(.trailing, 16)
             .padding(.top, isLandscape ? 64 : 70)
             .padding(.bottom, isLandscape ? 96 : 120)
-            // 手势隔离：面板内滑动/点按不穿透到下层手势层（防闪退/误触隐藏）
-            .contentShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
-            .onTapGesture {}
         }
     }
 

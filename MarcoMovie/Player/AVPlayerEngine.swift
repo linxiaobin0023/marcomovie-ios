@@ -104,7 +104,7 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
     // MARK: - 秒播 / seek 参数
 
     /// 首帧前向缓冲目标（秒）：小缓冲抢首帧，首帧后恢复系统默认。
-    private static let initialForwardBuffer: TimeInterval = 1
+    private static let initialForwardBuffer: TimeInterval = 0.5
     /// seek 落点后前向缓冲目标（秒）：比首帧更激进，落点即播。
     private static let seekForwardBuffer: TimeInterval = 1
     /// HLS 首帧码率封顶（bps）：先低码率出画，首帧后放开。

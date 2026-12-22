@@ -257,8 +257,19 @@ final class PosterImageLoader {
                     PosterImageCache.shared.store(fastImg, for: url, maxPixel: tier)
                     return fastImg
                 }
+                // 插件源封面解密标记（#hgdecrypt=<pluginId>）：请求前剥离
+                // fragment，按 manifest 声明加请求头并 AES-128-CBC 解密。
+                var requestURL = url
+                var decryptSpec: (key: Data, iv: Data, headers: [String: String])?
+                if let fragment = url.fragment, fragment.hasPrefix("hgdecrypt=") {
+                    let pluginId = String(fragment.dropFirst("hgdecrypt=".count))
+                    decryptSpec = HGPluginStore.imageDecrypt(id: pluginId)
+                    var comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
+                    comps?.fragment = nil
+                    if let stripped = comps?.url { requestURL = stripped }
+                }
                 let session = self.getSession()
-                var request = URLRequest(url: url)
+                var request = URLRequest(url: requestURL)
                 request.timeoutInterval = 10
                 request.cachePolicy = .returnCacheDataElseLoad
                 if url.host?.contains("doubanio.com") == true {
@@ -266,10 +277,21 @@ final class PosterImageLoader {
                 }
                 request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15",
                                  forHTTPHeaderField: "User-Agent")
+                if let decryptSpec {
+                    for (k, v) in decryptSpec.headers {
+                        request.setValue(v, forHTTPHeaderField: k)
+                    }
+                }
                 do {
-                    let (data, response) = try await session.data(for: request)
+                    let (rawData, response) = try await session.data(for: request)
                     if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
                         return nil
+                    }
+                    var data = rawData
+                    if let decryptSpec,
+                       let decrypted = HGPluginStore.aes128CBCDecrypt(
+                           rawData, key: decryptSpec.key, iv: decryptSpec.iv) {
+                        data = decrypted
                     }
                     guard let image = Self.decodeDownsampled(data: data, maxPixel: tier) else {
                         return nil

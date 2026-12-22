@@ -7,6 +7,7 @@ struct SourceListView: View {
     @State private var editingSource: SourceConfig? = nil
     @State private var isAdding = false
     @State private var isImporting = false
+    @State private var isImportingPlugin = false
     @State private var refreshingIds: Set<UUID> = []
     @State private var errorMessage: String? = nil
     @State private var noticeMessage: String? = nil
@@ -95,6 +96,11 @@ struct SourceListView: View {
                         Label("导入订阅", systemImage: "square.and.arrow.down")
                     }
                     Button {
+                        isImportingPlugin = true
+                    } label: {
+                        Label("导入插件包", systemImage: "puzzlepiece.extension")
+                    }
+                    Button {
                         isAdding = true
                     } label: {
                         Label("手动添加源", systemImage: "plus")
@@ -110,6 +116,10 @@ struct SourceListView: View {
         }
         .sheet(isPresented: $isImporting) {
             SubscriptionImportView()
+                .environmentObject(store)
+        }
+        .sheet(isPresented: $isImportingPlugin) {
+            PluginImportView()
                 .environmentObject(store)
         }
         .sheet(item: $editingSource) { source in
@@ -480,7 +490,7 @@ private struct SourceEditView: View {
                     MMTextFieldRow(placeholder: "名称", text: $name)
                     MMFormDivider()
                     Menu {
-                        ForEach(SourceKind.allCases, id: \.self) { option in
+                        ForEach(SourceKind.allCases.filter { $0 != .hgPlugin || kind == .hgPlugin }, id: \.self) { option in
                             Button(option.displayName) { kind = option }
                         }
                     } label: {

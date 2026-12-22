@@ -79,6 +79,22 @@ struct ScreenshotModeView: View {
                 NavigationStack { DebugHomeView() }
             } else if mode == "import" {
                 SubscriptionImportView()
+            } else if mode == "hg-import" {
+                PluginImportView()
+            } else if mode.hasPrefix("hg-"), let src = store.currentSource,
+                      src.kind == .hgPlugin {
+                NavigationStack {
+                    switch mode {
+                    case "hg-account": HGAccountFormView(source: src)
+                    case "hg-topics": HGTopicsView(source: src)
+                    case "hg-authors": HGAuthorsView(source: src)
+                    case "hg-comments": HGCommentsView(
+                        source: src,
+                        videoId: AcceptanceMode.arg("-MMHGVideoId").flatMap(Int.init) ?? 0,
+                        title: "作品")
+                    default: HGPluginHubView(source: src)
+                    }
+                }
             } else if mode == "source-switcher" {
                 SourceSwitcherSheet()
             } else if mode == "douban" {

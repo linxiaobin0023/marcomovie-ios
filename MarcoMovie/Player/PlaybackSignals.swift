@@ -67,11 +67,11 @@ enum PlaybackSignals {
                                  downloadSpeed: Double) -> Double {
         switch kind {
         case .mpv, .fsPlayer:
-            return noProgress ? 10 : 18
+            return noProgress ? 7 : 18
         case .avPlayer:
             if downloadSpeed > 256 * 1024 { return 15 }
             if downloadSpeed > 64 * 1024 || !noProgress { return 14 }
-            return 12
+            return 8
         }
     }
 
@@ -101,7 +101,7 @@ enum PlaybackSignals {
         }
     }
 
-    /// 是否进入下一集末尾真预缓冲窗口（剩余 ≤ 35s，含片尾跳过点；短视频 < 40s 播过半即触发）。
+    /// 是否进入下一集末尾真预缓冲窗口（剩余 ≤ 120s，首帧加速提前，含片尾跳过点；短视频 < 40s 播过半即触发）。
     static func shouldPrebufferNextEpisode(currentTime: Double,
                                            duration: Double,
                                            outroStart: Double) -> Bool {
@@ -113,7 +113,7 @@ enum PlaybackSignals {
         }
         guard effectiveEnd > 10, currentTime > 0 else { return false }
         let remaining = effectiveEnd - currentTime
-        let window = effectiveEnd < 40 ? min(effectiveEnd * 0.5, 15) : 35
+        let window = effectiveEnd < 40 ? min(effectiveEnd * 0.5, 15) : 120
         return remaining > 0 && remaining <= window
     }
 }

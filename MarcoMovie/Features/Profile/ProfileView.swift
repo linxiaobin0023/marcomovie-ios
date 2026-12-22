@@ -22,6 +22,14 @@ struct ProfileView: View {
                                  value: store.cloudAccounts.isEmpty ? "未添加" : "\(store.cloudAccounts.count) 个账号") {
                             CloudHomeView()
                         }
+                        if let current = store.currentSource, current.kind == .hgPlugin {
+                            MMFormDivider(inset: 56)
+                            MMNavRow(title: "插件源",
+                                     systemImage: "puzzlepiece.extension",
+                                     value: current.name) {
+                                HGPluginHubView(source: current)
+                            }
+                        }
                         MMFormDivider(inset: 56)
                         MMNavRow(title: "设置", systemImage: "gearshape") {
                             SettingsView()

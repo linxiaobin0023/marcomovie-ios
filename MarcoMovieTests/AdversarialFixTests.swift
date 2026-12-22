@@ -9,12 +9,12 @@ final class AdversarialFixTests: XCTestCase {
     func testFirstFrameBudget() {
         // mpv：无进展 10s 即切（不再 25s 死等），有进展 18s。
         XCTAssertEqual(PlaybackSignals.firstFrameBudget(
-            kind: .mpv, noProgress: true, downloadSpeed: 0), 10)
+            kind: .mpv, noProgress: true, downloadSpeed: 0), 7)
         XCTAssertEqual(PlaybackSignals.firstFrameBudget(
             kind: .mpv, noProgress: false, downloadSpeed: 0), 18)
         // AVPlayer：accessLog 到达前给满 12s（盖住 2.4MB 尾部 moov 慢代理窗口），有进展/下载中给 14s，高速下载给 15s。
         XCTAssertEqual(PlaybackSignals.firstFrameBudget(
-            kind: .avPlayer, noProgress: true, downloadSpeed: 0), 12)
+            kind: .avPlayer, noProgress: true, downloadSpeed: 0), 8)
         XCTAssertEqual(PlaybackSignals.firstFrameBudget(
             kind: .avPlayer, noProgress: true,
             downloadSpeed: 512 * 1024), 15)
@@ -313,12 +313,14 @@ final class AdversarialFixTests: XCTestCase {
     func testShouldPrebufferNextEpisodeWindow() {
         // 45 分钟正片：剩余 40s 不触发，剩余 35s 及以内触发。
         XCTAssertFalse(PlaybackSignals.shouldPrebufferNextEpisode(
+            currentTime: 2570, duration: 2700, outroStart: 0))
+        XCTAssertTrue(PlaybackSignals.shouldPrebufferNextEpisode(
             currentTime: 2660, duration: 2700, outroStart: 0))
         XCTAssertTrue(PlaybackSignals.shouldPrebufferNextEpisode(
             currentTime: 2665, duration: 2700, outroStart: 0))
         // 设了片尾跳过点（2580s）：按片尾点前 35s 提前触发。
         XCTAssertFalse(PlaybackSignals.shouldPrebufferNextEpisode(
-            currentTime: 2540, duration: 2700, outroStart: 2580))
+            currentTime: 2450, duration: 2700, outroStart: 2580))
         XCTAssertTrue(PlaybackSignals.shouldPrebufferNextEpisode(
             currentTime: 2550, duration: 2700, outroStart: 2580))
         // 短视频（15s）：播过半（剩余 <= 7.5s）触发。

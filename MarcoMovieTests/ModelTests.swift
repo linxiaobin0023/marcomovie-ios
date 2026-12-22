@@ -38,7 +38,7 @@ final class ModelTests: XCTestCase {
     // MARK: - SourceConfig / SourceKind
 
     func testSourceKindAllCasesHaveDisplayName() {
-        XCTAssertEqual(SourceKind.allCases.count, 6)
+        XCTAssertEqual(SourceKind.allCases.count, 7)
         for kind in SourceKind.allCases {
             XCTAssertFalse(kind.displayName.isEmpty, "\(kind) 缺 displayName")
         }

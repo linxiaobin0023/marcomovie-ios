@@ -12,6 +12,7 @@ enum SourceKind: String, Codable, CaseIterable {
     case python     // Python 脚本源
     case cspJar     // CSP JAR（Java Spider，经 dex2jar + 模拟层）
     case webView    // WebView 嗅探源
+    case hgPlugin   // HGhubX v1 源插件（沙箱 JS，用户自行导入包）
 
     var displayName: String {
         switch self {
@@ -21,6 +22,7 @@ enum SourceKind: String, Codable, CaseIterable {
         case .python: return "Python"
         case .cspJar: return "CSP JAR"
         case .webView: return "WebView 嗅探"
+        case .hgPlugin: return "插件源"
         }
     }
 }
@@ -246,10 +248,16 @@ struct PlayLine: Identifiable, Codable, Equatable {
 struct MediaDetail: Codable, Equatable {
     var item: MediaItem
     var lines: [PlayLine]
+    /// 插件源作者（HGhubX v1 detail.author），其它引擎为 nil。
+    var authorId: Int?
+    var authorName: String?
 
-    init(item: MediaItem, lines: [PlayLine]) {
+    init(item: MediaItem, lines: [PlayLine],
+         authorId: Int? = nil, authorName: String? = nil) {
         self.item = item
         self.lines = lines
+        self.authorId = authorId
+        self.authorName = authorName
     }
 }
 
@@ -419,6 +427,10 @@ struct AppSettings: Codable, Equatable {
     var preferFSPlayer: Bool = false
     /// mpv / FSPlayer 启用 VideoToolbox 硬件解码（默认开启；个别片源绿屏/花屏时可关闭回退软解）。
     var mpvHardwareDecode: Bool = true
+    /// 首帧加速：双线竞速/双线预缓冲/连接预热（默认开）。
+    var firstFrameRaceEnabled: Bool = true
+    /// 蜂窝/低数据模式也允许首帧竞速与预拉（默认关，省流量）。
+    var firstFrameRaceOnCellular: Bool = false
     /// HLS (M3U8) 本地 3–4 路并发分片预拉（默认开启；关闭即无损回退直连，AirPlay 投屏异常时可关）。
     var hlsPrefetchEnabled: Bool = true
     /// WebDAV 同步（坚果云等）：地址/账号/应用密码，空 = 未配置。
@@ -504,6 +516,8 @@ struct AppSettings: Codable, Equatable {
             && lhs.preferMPVPlayer == rhs.preferMPVPlayer
             && lhs.preferFSPlayer == rhs.preferFSPlayer
             && lhs.mpvHardwareDecode == rhs.mpvHardwareDecode
+            && lhs.firstFrameRaceEnabled == rhs.firstFrameRaceEnabled
+            && lhs.firstFrameRaceOnCellular == rhs.firstFrameRaceOnCellular
             && lhs.hlsPrefetchEnabled == rhs.hlsPrefetchEnabled
             && lhs.webdavURL == rhs.webdavURL
             && lhs.webdavUsername == rhs.webdavUsername
@@ -523,7 +537,7 @@ struct AppSettings: Codable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case keepAliveEnabled, updateFeedURL, preferMPVPlayer, preferFSPlayer, mpvHardwareDecode, hlsPrefetchEnabled, webdavURL, webdavUsername, webdavPassword, tmdbAPIKey, hasCompletedOnboarding, dandanplayAppId, dandanplayAppSecret, assrtToken, openSubtitlesApiKey, openSubtitlesUsername, openSubtitlesPassword, aiBaseURL, aiAPIKey, aiModel, appearanceMode
+        case keepAliveEnabled, updateFeedURL, preferMPVPlayer, preferFSPlayer, mpvHardwareDecode, firstFrameRaceEnabled, firstFrameRaceOnCellular, webdavURL, webdavUsername, webdavPassword, tmdbAPIKey, hasCompletedOnboarding, dandanplayAppId, dandanplayAppSecret, assrtToken, openSubtitlesApiKey, openSubtitlesUsername, openSubtitlesPassword, aiBaseURL, aiAPIKey, aiModel, appearanceMode, hlsPrefetchEnabled
     }
 
     init(from decoder: Decoder) throws {
@@ -533,6 +547,8 @@ struct AppSettings: Codable, Equatable {
         preferMPVPlayer = try container.decodeIfPresent(Bool.self, forKey: .preferMPVPlayer) ?? false
         preferFSPlayer = try container.decodeIfPresent(Bool.self, forKey: .preferFSPlayer) ?? false
         mpvHardwareDecode = try container.decodeIfPresent(Bool.self, forKey: .mpvHardwareDecode) ?? true
+        firstFrameRaceEnabled = try container.decodeIfPresent(Bool.self, forKey: .firstFrameRaceEnabled) ?? true
+        firstFrameRaceOnCellular = try container.decodeIfPresent(Bool.self, forKey: .firstFrameRaceOnCellular) ?? false
         hlsPrefetchEnabled = try container.decodeIfPresent(Bool.self, forKey: .hlsPrefetchEnabled) ?? true
         webdavURL = try container.decodeIfPresent(String.self, forKey: .webdavURL) ?? ""
         webdavUsername = try container.decodeIfPresent(String.self, forKey: .webdavUsername) ?? ""
@@ -560,6 +576,8 @@ struct AppSettings: Codable, Equatable {
         try container.encode(preferMPVPlayer, forKey: .preferMPVPlayer)
         try container.encode(preferFSPlayer, forKey: .preferFSPlayer)
         try container.encode(mpvHardwareDecode, forKey: .mpvHardwareDecode)
+        try container.encode(firstFrameRaceEnabled, forKey: .firstFrameRaceEnabled)
+        try container.encode(firstFrameRaceOnCellular, forKey: .firstFrameRaceOnCellular)
         try container.encode(hlsPrefetchEnabled, forKey: .hlsPrefetchEnabled)
         try container.encode(webdavURL, forKey: .webdavURL)
         try container.encode(webdavUsername, forKey: .webdavUsername)

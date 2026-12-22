@@ -56,6 +56,8 @@ final class EngineRegistry {
             return CspEngine()
         case .webView:
             return WebViewEngine()
+        case .hgPlugin:
+            return HGPluginEngine()
         }
     }
 }

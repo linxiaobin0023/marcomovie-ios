@@ -28,6 +28,7 @@ struct DetailView: View {
     /// TMDB 元数据（用户填了 Key 才查）。
     @State private var tmdb: TMDBMetadata? = nil
     @State private var showAIQA = false
+    @State private var showHGComments = false
     /// 内嵌小窗播放（详情页沉浸式：先小窗，点全屏进横屏极简控制）。
     @State private var inline: InlinePlayback? = nil
     /// 海报主色（背景取色融合），海报加载后提取、动画过渡。
@@ -83,6 +84,14 @@ struct DetailView: View {
     @State private var lineSpeedTask: Task<Void, Never>? = nil
     /// 小窗已触发末尾预缓冲的当前集标识（防重复触发）。
     @State private var inlinePrebufferedNextForEpisodeId: String? = nil
+    /// 已触发 3s 无进展备选竞速的小窗 playbackID（防重复竞速打源站）。
+    @State private var slowRacedPlaybackIds: Set<UUID> = []
+    /// 当前线路是否由用户手动选过。默认首线/偏好线/历史线均为
+    /// 自动选择，此时不跑竞速备选线（双线预缓冲/冷点播竞速/
+    /// 3s 无进展竞速全关）；手动选线后才允许备选竞速。
+    @State private var lineChosenByUser = false
+    /// 已用过持久解析缓存的 key（签名过期重试时绕过，避免死循环命中坏链）。
+    @State private var persistentCacheAttempted: Set<String> = []
     /// 小窗切换中展示的明确文案（同集换线路也能即时反馈，不受 episode.id 相同影响）。
     @State private var switchingLabel: String? = nil
     /// 播放缺网盘 Cookie 弹窗上下文（解析失败三重门命中后挂 alert 扫码按钮）。
@@ -181,6 +190,46 @@ struct DetailView: View {
             .first(where: { $0.id == resolvingEpisodeId })?.title
     }
 
+    /// 插件源增量入口：作者页 + 评论区（仅 hgPlugin 源）。
+    @ViewBuilder
+    private func hgPluginSection(_ detail: MediaDetail) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("插件源")
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundColor(.white)
+            HStack(spacing: 10) {
+                if let authorId = detail.authorId {
+                    NavigationLink {
+                        HGAuthorView(source: source, authorId: authorId,
+                                     fallbackName: detail.authorName ?? "作者")
+                    } label: {
+                        Label(detail.authorName ?? "作者", systemImage: "person.crop.circle")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 16)
+                            .frame(height: 42)
+                            .background(Color.white.opacity(0.14))
+                            .clipShape(Capsule())
+                    }
+                    .buttonStyle(MMPressStyle())
+                }
+                Button {
+                    showHGComments = true
+                } label: {
+                    Label("评论", systemImage: "text.bubble")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 16)
+                        .frame(height: 42)
+                        .background(Color.white.opacity(0.14))
+                        .clipShape(Capsule())
+                }
+                .buttonStyle(MMPressStyle())
+            }
+        }
+        .padding(.horizontal, MMDesign.Space.page)
+    }
+
     private var displayItem: MediaItem { detail?.item ?? item }
     private var isFavorite: Bool { store.isFavorite(item: item, sourceId: source.id) }
 
@@ -205,6 +254,9 @@ struct DetailView: View {
                             linesPicker(detail)
                             if detail.lines.indices.contains(selectedLineIndex) {
                                 lineSection(detail.lines[selectedLineIndex])
+                            }
+                            if source.kind == .hgPlugin {
+                                hgPluginSection(detail)
                             }
                         }
                     } else if let detailLoadError {
@@ -331,6 +383,11 @@ struct DetailView: View {
             AIQAView(title: displayItem.title,
                      overview: displayItem.description ?? tmdb?.overview,
                      meta: metaLine)
+        }
+        .sheet(isPresented: $showHGComments) {
+            HGCommentsView(source: source,
+                           videoId: Int(displayItem.id) ?? 0,
+                           title: displayItem.title)
         }
         .fullScreenCover(item: $presentation, onDismiss: {
             handingOffToFullscreen = false
@@ -714,6 +771,9 @@ struct DetailView: View {
                         },
                         onAutoFallbackChange: { didFallback in
                             inlineDidAutoFallback = didFallback
+                        },
+                        onSlowFirstFrame: {
+                            raceAlternateLineForSlowInline(inline: inline)
                         },
                         cloudLoginProvider: CloudLoginDetector.engineErrorProvider(
                             lineName: inline.lineName, episode: inline.episode,
@@ -1439,16 +1499,19 @@ struct DetailView: View {
         if let resolved {
             finalResult = resolved
         } else {
-            let engine = EngineRegistry.shared.engine(for: source)
-            let rawFresh = try await engine.play(config: source, episode: episode)
-            let fresh: PlayResult
-            if let hit = PlayURLPreResolver.cachedIfAvailable(rawFresh) {
-                fresh = hit
-            } else if rawFresh.format == nil {
-                fresh = await PlayURLPreResolver.resolveIfNeeded(rawFresh, timeout: 1.5)
+            let persistKey = PersistentPlayCache.cacheKey(
+                sourceId: source.id, lineName: line.name, episode: episode)
+            let rawFresh: PlayResult
+            if let hit = PersistentPlayCache.get(persistKey),
+               !persistentCacheAttempted.contains(persistKey) {
+                persistentCacheAttempted.insert(persistKey)
+                rawFresh = hit
             } else {
-                fresh = rawFresh
+                let engine = EngineRegistry.shared.engine(for: source)
+                rawFresh = try await engine.play(config: source, episode: episode)
             }
+            let fresh = await resolveWithGrace(rawFresh)
+            PersistentPlayCache.put(persistKey, result: fresh)
             preloadedResults[key] = (fresh, Date())
             finalResult = fresh
         }
@@ -1590,13 +1653,64 @@ struct DetailView: View {
     /// 详情加载后预解析目标：有历史续播集优先，否则当前线路首集
     /// （与头部播放按钮的默认目标一致）。
     private func preloadContinueOrFirst() {
+        let target: (line: PlayLine, episode: PlayEpisode)?
         if let record = historyRecord,
-           let target = episode(matchingTitle: record.episodeTitle) {
-            startPreload(target.episode, lineName: target.line.name, prebuffer: true)
+           let hit = episode(matchingTitle: record.episodeTitle) {
+            target = hit
         } else if let detail, detail.lines.indices.contains(selectedLineIndex),
                   let first = detail.lines[selectedLineIndex].episodes.first {
-            startPreload(first, lineName: detail.lines[selectedLineIndex].name,
-                         prebuffer: true)
+            target = (detail.lines[selectedLineIndex], first)
+        } else {
+            target = nil
+        }
+        guard let target else { return }
+        // 主线预缓冲装引擎（夸克等网盘线同路径：进详情即预解析
+        // play，不等点播，解析段 2-2.9s 移出点播路径）。
+        startPreload(target.episode, lineName: target.line.name, prebuffer: true)
+        // 双线预缓冲（第二批）：备选线只预解析+预热不装引擎，
+        // 主线慢/死时点播或 3s 无进展竞速直接命中。蜂窝默认不双拉。
+        if lineChosenByUser, FirstFramePolicy.allowsAggressive(),
+           let alt = alternateLineTarget(for: target.episode, excluding: target.line.name) {
+            AppLogger.shared.log("DETAIL", "双线预缓冲备选: \(alt.line.name) \(alt.episode.title)")
+            startPreload(alt.episode, lineName: alt.line.name, prebuffer: false)
+        }
+    }
+
+    /// 备选线路同名集（双线竞速/预缓冲候选，排除已试线路）。
+    private func alternateLineTarget(for episode: PlayEpisode,
+                                     excluding lineName: String)
+        -> (line: PlayLine, episode: PlayEpisode)? {
+        guard let detail, detail.lines.count > 1 else { return nil }
+        for line in detail.lines where line.name != lineName
+            && !lineFailoverTried.contains(line.name) {
+            if let ep = line.episodes.first(where: { $0.title == episode.title }) {
+                return (line, ep)
+            }
+        }
+        return nil
+    }
+
+    /// 小窗 3s 无进展：后台竞速备选线解析，备选先就绪且主线仍无
+    /// 首帧才切换（主线先出画则备选只留缓存，零打扰）。
+    private func raceAlternateLineForSlowInline(inline: InlinePlayback) {
+        guard lineChosenByUser, FirstFramePolicy.allowsAggressive(),
+              !slowRacedPlaybackIds.contains(inline.id),
+              lineFailoverCount < LineFailoverPolicy.maxAutoSwitches,
+              let alt = alternateLineTarget(for: inline.episode, excluding: inline.lineName)
+        else { return }
+        slowRacedPlaybackIds.insert(inline.id)
+        AppLogger.shared.log("DETAIL", "3s无进展竞速备选线: \(inline.lineName) -> \(alt.line.name)")
+        startPreload(alt.episode, lineName: alt.line.name, prebuffer: false)
+        let altKey = preloadKey(alt.episode, lineName: alt.line.name)
+        Task {
+            if let task = preloadTasks[altKey] { await task.value }
+            guard validPreloaded(altKey) != nil,
+                  self.inline?.id == inline.id,
+                  !inlineHasFirstFrame else { return }
+            lineFailoverTried.insert(inline.lineName)
+            lineFailoverCount += 1
+            inlineAutoLineNotice = "主线缓慢，已竞速切换 \(alt.line.name)…"
+            await play(alt.episode, lineName: alt.line.name, isAutoLineFailover: true)
         }
     }
 
@@ -1619,10 +1733,21 @@ struct DetailView: View {
         preloadTasks[key] = Task {
             defer { self.preloadTasks[key] = nil }
             do {
-                let engine = EngineRegistry.shared.engine(for: source)
-                let rawResult = try await engine.play(config: source, episode: episode)
+                ConnectionWarmer.warm(urlString: episode.urlHint)
+                let persistKey = PersistentPlayCache.cacheKey(
+                    sourceId: source.id, lineName: lineName, episode: episode)
+                let rawResult: PlayResult
+                if let hit = PersistentPlayCache.get(persistKey) {
+                    AppLogger.shared.log("DETAIL", "持久解析缓存命中预加载: \(episode.title)")
+                    rawResult = hit
+                } else {
+                    let engine = EngineRegistry.shared.engine(for: source)
+                    rawResult = try await engine.play(config: source, episode: episode)
+                }
                 guard !Task.isCancelled else { return }
                 let result = await PlayURLPreResolver.resolveIfNeeded(rawResult)
+                PersistentPlayCache.put(persistKey, result: result)
+                ConnectionWarmer.warm(urlString: result.url, headers: result.headers)
                 guard !Task.isCancelled else { return }
                 self.preloadedResults[key] = (result, Date())
                 AppLogger.shared.log("DETAIL", "预解析完成: \(episode.title) 耗时=\(Int(Date().timeIntervalSince(startedAt) * 1000))ms -> \(result.url)")
@@ -1986,6 +2111,8 @@ struct DetailView: View {
     /// - 小窗未打开时，立即预缓冲新线路对应集（有历史优先历史集，否则首集）。
     private func selectLineByUser(at index: Int, showNoticeIfIdle: Bool = false) {
         guard let detail, detail.lines.indices.contains(index) else { return }
+        // 用户手动选线（含点选当前线确认）：此后允许竞速备选线。
+        lineChosenByUser = true
         let newLine = detail.lines[index]
         if index == selectedLineIndex, inline == nil || inline?.lineName == newLine.name {
             return
@@ -2222,6 +2349,36 @@ struct DetailView: View {
                                      resume: resume)
     }
 
+    /// 预解析与起播重叠：探针只给宽限窗口，超时先用原始 URL 起播
+    /// （引擎自带 302/嗅探），探针后台完成只进缓存供换线/复播。
+    private func resolveWithGrace(_ raw: PlayResult) async -> PlayResult {
+        if let hit = PlayURLPreResolver.cachedIfAvailable(raw) { return hit }
+        guard raw.format == nil else {
+            // 格式已知不串行等探针；后台预热触发源站变热。
+            ConnectionWarmer.warm(urlString: raw.url, headers: raw.headers)
+            return raw
+        }
+        let probe = Task { await PlayURLPreResolver.resolveIfNeeded(raw, timeout: 1.5) }
+        let grace = FirstFramePolicy.resolveGrace
+        return await withTaskGroup(of: PlayResult?.self) { group in
+            group.addTask { await probe.value }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: UInt64(grace * 1_000_000_000))
+                return nil
+            }
+            for await value in group {
+                if let value {
+                    group.cancelAll()
+                    return value
+                }
+                // 宽限到期：先起播原始 URL，探针继续后台跑进缓存。
+                AppLogger.shared.log("DETAIL", "预解析重叠: 宽限\(grace)s到期先起播原始URL")
+                return raw
+            }
+            return raw
+        }
+    }
+
     private func play(_ episode: PlayEpisode, lineName: String,
                       generation requestedGeneration: Int? = nil,
                       isAutoLineFailover: Bool = false,
@@ -2267,24 +2424,60 @@ struct DetailView: View {
         }
         do {
             let engine = EngineRegistry.shared.engine(for: source)
-            let rawResult = try await engine.play(config: source, episode: episode)
-            // 交互直点/历史快路不阻塞等 302 探针：有预解析缓存 0ms 复用，仅未知格式才做 1.5s 快探。
-            let result: PlayResult
-            if let hit = PlayURLPreResolver.cachedIfAvailable(rawResult) {
-                result = hit
-            } else if rawResult.format == nil {
-                result = await PlayURLPreResolver.resolveIfNeeded(rawResult, timeout: 1.5)
-            } else {
-                result = rawResult
+            let persistKey = PersistentPlayCache.cacheKey(
+                sourceId: source.id, lineName: lineName, episode: episode)
+            // 持久解析缓存命中：免解析直接起播（每 key 只试一次，
+            // 签名过期失败后重试绕过并失效）。
+            if let hit = PersistentPlayCache.get(persistKey),
+               !persistentCacheAttempted.contains(persistKey) {
+                persistentCacheAttempted.insert(persistKey)
+                preloadedResults[key] = (hit, Date())
+                AppLogger.shared.log("DETAIL", "持久解析缓存命中: \(episode.title) 点播→进小窗=\(Int(Date().timeIntervalSince(tapAt) * 1000))ms")
+                await present(hit, episode: episode, lineName: lineName,
+                              generation: generation, overrideResume: overrideResume)
+                return
             }
-            preloadedResults[key] = (result, Date())
+            ConnectionWarmer.warm(urlString: episode.urlHint)
+            // 双线竞速：主线解析 >3s 未回或快速失败时备选线并行，
+            // 先成功者起播；蜂窝默认不竞速；线路为自动选择
+            // （默认/偏好/历史/自动换线）时不跑竞速备选线，
+            // 只有用户手动选过线路才竞速。
+            let alternate = (FirstFramePolicy.allowsAlternateRace(
+                                lineChosenByUser: lineChosenByUser,
+                                isAutoLineFailover: isAutoLineFailover)
+                             && FirstFramePolicy.allowsAggressive())
+                ? alternateLineTarget(for: episode, excluding: lineName) : nil
+            let outcome = try await LineRace.race(
+                primary: { try await engine.play(config: self.source, episode: episode) },
+                alternate: alternate.map { alt in
+                    { try await engine.play(config: self.source, episode: alt.episode) }
+                })
+            let rawResult = outcome.result
+            let effectiveLineName = outcome.usedAlternate ? (alternate?.line.name ?? lineName) : lineName
+            let effectiveEpisode = outcome.usedAlternate ? (alternate?.episode ?? episode) : episode
+            if outcome.usedAlternate {
+                inlineAutoLineNotice = "主线缓慢，已竞速切换 \(effectiveLineName)…"
+                if let idx = detail?.lines.firstIndex(where: { $0.name == effectiveLineName }) {
+                    suppressNextLinePreload = true
+                    selectedLineIndex = idx
+                }
+            }
+            let result = await resolveWithGrace(rawResult)
+            PersistentPlayCache.put(
+                PersistentPlayCache.cacheKey(sourceId: source.id,
+                                             lineName: effectiveLineName,
+                                             episode: effectiveEpisode),
+                result: result)
+            preloadedResults[preloadKey(effectiveEpisode, lineName: effectiveLineName)] = (result, Date())
             // 已被更新的点击接管：结果留缓存，但不切小窗。
             guard generation == playGeneration else { return }
-            AppLogger.shared.log("DETAIL", "解析播放地址成功: \(displayItem.title) \(episode.title) 点播→解析=\(Int(Date().timeIntervalSince(tapAt) * 1000))ms -> \(result.url)")
-            await present(result, episode: episode, lineName: lineName,
+            AppLogger.shared.log("DETAIL", "解析播放地址成功: \(displayItem.title) \(effectiveEpisode.title) 点播→解析=\(Int(Date().timeIntervalSince(tapAt) * 1000))ms -> \(result.url)")
+            await present(result, episode: effectiveEpisode, lineName: effectiveLineName,
                           generation: generation, overrideResume: overrideResume)
         } catch {
             guard generation == playGeneration else { return }
+            PersistentPlayCache.invalidate(PersistentPlayCache.cacheKey(
+                sourceId: source.id, lineName: lineName, episode: episode))
             AppLogger.shared.log("DETAIL", "解析播放地址失败 \(episode.title): \(error.localizedDescription)")
             // CSP 临时隔离：弹窗给「解除隔离并重试」同集同线路，
             // 不走换线/扫码判定。
@@ -2415,11 +2608,12 @@ struct DetailView: View {
             // 等首帧（最多约 30s）：首帧未出绝不预解析下一集，
             // 此前 10s 超时也启动、与当前集首帧抢带宽把探针
             // 拖到 25s。慢源宁可切集时现解析，不拖当前播放。
-            for _ in 0..<60 where !inlineHasFirstFrame {
+            // 下一集提前（第一批）：首帧出画或等待 4s 先到即预解析，
+            // 不再等满首帧（慢线首帧 12s 时切集只能现解析）。
+            for _ in 0..<8 where !inlineHasFirstFrame {
                 try? await Task.sleep(nanoseconds: 500_000_000)
                 if Task.isCancelled { return }
             }
-            guard inlineHasFirstFrame else { return }
             // 已切到别的集则不预解析过期目标。
             guard inline?.episode.id == episode.id
                     || inline?.episode.title == episode.title else { return }
@@ -2460,6 +2654,8 @@ private struct InlineMiniPlayer: View {
     var onStreamInfoDetected: ((VideoStreamInfo) -> Void)? = nil
     var onExhaustedEngines: (() -> Bool)? = nil
     var onAutoFallbackChange: ((Bool) -> Void)? = nil
+    /// 3s 无进展回调（详情页竞速备选线）。
+    var onSlowFirstFrame: (() -> Void)? = nil
     /// 引擎加载失败且推断缺该网盘 Cookie 时，错误卡挂扫码按钮。
     var cloudLoginProvider: CloudProviderKind? = nil
     var onCloudLogin: ((CloudProviderKind) -> Void)? = nil
@@ -2474,6 +2670,7 @@ private struct InlineMiniPlayer: View {
     /// 小窗 8s 无首帧自动切另一引擎，再 12s 无首帧明确超时报错。
     @State private var firstFrameWatchdog: Task<Void, Never>?
     @State private var didAutoFallback = false
+    @State private var didReportSlowFirstFrame = false
     @State private var timeoutMessage: String?
     @State private var fallbackNotice: String?
     /// 已启动的 playbackID+URL：onAppear 重入（全屏返回/滚动
@@ -2987,6 +3184,11 @@ private struct InlineMiniPlayer: View {
                 }
                 guard wants else { continue }
                 waited += 0.5
+                if noProgress, waited >= FirstFramePolicy.noProgressRaceDelay,
+                   !didReportSlowFirstFrame {
+                    didReportSlowFirstFrame = true
+                    onSlowFirstFrame?()
+                }
                 let other = PlayerEngineSelection.fallbackKind(from: expectedKind)
                 let canAutoSwitch = !didAutoFallback
                     && other != expectedKind

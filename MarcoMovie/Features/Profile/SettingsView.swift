@@ -48,6 +48,10 @@ struct SettingsView: View {
                 MMFormDivider()
                 MMToggleRow(title: "硬件解码 (VideoToolbox)", isOn: binding(\.mpvHardwareDecode))
                 MMFormDivider()
+                MMToggleRow(title: "首帧加速（双线竞速/预缓冲）", isOn: binding(\.firstFrameRaceEnabled))
+                MMFormDivider()
+                MMToggleRow(title: "蜂窝网络也竞速预拉", isOn: binding(\.firstFrameRaceOnCellular))
+                MMFormDivider()
                 MMToggleRow(title: "HLS 并发分片预拉", isOn: binding(\.hlsPrefetchEnabled))
             }
             MMFormSection(title: "更新",

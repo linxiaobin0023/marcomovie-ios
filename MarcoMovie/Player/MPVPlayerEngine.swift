@@ -716,8 +716,8 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
             // 首帧前先控制预读为 5s，首帧出画后再升至 20s，减少起播阶段带宽竞争。
             ("demuxer-readahead-secs", "5"),
             // 4K HLS 实测 64KB/0.3s 偶发 AAC 采样率探不出，保持 128KB/0.5s 兼顾首帧与稳健性。
-            ("demuxer-lavf-probesize", "131072"),
-            ("demuxer-lavf-analyzeduration", "0.5"),
+            ("demuxer-lavf-probesize", "65536"),
+            ("demuxer-lavf-analyzeduration", "0.3"),
             // 去掉 reconnect_streamed=1 避免分片 EOF 触发 0s 无限重连死循环（实测刷屏 60s+）；
             // 增加 reconnect_on_network_error=1 抵御单次 CDN TLS 断连，同时关闭 http_persistent 避免尾部 moov 大跨度 seek 复用半关连接报 TLS EOF。
             ("stream-lavf-o", "reconnect=1,reconnect_on_network_error=1,reconnect_delay_max=1,reconnect_max_retries=2,http_persistent=0"),

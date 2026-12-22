@@ -123,7 +123,15 @@ enum PlayerEngineSelection {
                 return hasNetdiskUA(result) ? .mpv : .avPlayer
             }
             if avPlayerFormats.contains(format) || format.contains("mp4") {
-                return preferMPV ? .mpv : .avPlayer
+                if preferMPV { return .mpv }
+                // 首帧路由 A/B 结论（日志 n=39/44）：mp4 系 FS 中位首帧
+                // 2.06s 优于 mpv 2.83s，AV mp4 有有声无画/TLS 史；
+                // FS 硬解+PiP，失败看门狗回 AV。MOV/M4V 保持 AV 原生。
+                if format.contains("mp4"), isFSAvailable,
+                   AppStore.shared.settings.firstFrameRaceEnabled {
+                    return .fsPlayer
+                }
+                return .avPlayer
             }
         }
         let parsedURL = URL(string: result.url)

@@ -250,6 +250,7 @@ final class SourceHealthTracker {
         case .python: baseByKind = 500
         case .cspJar: baseByKind = 700
         case .webView: baseByKind = 1400
+        case .hgPlugin: baseByKind = 200
         }
         lock.lock()
         let m = table[source.id.uuidString]

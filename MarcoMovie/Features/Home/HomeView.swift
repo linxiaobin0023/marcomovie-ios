@@ -339,13 +339,8 @@ struct HomeView: View {
                         .mmAnimation(MMDesign.Motion.spring, value: clipboardURL)
                         HomeRecommendationsView { showImport = true }
                     } else {
-                        // 媒体库区仅接入网盘/Emby/Jellyfin/AList 时显示；
-                        // 纯导入接口（订阅源）不显示，避免与分类重复。
-                        if !store.cloudAccounts.isEmpty {
-                            SectionHeader(title: "媒体库", subtitle: "")
-                                .padding(.top, 30).padding(.bottom, 14)
-                            mediaLibraryCards
-                        }
+                        // 首页不再展示媒体库区块（用户要求去掉）；
+                        // 网盘/媒体库账号入口保留在「我的-网盘与媒体库」，账号数据不动。
                         feedHeader
                             .padding(.top, 30)
                             .padding(.bottom, 14)
@@ -684,43 +679,6 @@ struct HomeView: View {
             }
         }
     }
-
-    /// 媒体库大卡横滑：已接入的网盘/媒体库账号（纯订阅源不显示此区）。
-    private var mediaLibraryCards: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 12) {
-                ForEach(Array(store.cloudAccounts.enumerated()), id: \.element.id) { index, account in
-                    NavigationLink { CloudHomeView() } label: {
-                        ZStack(alignment: .bottomLeading) {
-                            PosterView(urlString: visibleHomeItems.indices.contains(index)
-                                       ? visibleHomeItems[index].posterURL : nil, fillFrame: true)
-                                .frame(width: 168, height: 104)
-                                .clipped()
-                            LinearGradient(colors: [.clear, .black.opacity(0.72)],
-                                           startPoint: .center, endPoint: .bottom)
-                                .frame(width: 168, height: 104)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Image(systemName: account.kind.systemImage)
-                                    .font(.system(size: 15, weight: .semibold))
-                                Text(account.name.isEmpty ? account.kind.displayName : account.name)
-                                    .font(.system(size: 16, weight: .semibold)).lineLimit(1)
-                                Text(account.kind.displayName)
-                                    .font(.system(size: 11.5)).foregroundColor(.white.opacity(0.75))
-                            }
-                            .foregroundColor(.white)
-                            .padding(14)
-                        }
-                        .clipShape(RoundedRectangle(cornerRadius: 18))
-                        .overlay(RoundedRectangle(cornerRadius: 18)
-                            .stroke(Color.white.opacity(0.12), lineWidth: 0.6))
-                    }
-                    .buttonStyle(MMPressStyle(scale: 0.98))
-                }
-            }
-            .padding(.horizontal, MMDesign.Space.page)
-        }
-    }
-
 
     // MARK: - 剪贴板一键导入
 

@@ -29,7 +29,9 @@ final class EngineSelectionLineTests: XCTestCase {
         let mp4 = PlayResult(url: "http://h.example/play/0.mp4", format: "mp4")
         let hls = PlayResult(url: "http://h.example/play/0.m3u8", format: "m3u8")
         let mkv = PlayResult(url: "http://h.example/play/0.mkv", format: "mkv")
-        XCTAssertEqual(PlayerEngineSelection.preferredKind(for: mp4, preferMPV: defaultPreferMPV), .avPlayer)
+        // 首帧路由：mp4 默认 FS（可用时），否则 AV。
+        XCTAssertEqual(PlayerEngineSelection.preferredKind(for: mp4, preferMPV: defaultPreferMPV),
+                       PlayerEngineSelection.isFSAvailable ? .fsPlayer : .avPlayer)
         XCTAssertEqual(PlayerEngineSelection.preferredKind(for: hls, preferMPV: defaultPreferMPV), .avPlayer)
         XCTAssertEqual(PlayerEngineSelection.preferredKind(for: mkv, preferMPV: defaultPreferMPV),
                        PlayerEngineSelection.isMPVAvailable ? .mpv : .avPlayer)
