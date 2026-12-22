@@ -405,6 +405,10 @@ struct PlayerControlsOverlay: View {
                                         } else if !isSelected {
                                             onSwitchEngine()
                                         }
+                                        if !isSelected {
+                                            withMMAnimation(MMDesign.Motion.drawer) { showMorePanel = false }
+                                            scheduleHide()
+                                        }
                                     } label: {
                                         HStack(spacing: 5) {
                                             if isPending {

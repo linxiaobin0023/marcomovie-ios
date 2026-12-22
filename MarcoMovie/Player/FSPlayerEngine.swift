@@ -643,6 +643,8 @@ final class FSPlayerEngine: ObservableObject, PlayerEngine {
             prepared = true
             if d1 > 0 { duration = d1 }
             updateDecodeLabel(raw: text)
+            let prepMs = loadStartedAt.map { Int(Date().timeIntervalSince($0) * 1000) } ?? 0
+            AppLogger.shared.log("PLAYER", "FSPlayer PREPARED 耗时=\(prepMs)ms dur=\(Int(duration))s dec=\(activeDecodeMode)")
             if state == .loading {
                 state = wantsToPlay ? .playing : .ready
             }

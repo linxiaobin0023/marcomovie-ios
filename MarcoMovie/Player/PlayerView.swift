@@ -1033,7 +1033,6 @@ struct PlayerView: View {
     /// 第二引擎卡死超时报错（此前自动路径不重武装）。
     private func switchEngine(to newKind: PlayerEngineKind, isAutoFallback: Bool = false) {
         guard newKind != kind else { cancelPendingSwitch(); return }
-        if pendingSwitchKind == newKind { return }
         cancelPendingSwitch()
         fallbackWatchdog?.cancel()
         fallbackWatchdog = nil
@@ -1041,17 +1040,13 @@ struct PlayerView: View {
         // wasPlaying 只取播放意图：缓冲中 isPlaying=false、出错/
         // 自动兜底也不代表用户要播，暂停态切引擎保持暂停。
         let wants = wantsToPlayCurrent
-        if !isAutoFallback, hasFirstFrameCurrent {
-            startPendingSwitch(to: newKind)
-            return
-        }
+        // 手动切引擎立即停旧引擎、释放源站连接与硬解资源，直接在前景层切目标引擎：
+        // 后台并发预加载在单连接/限速源及真机 opacity(0) 隐藏 Metal 层下会让 mpv/FSPlayer 均 20s 超时。
         let position = currentTime
         stopCurrent()
         kind = newKind
         AppLogger.shared.log("PLAYER", "\(isAutoFallback ? "自动兜底" : "手动")切换引擎 -> \(newKind.displayName) at=\(Int(position))s")
-        if isAutoFallback {
-            showToast("已自动切换至 \(newKind.displayName)")
-        }
+        showToast(isAutoFallback ? "已自动切换至 \(newKind.displayName)" : "已切换至 \(newKind.displayName)")
         loadCurrent(startAt: position, forceFreshAsset: true)
         if wants {
             playCurrent()
