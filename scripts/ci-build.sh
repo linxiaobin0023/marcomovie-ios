@@ -328,10 +328,10 @@ if [ -n "$SIM_UDID" ] && [ "$SIM_BUILD" -eq 0 ]; then
   # 优先新机型，逐个试到能 create 为止由调用方兜底，这里选最新代。
   SIM_DEVTYPE=""
   for _dt in iPhone-18-Pro iPhone-17-Pro iPhone-17 iPhone-16-Pro iPhone-16 iPhone-15; do
-    SIM_DEVTYPE=$(xcrun simctl list devicetypes | grep -oE "com\.apple\.CoreSimulator\.SimDeviceType\.${_dt}\b" | head -n 1)
+    SIM_DEVTYPE=$(xcrun simctl list devicetypes | grep -oE "com\.apple\.CoreSimulator\.SimDeviceType\.${_dt}\b" | head -n 1 || true)
     [ -n "$SIM_DEVTYPE" ] && break
   done
-  [ -z "$SIM_DEVTYPE" ] && SIM_DEVTYPE=$(xcrun simctl list devicetypes | grep -E "^iPhone" | head -n 1 | grep -oE "com\.apple\.CoreSimulator\.SimDeviceType\.[A-Za-z0-9.-]+" | head -n 1)
+  [ -z "$SIM_DEVTYPE" ] && SIM_DEVTYPE=$(xcrun simctl list devicetypes | grep -E "^iPhone" | head -n 1 | grep -oE "com\.apple\.CoreSimulator\.SimDeviceType\.[A-Za-z0-9.-]+" | head -n 1 || true)
   echo "CONFIGTEST runtime=$SIM_RUNTIME devicetype=$SIM_DEVTYPE"
 
   # 单份配置在指定模拟器上跑，结果（含 annotation）写到独立日志，汇总时按序输出
@@ -498,10 +498,10 @@ PYEOF
       fi
     done < scripts/config-test-urls.txt
     # 等全部并行配置完成
-    for pid in $CFG_PIDS; do wait "$pid" 2>/dev/null; done
+    for pid in $CFG_PIDS; do wait "$pid" 2>/dev/null || true; done
     # 串行兜底（主模拟器，需先等单测结束）
     if [ -n "$FALLBACK_LIST" ]; then
-      [ -n "${UNIT_PID:-}" ] && wait $UNIT_PID 2>/dev/null
+      [ -n "${UNIT_PID:-}" ] && { wait $UNIT_PID 2>/dev/null || true; }
       for entry in $FALLBACK_LIST; do
         fb_idx="${entry%%|*}"; fb_url="${entry#*|}"
         run_config "$fb_idx" "$fb_url" "$SIM_UDID" "build/config-logs/config-$fb_idx.log"
@@ -522,7 +522,7 @@ PYEOF
   echo "[TIMING] config_tests_wall=$(( $(date +%s) - CFG_T0 ))s"
 
   # 收单测结果
-  [ -n "${UNIT_PID:-}" ] && wait $UNIT_PID 2>/dev/null
+  [ -n "${UNIT_PID:-}" ] && { wait $UNIT_PID 2>/dev/null || true; }
   UNIT_EXIT=1; UNIT_SECS=0
   if [ -f sim-test.exit ]; then read -r UNIT_EXIT UNIT_SECS < sim-test.exit; fi
   echo "SIMTEST unit test exit: $UNIT_EXIT (${UNIT_SECS}s, ran parallel with config tests)"
