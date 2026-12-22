@@ -465,4 +465,95 @@ final class FSPlayerEngineTests: XCTestCase {
         print("LIVE_PENDING_SWITCH_FS ok readyMs=\(readyMs) commitToFirstFrameMs=\(firstFrameMs) size=\(Int(fs.videoSize.width))x\(Int(fs.videoSize.height)) pos=\(String(format: "%.1f", p0))->\(String(format: "%.1f", p1))")
         XCTAssertGreaterThan(p1 - p0, 1.5, "提交切换后应持续正常推进")
     }
+
+    /// 真流回归测试：精确复现 PlayerView.switchEngine(to: .fsPlayer) 调用时序：
+    /// `stop()` (wantsToPlay=false) -> `load(startAt: 25)` (视图尚未入窗) -> `play()` (PREPARING 态) -> 下一帧挂入 UIWindow，
+    /// 验证 MP4 与 4K M3U8 两条线路都能在 15s 内真正出首帧并推进播放（回归 _ijkmp_is_playing 在 PREPARED 返回 true 导致永不起播的 Bug）。
+    @MainActor
+    func testLiveManualSwitchOrderToFSPlayer() async throws {
+        guard ProcessInfo.processInfo.environment["MM_LIVE_FS_BENCH"] == "1" else {
+            return
+        }
+        let store = AppStore.shared
+        guard let source = store.sources.first(where: { $0.name.contains("私人定制") })
+            ?? store.sources.first(where: { $0.kind == .httpCms }) else {
+            XCTFail("未找到可用 httpCms 源")
+            return
+        }
+        let sourceEngine = EngineRegistry.shared.engine(for: source)
+        let items = (try? await sourceEngine.search(config: source, keyword: "云初令", page: 1)) ?? []
+        guard let item = items.first(where: { $0.title.contains("云初令") }) ?? items.first else {
+            XCTFail("未找到云初令")
+            return
+        }
+        let detail = try await sourceEngine.detail(config: source, itemId: item.id)
+        let targetLines = [
+            detail.lines.first(where: { $0.name.contains("官方S") }),
+            detail.lines.first(where: { $0.name.contains("4K海外") }),
+        ].compactMap { $0 }
+        XCTAssertFalse(targetLines.isEmpty, "未找到目标测试线路")
+
+        guard let windowScene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first,
+              let keyWindow = windowScene.windows.first(where: { $0.isKeyWindow }) ?? windowScene.windows.first else {
+            XCTFail("未找到模拟器 UIWindow")
+            return
+        }
+        let hostView = UIView(frame: CGRect(x: 0, y: 80, width: 390, height: 220))
+        hostView.backgroundColor = .black
+        keyWindow.addSubview(hostView)
+        defer { hostView.removeFromSuperview() }
+
+        for line in targetLines {
+            guard let ep = line.episodes.first else { continue }
+            let raw = try await sourceEngine.play(config: source, episode: ep)
+            let resolved = await PlayURLPreResolver.resolveIfNeeded(raw, timeout: 2.0)
+
+            let fs = FSPlayerEngine()
+            defer {
+                fs.stop()
+                fs.containerView.removeFromSuperview()
+            }
+
+            // 1. 精确复现 PlayerView.switchEngine：stop() 后 wantsToPlay=false，视图尚未加入窗口，先 load(startAt: 25) 再立刻 play()
+            fs.stop()
+            let t0 = CFAbsoluteTimeGetCurrent()
+            fs.load(result: resolved, startAt: 25)
+            fs.play()
+
+            // 2. 模拟 SwiftUI 下一帧渲染将 FSRenderView 挂入窗口并完成布局
+            try? await Task.sleep(nanoseconds: 30_000_000)
+            fs.containerView.frame = hostView.bounds
+            fs.containerView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            hostView.addSubview(fs.containerView)
+            hostView.layoutIfNeeded()
+            fs.containerView.refreshSurfaceReady()
+
+            var ttffMs = -1
+            while CFAbsoluteTimeGetCurrent() - t0 < 15.0 {
+                if fs.hasFirstFrame {
+                    ttffMs = Int((CFAbsoluteTimeGetCurrent() - t0) * 1000)
+                    break
+                }
+                if let err = fs.errorMessage {
+                    XCTFail("[\(line.name)] 手动切换 FSPlayer 失败: \(err)")
+                    return
+                }
+                try? await Task.sleep(nanoseconds: 50_000_000)
+            }
+            XCTAssertGreaterThanOrEqual(ttffMs, 0, "[\(line.name)] stop->load(startAt:25)->play 后应在 15s 内出首帧")
+
+            // 等首条真实 TIME_TICK 落地（关键帧落点可能略早于 startAt=25s，避免拿初始 25.0 减去真实时间）
+            let tickWaitStart = CFAbsoluteTimeGetCurrent()
+            while CFAbsoluteTimeGetCurrent() - tickWaitStart < 3.0 {
+                if abs(fs.currentTime - 25.0) > 0.05 { break }
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
+            let p0 = fs.currentTime
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            let p1 = fs.currentTime
+            print("LIVE_MANUAL_SWITCH_FS line=\(line.name) ttffMs=\(ttffMs) size=\(Int(fs.videoSize.width))x\(Int(fs.videoSize.height)) pos=\(String(format: "%.1f", p0))->\(String(format: "%.1f", p1))")
+            XCTAssertGreaterThan(p1 - p0, 0.5, "[\(line.name)] 手动切换后应正常推进播放")
+            XCTAssertGreaterThan(p0, 10.0, "[\(line.name)] 应从 startAt=25 附近续播而非回到 0s")
+        }
+    }
 }

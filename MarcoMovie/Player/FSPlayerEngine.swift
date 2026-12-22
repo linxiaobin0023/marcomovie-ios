@@ -644,7 +644,7 @@ final class FSPlayerEngine: ObservableObject, PlayerEngine {
             if d1 > 0 { duration = d1 }
             updateDecodeLabel(raw: text)
             let prepMs = loadStartedAt.map { Int(Date().timeIntervalSince($0) * 1000) } ?? 0
-            AppLogger.shared.log("PLAYER", "FSPlayer PREPARED 耗时=\(prepMs)ms dur=\(Int(duration))s dec=\(activeDecodeMode)")
+            AppLogger.shared.log("PLAYER", "FSPlayer PREPARED 耗时=\(prepMs)ms dur=\(Int(duration))s dec=\(activeDecodeMode) wantsPlay=\(wantsToPlay)")
             if state == .loading {
                 state = wantsToPlay ? .playing : .ready
             }
@@ -693,7 +693,9 @@ final class FSPlayerEngine: ObservableObject, PlayerEngine {
                 }
             }
         case 5: // TIME_TICK
-            if let target = seekHoldTarget, let deadline = seekHoldDeadline {
+            if !firstFrameReceived && d1 <= 0.1 && currentTime > 1 {
+                // 首帧出画前内核上报 0s，保留 load(startAt:) 传入的续播点，避免兜底切换丢失进度。
+            } else if let target = seekHoldTarget, let deadline = seekHoldDeadline {
                 if abs(d1 - target) <= 1.2 || Date() >= deadline {
                     seekHoldTarget = nil
                     seekHoldDeadline = nil
@@ -744,7 +746,11 @@ final class FSPlayerEngine: ObservableObject, PlayerEngine {
         } else if !lower.isEmpty {
             activeDecodeMode = "软解"
         } else {
+            #if targetEnvironment(simulator)
+            activeDecodeMode = "软解"
+            #else
             activeDecodeMode = AppStore.shared.settings.mpvHardwareDecode ? "VT硬解" : "软解"
+            #endif
         }
     }
 

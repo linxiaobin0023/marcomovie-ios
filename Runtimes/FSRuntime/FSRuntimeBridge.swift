@@ -92,9 +92,12 @@ private final class FSInstanceBox: NSObject {
             if size.width > 0 && size.height > 0 {
                 self.emit(6, d1: Double(size.width), d2: Double(size.height))
             }
-            // 若在 PREPARING 阶段调用了 mm_fs_play（热切引擎/起播意图变更），ijk 内核会忽略早到的 play()，
-            // 在 PREPARED 到达时必须立刻补调 play()，防止永久停在暂停态。
-            if self.wantsPlay && !self.player.isPlaying() {
+            // 若在 PREPARING 阶段调用了 mm_fs_play（手动切引擎/load 后再 play）：
+            // ijk 内核在 prepareToPlay() 时已快照 start-on-prepared=0，且 _ijkmp_is_playing()
+            // 在 MP_STATE_PREPARED(3) 下也会返回 true（与 MP_STATE_STARTED(4) 同为 true），
+            // 不能用 !player.isPlaying() 判断是否已起播——只要 wantsPlay 为真且尚未进入 .started
+            // 就必须无条件调用 player.play()（ijkmp_start 幂等去重）。
+            if self.wantsPlay && self.player.playbackSchedule != .started {
                 self.player.play()
             }
         })
