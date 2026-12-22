@@ -89,9 +89,15 @@ enum PlaybackSignals {
         case .avPlayer:
             return hasFirstFrame
                 || (duration > 0 && videoWidth > 0 && videoHeight > 0)
-        case .mpv, .fsPlayer:
+        case .mpv:
             return hasFirstFrame
                 || (hasPlaybackRestarted && duration > 0)
+        case .fsPlayer:
+            // FSPlayer 后台暂停加载（shouldAutoplay=false）时在 PREPARED 阶段暂停，
+            // 需等 duration 与分辨率同时就绪（确认已进入 PREPARED，避免被早到的 NATURAL_SIZE 误判）。
+            return hasFirstFrame
+                || (hasPlaybackRestarted && duration > 0)
+                || (duration > 0 && videoWidth > 0 && videoHeight > 0)
         }
     }
 

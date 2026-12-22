@@ -71,6 +71,15 @@ final class FSPlayerEngineTests: XCTestCase {
             kind: .fsPlayer, hasFirstFrame: false, hasPlaybackRestarted: true,
             duration: 120, videoWidth: 1920, videoHeight: 1080
         ))
+        // 后台暂停预加载（shouldAutoplay=false）仅上报分辨率、尚未出首帧时也应判定就绪，避免 20s 必超时
+        XCTAssertTrue(PlaybackSignals.pendingEngineReady(
+            kind: .fsPlayer, hasFirstFrame: false, hasPlaybackRestarted: false,
+            duration: 2700, videoWidth: 1920, videoHeight: 800
+        ))
+        XCTAssertFalse(PlaybackSignals.pendingEngineReady(
+            kind: .fsPlayer, hasFirstFrame: false, hasPlaybackRestarted: false,
+            duration: 0, videoWidth: 0, videoHeight: 0
+        ))
     }
 
     /// 真实片源同线 A/B 对比（仅当环境变量 MM_LIVE_FS_BENCH=1 时执行，日常离线单测自动跳过）：
@@ -364,5 +373,96 @@ final class FSPlayerEngineTests: XCTestCase {
             try? reportLines.joined(separator: "\n").write(to: outURL, atomically: true, encoding: .utf8)
         }
         XCTAssertGreaterThan(fsSuccess, 0, "FSPlayer 至少应成功播放 1 条真实线路")
+    }
+
+    /// 真流实测 `startPendingSwitch(to: .fsPlayer)` 完整链路：
+    /// 后台暂停态加载 (`pause() + load(startAt: 20)`) -> `pendingEngineReady` 在 8s 内命中 -> `play()` 后出首帧且推进。
+    @MainActor
+    func testLivePendingSwitchToFSPlayer() async throws {
+        guard ProcessInfo.processInfo.environment["MM_LIVE_FS_BENCH"] == "1" else {
+            return
+        }
+        let store = AppStore.shared
+        guard let source = store.sources.first(where: { $0.name.contains("私人定制") })
+            ?? store.sources.first(where: { $0.kind == .httpCms }) else {
+            XCTFail("未找到可用 httpCms 源")
+            return
+        }
+        let sourceEngine = EngineRegistry.shared.engine(for: source)
+        let items = (try? await sourceEngine.search(config: source, keyword: "云初令", page: 1)) ?? []
+        guard let item = items.first(where: { $0.title.contains("云初令") }) ?? items.first else {
+            XCTFail("未找到云初令")
+            return
+        }
+        let detail = try await sourceEngine.detail(config: source, itemId: item.id)
+        // 选官方S（稳定 1080p MP4）
+        let line = detail.lines.first(where: { $0.name.contains("官方S") }) ?? detail.lines[0]
+        guard let ep = line.episodes.first else { XCTFail("无剧集"); return }
+        let raw = try await sourceEngine.play(config: source, episode: ep)
+        let resolved = await PlayURLPreResolver.resolveIfNeeded(raw, timeout: 2.0)
+
+        guard let windowScene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first,
+              let keyWindow = windowScene.windows.first(where: { $0.isKeyWindow }) ?? windowScene.windows.first else {
+            XCTFail("未找到模拟器 UIWindow")
+            return
+        }
+        let hostView = UIView(frame: CGRect(x: 0, y: 80, width: 390, height: 220))
+        hostView.backgroundColor = .black
+        keyWindow.addSubview(hostView)
+        defer { hostView.removeFromSuperview() }
+
+        let fs = FSPlayerEngine()
+        fs.containerView.frame = hostView.bounds
+        fs.containerView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        hostView.addSubview(fs.containerView)
+        hostView.layoutIfNeeded()
+        fs.containerView.refreshSurfaceReady()
+        defer { fs.stop(); fs.containerView.removeFromSuperview() }
+
+        // 1. 复现 startPendingSwitch(to: .fsPlayer)：先 pause 再 load(startAt: 20)
+        let t0 = CFAbsoluteTimeGetCurrent()
+        fs.pause()
+        fs.load(result: resolved, startAt: 20)
+
+        var readyMs = -1
+        while CFAbsoluteTimeGetCurrent() - t0 < 12.0 {
+            if PlaybackSignals.pendingEngineReady(
+                kind: .fsPlayer,
+                hasFirstFrame: fs.hasFirstFrame,
+                hasPlaybackRestarted: fs.hasPlaybackRestarted,
+                duration: fs.duration,
+                videoWidth: Double(fs.videoSize.width),
+                videoHeight: Double(fs.videoSize.height)
+            ) {
+                readyMs = Int((CFAbsoluteTimeGetCurrent() - t0) * 1000)
+                break
+            }
+            if let err = fs.errorMessage {
+                XCTFail("后台预加载失败: \(err)")
+                return
+            }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        XCTAssertGreaterThanOrEqual(readyMs, 0, "FSPlayer 后台暂停预加载应在 12s 内就绪")
+
+        // 2. 复现 commitPendingSwitch：切到前景后 play()，确认首帧出画且进度正常推进
+        fs.play()
+        var firstFrameMs = -1
+        let t1 = CFAbsoluteTimeGetCurrent()
+        while CFAbsoluteTimeGetCurrent() - t1 < 8.0 {
+            if fs.hasFirstFrame {
+                firstFrameMs = Int((CFAbsoluteTimeGetCurrent() - t1) * 1000)
+                break
+            }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertGreaterThanOrEqual(firstFrameMs, 0, "提交切换后 FSPlayer 应立即出首帧")
+        // 等首个真实 TIME_TICK（关键帧落点可能略早于 startAt=20s）再采样起点
+        try? await Task.sleep(nanoseconds: 400_000_000)
+        let p0 = fs.currentTime
+        try? await Task.sleep(nanoseconds: 2_500_000_000)
+        let p1 = fs.currentTime
+        print("LIVE_PENDING_SWITCH_FS ok readyMs=\(readyMs) commitToFirstFrameMs=\(firstFrameMs) size=\(Int(fs.videoSize.width))x\(Int(fs.videoSize.height)) pos=\(String(format: "%.1f", p0))->\(String(format: "%.1f", p1))")
+        XCTAssertGreaterThan(p1 - p0, 1.5, "提交切换后应持续正常推进")
     }
 }

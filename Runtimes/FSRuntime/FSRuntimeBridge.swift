@@ -35,15 +35,18 @@ private final class FSInstanceBox: NSObject {
     let player: FSPlayer
     let callback: MMFSEventCallback?
     let userdata: UnsafeMutableRawPointer?
+    var wantsPlay: Bool
     private var tokens: [NSObjectProtocol] = []
     private var destroyed = false
 
     init(id: Int64,
          player: FSPlayer,
+         wantsPlay: Bool,
          callback: MMFSEventCallback?,
          userdata: UnsafeMutableRawPointer?) {
         self.id = id
         self.player = player
+        self.wantsPlay = wantsPlay
         self.callback = callback
         self.userdata = userdata
         super.init()
@@ -88,6 +91,11 @@ private final class FSInstanceBox: NSObject {
             let size = self.player.naturalSize
             if size.width > 0 && size.height > 0 {
                 self.emit(6, d1: Double(size.width), d2: Double(size.height))
+            }
+            // 若在 PREPARING 阶段调用了 mm_fs_play（热切引擎/起播意图变更），ijk 内核会忽略早到的 play()，
+            // 在 PREPARED 到达时必须立刻补调 play()，防止永久停在暂停态。
+            if self.wantsPlay && !self.player.isPlaying() {
+                self.player.play()
             }
         })
 
@@ -376,7 +384,7 @@ public func mm_fs_create_and_load(
         options.setPlayerOptionIntValue(0, forKey: "enable-accurate-seek")
         options.setPlayerOptionIntValue(1, forKey: "packet-buffering")
         options.setPlayerOptionIntValue(100, forKey: "first-high-water-mark-ms")
-        options.setPlayerOptionIntValue(1, forKey: "start-on-prepared")
+        options.setPlayerOptionIntValue(shouldAutoplay != 0 ? 1 : 0, forKey: "start-on-prepared")
         if startAtSeconds > 1 {
             options.setPlayerOptionIntValue(Int64(startAtSeconds * 1000.0), forKey: "seek-at-start")
         }
@@ -434,6 +442,7 @@ public func mm_fs_create_and_load(
         let box = FSInstanceBox(
             id: handleId,
             player: player,
+            wantsPlay: shouldAutoplay != 0,
             callback: callback,
             userdata: userdata
         )
@@ -456,8 +465,11 @@ public func mm_fs_attach_view(_ handleId: Int64, _ containerViewPtr: UnsafeMutab
 public func mm_fs_play(_ handleId: Int64) {
     guard let box = FSRuntimeRegistry.shared.box(for: handleId) else { return }
     runOnMainSync {
+        box.wantsPlay = true
         box.player.shouldAutoplay = true
-        box.player.play()
+        if box.player.isPreparedToPlay {
+            box.player.play()
+        }
     }
 }
 
@@ -465,6 +477,7 @@ public func mm_fs_play(_ handleId: Int64) {
 public func mm_fs_pause(_ handleId: Int64) {
     guard let box = FSRuntimeRegistry.shared.box(for: handleId) else { return }
     runOnMainSync {
+        box.wantsPlay = false
         box.player.shouldAutoplay = false
         box.player.pause()
     }

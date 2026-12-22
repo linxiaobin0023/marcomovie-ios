@@ -25,10 +25,14 @@ struct PlayerControlsOverlay: View {
     let timeline: PlaybackTimeline
     let rate: Float
     let engineName: String
+    var availableEngines: [PlayerEngineKind] = PlayerEngineSelection.availableKinds
+    var currentEngine: PlayerEngineKind = .avPlayer
+    var pendingEngine: PlayerEngineKind? = nil
     let onTogglePlay: () -> Void
     let onSeek: (Double) -> Void
     let onSetRate: (Float) -> Void
     let onSwitchEngine: () -> Void
+    var onSelectEngine: ((PlayerEngineKind) -> Void)? = nil
     let onClose: () -> Void
     // 安卓还原扩展（默认空，旧调用点兼容）
     var hasNext: Bool = false
@@ -390,8 +394,42 @@ struct PlayerControlsOverlay: View {
                                 }
                             }
                         }
+                        panelSection("播放引擎") {
+                            HStack(spacing: 8) {
+                                ForEach(availableEngines, id: \.self) { option in
+                                    let isSelected = (option == currentEngine)
+                                    let isPending = (option == pendingEngine)
+                                    Button {
+                                        if let onSelectEngine {
+                                            onSelectEngine(option)
+                                        } else if !isSelected {
+                                            onSwitchEngine()
+                                        }
+                                    } label: {
+                                        HStack(spacing: 5) {
+                                            if isPending {
+                                                ProgressView()
+                                                    .tint(.white)
+                                                    .scaleEffect(0.65)
+                                            }
+                                            Text(option.displayName)
+                                                .font(.system(size: 13, weight: .semibold))
+                                        }
+                                        .foregroundColor(isSelected ? .black : .white)
+                                        .frame(maxWidth: .infinity)
+                                        .frame(height: 34)
+                                        .background(
+                                            isSelected
+                                                ? Color.white
+                                                : (isPending ? Color.white.opacity(0.28) : Color.white.opacity(0.14))
+                                        )
+                                        .clipShape(Capsule())
+                                    }
+                                    .accessibilityLabel("切换播放引擎为 \(option.displayName)")
+                                }
+                            }
+                        }
                         panelSection("画面与播放") {
-                            panelRow("play.rectangle", "播放引擎", value: engineName) { onSwitchEngine() }
                             if (engineName.lowercased() == "mpv" || engineName.lowercased() == "fsplayer"),
                                let onToggleMPVHardwareDecode {
                                 let label = decodeModeLabel.isEmpty
