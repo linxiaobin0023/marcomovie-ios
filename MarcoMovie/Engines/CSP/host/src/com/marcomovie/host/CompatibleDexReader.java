@@ -113,6 +113,17 @@ final class CompatibleDexReader extends DexFileReader {
                 }
             }
         }
+        // 1b. 直接继承 java.lang.Enum 的类必须有 (String,int) 构造器链：
+        //     枚举常量子类 <init> 直调 Enum.<init>(String,int)，转译时
+        //     改写为调直接父类；父类先于子类定义，缺失则 NoSuchMethodError
+        //     且事后登记 neededDexCtors 无法补救已 define 的类。
+        if ("Ljava/lang/Enum;".equals(type.superClass)) {
+            Proto enumProto = new Proto(
+                    new String[] {"Ljava/lang/String;", "I"}, "V");
+            if (findInit(type, enumProto) == null) {
+                addForwardingInit(type, enumProto);
+            }
+        }
         // 2. R8 剥光所有构造器的类（0 个 <init>）：即使先于调用方加载，也自动沿 DEX
         //    父类链补齐对应纯转发构造器（至少补 ()V 或首个有构造器的 DEX 祖先签名），
         //    确保已定义类不会缺构造器导致 NoSuchMethodError/VerifyError。
@@ -130,6 +141,19 @@ final class CompatibleDexReader extends DexFileReader {
                     break;
                 }
                 if (!lookup.isDexClass(anc)) {
+                    // 父类链进入 host 类（如抽象枚举 merge.z0.h 的父类
+                    // java.lang.Enum，王二小 20261221 新 jar 实测）：R8 把
+                    // 中间枚举类的构造器整段剥光，子类 <init> 直调
+                    // Enum.<init>(String,int)。本类作为父类必然先于子类
+                    // 定义，等子类转译时登记 neededDexCtors 已太晚
+                    // （类已 define，无法补构造器），必须在此按 host
+                    // 父类的真实构造器签名预先补齐转发构造器。
+                    for (Proto p : hostInitProtos(anc)) {
+                        if (seenDesc.add(p.getDesc())) {
+                            addForwardingInit(type, p);
+                            registerChainForwarding(type.superClass, anc, p, lookup, neededDexCtors);
+                        }
+                    }
                     break;
                 }
                 List<Proto> ancProtos = lookup.declaredInitProtos(anc);
@@ -145,6 +169,59 @@ final class CompatibleDexReader extends DexFileReader {
                 anc = lookup.superClassOf(anc);
             }
         }
+    }
+
+    /**
+     * host 类（java.* / android shim）声明的构造器原型列表。
+     * 只取非 private 构造器（子类转发调用必须可达，如 Enum 的
+     * protected (String,int)）；类加载失败返回空表不抛错。
+     */
+    private static List<Proto> hostInitProtos(String classDesc) {
+        List<Proto> out = new ArrayList<Proto>();
+        if (classDesc == null || classDesc.length() < 3
+                || classDesc.charAt(0) != 'L'
+                || classDesc.charAt(classDesc.length() - 1) != ';') {
+            return out;
+        }
+        try {
+            String binary = classDesc.substring(1, classDesc.length() - 1)
+                    .replace('/', '.');
+            Class<?> clazz = Class.forName(binary, false,
+                    CompatibleDexReader.class.getClassLoader());
+            for (java.lang.reflect.Constructor<?> ctor
+                    : clazz.getDeclaredConstructors()) {
+                if (java.lang.reflect.Modifier.isPrivate(ctor.getModifiers())) {
+                    continue;
+                }
+                Class<?>[] params = ctor.getParameterTypes();
+                String[] paramDescs = new String[params.length];
+                for (int i = 0; i < params.length; i++) {
+                    paramDescs[i] = typeDescriptor(params[i]);
+                }
+                out.add(new Proto(paramDescs, "V"));
+            }
+        } catch (Throwable ignored) {
+            // host 类不可见时保持原行为（不补构造器）。
+        }
+        return out;
+    }
+
+    private static String typeDescriptor(Class<?> type) {
+        if (type.isArray()) {
+            return "[" + typeDescriptor(type.getComponentType());
+        }
+        if (!type.isPrimitive()) {
+            return "L" + type.getName().replace('.', '/') + ";";
+        }
+        if (type == boolean.class) return "Z";
+        if (type == byte.class) return "B";
+        if (type == char.class) return "C";
+        if (type == short.class) return "S";
+        if (type == int.class) return "I";
+        if (type == long.class) return "J";
+        if (type == float.class) return "F";
+        if (type == double.class) return "D";
+        return "V";
     }
 
     private static boolean hasAnyInit(DexClassNode type) {

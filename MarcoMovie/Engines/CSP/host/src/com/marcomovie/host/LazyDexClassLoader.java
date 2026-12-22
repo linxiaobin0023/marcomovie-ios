@@ -11,7 +11,9 @@ import com.googlecode.d2j.node.insn.ConstStmtNode;
 import com.googlecode.d2j.node.insn.DexStmtNode;
 import com.googlecode.d2j.reader.DexFileReader;
 
+import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.ClassVisitor;
+import org.objectweb.asm.MethodVisitor;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.tree.ClassNode;
 
@@ -165,6 +167,12 @@ final class LazyDexClassLoader extends ClassLoader implements Closeable {
                 return true;
             }
         };
+
+        // 跨类构造器需求必须跨进程持久化：类字节依赖登记上下文
+        // （如 e0.k 转译时登记 q0.d 需补 ()V 转发构造器，q0.d 若在
+        // 无登记的会话里单独转译并落盘，缓存字节缺该构造器，重启后
+        // 调用方缓存命中不再登记，实例化必 NoSuchMethodError）。
+        loadPersistedNeededCtors();
 
         // 优先加载已持久化的类名清单（<5ms），命中缓存类与缺失探测类（如 InitOrigin）均零 DEX 扫描。
         Set<String> loadedNames = loadPersistedClassNames();
@@ -344,16 +352,26 @@ final class LazyDexClassLoader extends ClassLoader implements Closeable {
             return defineClass(name, synth, 0, synth.length);
         }
 
-        // 2. 磁盘缓存（仅当没有新增未落盘的跨类构造器需求时直接复用）
+        // 2. 磁盘缓存：有跨类构造器需求时先校验缓存字节确实含全部
+        //    需求构造器（旧会话无登记上下文转译的缓存会缺失），
+        //    缺失或 define 失败都删缓存回退单类重转，不抛错掩盖真因。
         File cachedFile = cacheFileFor(internal);
-        boolean hasPendingExtraCtors = hasExtraCtors(internal);
-        if (!hasPendingExtraCtors && cachedFile.isFile() && cachedFile.length() > 0) {
+        if (cachedFile.isFile() && cachedFile.length() > 0) {
             try {
                 byte[] cachedBytes = Files.readAllBytes(cachedFile.toPath());
-                cacheHitCount++;
-                return defineClass(name, cachedBytes, 0, cachedBytes.length);
+                if (cachedBytesSatisfyNeededCtors(internal, cachedBytes)) {
+                    cacheHitCount++;
+                    return defineClass(name, cachedBytes, 0, cachedBytes.length);
+                }
+                deleteQuietly(cachedFile);
             } catch (IOException ignored) {
                 // 缓存读取失败则回退重新单类转换
+            } catch (LinkageError defineFailed) {
+                Class<?> already = findLoadedClass(name);
+                if (already != null) return already;
+                deleteQuietly(cachedFile);
+                System.err.println("W/LazyDexClassLoader: cached define failed, "
+                        + "reconvert " + name + ": " + defineFailed);
             }
         }
 
@@ -482,6 +500,12 @@ final class LazyDexClassLoader extends ClassLoader implements Closeable {
                 }
             }
         }
+        // 新登记的跨类构造器需求落盘，下一进程加载目标类时据此
+        // 校验/重转缓存，避免无上下文转译的毒化缓存跨重启复活。
+        if (totalCtorMapSize(neededDexCtors) > dexNeededBefore
+                || totalCtorMapSize(neededAsmCtors) > asmNeededBefore) {
+            persistNeededCtors();
+        }
         return bytes;
     }
 
@@ -526,6 +550,142 @@ final class LazyDexClassLoader extends ClassLoader implements Closeable {
             }
         }
         return false;
+    }
+
+    /** 缓存字节是否含本类全部已登记（本会话+持久化）需求构造器。 */
+    private boolean cachedBytesSatisfyNeededCtors(String internal, byte[] bytes) {
+        Set<String> wanted = new HashSet<String>();
+        Set<String> asmSet = neededAsmCtors.get(internal);
+        if (asmSet != null) {
+            synchronized (asmSet) {
+                wanted.addAll(asmSet);
+            }
+        }
+        Set<Proto> dexSet = neededDexCtors.get("L" + internal + ";");
+        if (dexSet != null) {
+            synchronized (dexSet) {
+                for (Proto p : dexSet) wanted.add(p.getDesc());
+            }
+        }
+        if (wanted.isEmpty()) return true;
+        final Set<String> declared = new HashSet<String>();
+        try {
+            new ClassReader(bytes).accept(new ClassVisitor(Opcodes.ASM9) {
+                @Override public MethodVisitor visitMethod(int access, String mName,
+                        String descriptor, String signature, String[] exceptions) {
+                    if ("<init>".equals(mName)) declared.add(descriptor);
+                    return null;
+                }
+            }, ClassReader.SKIP_CODE | ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
+        } catch (Throwable parseFailed) {
+            return false;
+        }
+        return declared.containsAll(wanted);
+    }
+
+    private File neededCtorsFile() {
+        return new File(cacheDir, "needed-ctors.txt");
+    }
+
+    /** 持久化全部跨类构造器需求（internal<TAB>desc 每行一条，整表原子重写）。 */
+    private void persistNeededCtors() {
+        Map<String, Set<String>> all = new HashMap<String, Set<String>>();
+        for (Map.Entry<String, Set<String>> e : neededAsmCtors.entrySet()) {
+            Set<String> set = all.get(e.getKey());
+            if (set == null) {
+                set = new HashSet<String>();
+                all.put(e.getKey(), set);
+            }
+            synchronized (e.getValue()) {
+                set.addAll(e.getValue());
+            }
+        }
+        for (Map.Entry<String, Set<Proto>> e : neededDexCtors.entrySet()) {
+            String internal = DexConvert.Hierarchy.dexDescToInternal(e.getKey());
+            if (internal == null) continue;
+            Set<String> set = all.get(internal);
+            if (set == null) {
+                set = new HashSet<String>();
+                all.put(internal, set);
+            }
+            synchronized (e.getValue()) {
+                for (Proto p : e.getValue()) set.add(p.getDesc());
+            }
+        }
+        if (all.isEmpty()) return;
+        List<String> lines = new ArrayList<String>();
+        for (Map.Entry<String, Set<String>> e : all.entrySet()) {
+            for (String desc : e.getValue()) {
+                lines.add(e.getKey() + "\t" + desc);
+            }
+        }
+        Collections.sort(lines);
+        StringBuilder sb = new StringBuilder();
+        for (String line : lines) sb.append(line).append('\n');
+        writeCacheAtomic(neededCtorsFile(),
+                sb.toString().getBytes(StandardCharsets.UTF_8));
+    }
+
+    private void loadPersistedNeededCtors() {
+        File file = neededCtorsFile();
+        if (!file.isFile() || file.length() == 0) return;
+        try {
+            String text = new String(Files.readAllBytes(file.toPath()),
+                    StandardCharsets.UTF_8);
+            int loaded = 0;
+            for (String line : text.split("\n")) {
+                int tab = line.indexOf('\t');
+                if (tab <= 0 || tab == line.length() - 1) continue;
+                String internal = line.substring(0, tab);
+                String desc = line.substring(tab + 1);
+                Proto proto = protoFromDesc(desc);
+                if (proto == null) continue;
+                Set<String> asmSet = getOrCreateAsmCtorSet(internal);
+                synchronized (asmSet) {
+                    asmSet.add(desc);
+                }
+                String classDesc = "L" + internal + ";";
+                Set<Proto> dexSet = neededDexCtors.get(classDesc);
+                if (dexSet == null) {
+                    Set<Proto> created = new HashSet<Proto>();
+                    Set<Proto> raced = neededDexCtors.putIfAbsent(classDesc, created);
+                    dexSet = raced != null ? raced : created;
+                }
+                synchronized (dexSet) {
+                    dexSet.add(proto);
+                }
+                loaded++;
+            }
+            if (loaded > 0) {
+                System.err.println("I/LazyDexClassLoader: loaded " + loaded
+                        + " persisted needed ctors jar=" + sourceFile.getName());
+            }
+        } catch (Exception ignored) {
+            // 需求表损坏时保持原行为（靠缓存版本升级兜底失效毒化条目）
+        }
+    }
+
+    /** 方法描述符 "(Ljava/lang/String;I)V" -> Proto；解析失败返回 null。 */
+    private static Proto protoFromDesc(String desc) {
+        if (desc == null || !desc.startsWith("(")) return null;
+        int close = desc.indexOf(')');
+        if (close < 0 || close == desc.length() - 1) return null;
+        List<String> params = new ArrayList<String>();
+        int i = 1;
+        while (i < close) {
+            int start = i;
+            while (i < close && desc.charAt(i) == '[') i++;
+            if (i >= close) return null;
+            if (desc.charAt(i) == 'L') {
+                int semi = desc.indexOf(';', i);
+                if (semi < 0 || semi >= close) return null;
+                i = semi + 1;
+            } else {
+                i++;
+            }
+            params.add(desc.substring(start, i));
+        }
+        return new Proto(params.toArray(new String[0]), desc.substring(close + 1));
     }
 
     private boolean hasExtraCtors(String internal) {

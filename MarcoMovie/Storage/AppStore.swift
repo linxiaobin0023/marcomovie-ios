@@ -684,6 +684,54 @@ final class AppStore: ObservableObject {
             CspCloudCookieBridge.sync(accounts: accountsCopy)
         }
     }
+
+    /// 播放弹窗扫码成功后保存凭据并等同步完成再重试：
+    /// 已有同类账号更新 secrets（不新增重复），否则新增；
+    /// 同步落盘 + JVM 队列入队后销毁缓存 Spider 实例，
+    /// 保证重试同进程读到新 Cookie（串行队列顺序：sync → destroy → invoke）。
+    @MainActor
+    func saveCloudSecretsAndSync(kind: CloudProviderKind,
+                                 secrets: [String: String]) async {
+        if let index = cloudAccounts.firstIndex(where: { $0.kind == kind }) {
+            cloudAccounts[index].secrets = secrets
+        } else {
+            cloudAccounts.append(CloudAccount(
+                kind: kind, name: kind.displayName, secrets: secrets))
+        }
+        scheduleSave(immediate: true)
+        // 等 store.json 真正落盘再返回：调用方据此关弹窗，
+        // 不能出现"弹窗关了、凭据还没持久化"。
+        await Task.detached(priority: .userInitiated) { [weak self] in
+            self?.flushPendingSaveSync()
+        }.value
+        let accountsCopy = cloudAccounts
+        await Task.detached(priority: .userInitiated) {
+            CspCloudCookieBridge.sync(accounts: accountsCopy)
+        }.value
+        if let csp = EngineRegistry.shared.existingEngine(for: .cspJar) as? CspEngine {
+            csp.invalidateSpiderHandles()
+        }
+        AppLogger.shared.log("STORE", "网盘扫码凭据已保存并同步: \(kind.displayName)")
+    }
+
+    /// 添加账号页扫码成功：新增账号（保留 append 语义，不覆盖已有同类），
+    /// 等落盘 + CSP 桥同步完成后才返回，调用方再关弹窗。
+    @MainActor
+    func addCloudAccountAndSync(_ account: CloudAccount) async {
+        cloudAccounts.append(account)
+        scheduleSave(immediate: true)
+        await Task.detached(priority: .userInitiated) { [weak self] in
+            self?.flushPendingSaveSync()
+        }.value
+        let accountsCopy = cloudAccounts
+        await Task.detached(priority: .userInitiated) {
+            CspCloudCookieBridge.sync(accounts: accountsCopy)
+        }.value
+        if let csp = EngineRegistry.shared.existingEngine(for: .cspJar) as? CspEngine {
+            csp.invalidateSpiderHandles()
+        }
+        AppLogger.shared.log("STORE", "添加网盘账号并同步: \(account.kind.displayName) \(account.name)")
+    }
 }
 
 // MARK: - 源配置指纹（缓存键 / 上下文戳）

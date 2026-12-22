@@ -97,6 +97,10 @@ struct PlayerView: View {
     var onEpisodeCommitted: ((PlayLine, PlayEpisode, PlayResult) -> Void)? = nil
     /// 首帧确认出画回调（供详情页记录本源偏好线路）。
     var onFirstFrameConfirmed: ((String) -> Void)? = nil
+    /// 当前源 id（缺网盘 Cookie 弹窗冷却键；无选集上下文时为空）。
+    var sourceId: String = ""
+
+    @EnvironmentObject private var store: AppStore
 
     @State private var title: String
     @State private var result: PlayResult
@@ -171,6 +175,34 @@ struct PlayerView: View {
     /// 全屏死线自动换线状态（最多顺延 2 条防断网死循环）。
     @State private var lineFailoverTried: Set<String> = []
     @State private var lineFailoverCount = 0
+    /// 播放缺网盘 Cookie 弹窗上下文（抽屉切集解析失败三重门命中）。
+    @State private var cloudLoginContext: CloudRetryContext? = nil
+    @State private var pendingCloudContext: CloudRetryContext? = nil
+    @State private var cloudQRContext: CloudRetryContext? = nil
+    @State private var wasPlayingBeforeCloudQR = false
+
+    private struct CloudRetryContext: Identifiable {
+        let id = UUID()
+        let prompt: CloudLoginDetector.Prompt
+        let line: PlayLine
+        let episode: PlayEpisode
+    }
+
+    /// 扫码弹窗：先保存 Cookie 并持久化+同步，视图自动退出弹窗后
+    /// 同集同线路重试（preservedTime 由 selectEpisode 同集逻辑保留）。
+    private func cloudQRLoginSheet(_ context: CloudRetryContext) -> CloudQRLoginView {
+        CloudQRLoginView(kind: context.prompt.provider, onSuccess: { secrets in
+            await store.saveCloudSecretsAndSync(
+                kind: context.prompt.provider, secrets: secrets)
+            CloudLoginDetector.recordSuccess(provider: context.prompt.provider)
+        }, onFinished: {
+            cloudQRContext = nil
+            selectEpisode(context.line, context.episode)
+        }, onCancel: {
+            CloudLoginDetector.recordDeclined(context.prompt)
+            if wasPlayingBeforeCloudQR { playCurrent() }
+        })
+    }
     /// mpv 硬解设置镜像（避免直接订阅 AppStore.shared 导致每 5 秒历史落盘触发播放页重绘）。
     @State private var mpvHardwareDecodeEnabled = AppStore.shared.settings.mpvHardwareDecode
 
@@ -198,7 +230,8 @@ struct PlayerView: View {
          initialDidAutoFallback: Bool = false,
          onEpisodeCommitted: ((PlayLine, PlayEpisode, PlayResult) -> Void)? = nil,
          onFirstFrameConfirmed: ((String) -> Void)? = nil,
-         onPreloadNextEpisode: ((PlayLine, PlayEpisode) -> Void)? = nil) {
+         onPreloadNextEpisode: ((PlayLine, PlayEpisode) -> Void)? = nil,
+         sourceId: String = "") {
         self.mediaTitle = mediaTitle ?? title
         self.resumePosition = resumePosition
         self.onProgress = onProgress
@@ -212,6 +245,7 @@ struct PlayerView: View {
         self.sharedAVEngine = sharedAVEngine
         self.initiallyPlaying = initiallyPlaying
         self.onPreloadNextEpisode = onPreloadNextEpisode
+        self.sourceId = sourceId
         self.reusingLoadedPlayback = reusingLoadedPlayback
         self.returnsToInline = returnsToInline
         self.onEpisodeCommitted = onEpisodeCommitted
@@ -431,6 +465,19 @@ struct PlayerView: View {
                                 .background(.white, in: Capsule())
                         }
                         .buttonStyle(MMPressStyle())
+                        if let context = currentCloudContext() {
+                            Button {
+                                presentCloudQR(context)
+                            } label: {
+                                Text("扫码登录\(context.prompt.provider.displayName)")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .frame(height: 46)
+                                    .padding(.horizontal, 24)
+                                    .mmPlayerGlass(radius: 23)
+                            }
+                            .buttonStyle(MMPressStyle())
+                        }
                         Button {
                             timeoutMessage = nil
                             switchEngine(to: otherKind)
@@ -717,6 +764,28 @@ struct PlayerView: View {
         .sheet(isPresented: $showDanmakuSearch, onDismiss: flushQueuedImporter) { danmakuSearchSheet }
         .sheet(isPresented: $showSubtitleSearch, onDismiss: flushQueuedImporter) { subtitleSearchSheet }
         .sheet(isPresented: $showCast) { castSheet }
+        .alert("需要网盘登录", isPresented: Binding(
+            get: { cloudLoginContext != nil },
+            set: { if !$0 { cloudLoginContext = nil } })) {
+            if let context = cloudLoginContext {
+                Button("扫码登录\(context.prompt.provider.displayName)") {
+                    cloudLoginContext = nil
+                    CloudLoginDetector.markShown(context.prompt)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                        presentCloudQR(context)
+                    }
+                }
+                Button("暂不", role: .cancel) {
+                    CloudLoginDetector.recordDeclined(context.prompt)
+                    cloudLoginContext = nil
+                }
+            }
+        } message: {
+            Text(cloudAlertMessage)
+        }
+        .sheet(item: $cloudQRContext) { context in
+            cloudQRLoginSheet(context)
+        }
     }
 
     // MARK: - 引擎调度
@@ -1321,6 +1390,68 @@ struct PlayerView: View {
         }
     }
 
+    private var cloudAlertMessage: String {
+        guard let context = cloudLoginContext else { return "" }
+        let provider = context.prompt.provider.displayName
+        let head = context.prompt.isExpired
+            ? "\(provider)登录已失效，重新扫码后自动重试播放。"
+            : "这条线路需要\(provider)登录，扫码存 Cookie 后自动重试播放。"
+        let raw = context.prompt.message
+        return raw.isEmpty ? head : "\(raw)\n\(head)"
+    }
+
+    /// 引擎加载失败错误卡的扫码上下文（provider 可推断且无账号才挂按钮）。
+    private func currentCloudContext() -> CloudRetryContext? {
+        guard lines.indices.contains(currentLineIndex) else { return nil }
+        let line = lines[currentLineIndex]
+        guard let episode = line.episodes.first(where: { $0.title == currentEpisodeTitle }),
+              let provider = CloudLoginDetector.engineErrorProvider(
+                lineName: line.name, episode: episode,
+                proxyURL: result.url, accounts: store.cloudAccounts)
+        else { return nil }
+        return CloudRetryContext(
+            prompt: CloudLoginDetector.Prompt(
+                provider: provider, message: "",
+                sourceId: sourceId, isExpired: false),
+            line: line, episode: episode)
+    }
+
+    /// 呈现扫码 sheet：先暂停在播（同机操作必然打断），取消后恢复。
+    private func presentCloudQR(_ context: CloudRetryContext) {
+        wasPlayingBeforeCloudQR = isPlaying
+        pauseCurrent()
+        closeEpisodes()
+        cloudQRContext = context
+    }
+
+    /// 缺 Cookie 时先换到不依赖该网盘的线路（同集），能播不弹窗。
+    private func tryCloudLineFailover(context: CloudRetryContext) -> Bool {
+        guard lineFailoverCount < LineFailoverPolicy.maxAutoSwitches else { return false }
+        var tried = lineFailoverTried
+        tried.insert(context.line.name)
+        for line in lines where !tried.contains(line.name) {
+            guard let candidate = line.episodes.first(
+                where: { $0.title == context.episode.title }) else { continue }
+            let lineProvider = CloudLoginDetector.inferProvider(
+                message: nil, urlHint: candidate.urlHint,
+                lineName: line.name, flag: candidate.flag, proxyURL: nil)
+            if let lineProvider,
+               lineProvider == context.prompt.provider
+                || !store.cloudAccounts.contains(where: { $0.kind == lineProvider }) {
+                continue
+            }
+            lineFailoverTried = tried
+            lineFailoverCount += 1
+            pendingCloudContext = context
+            AppLogger.shared.log(
+                "PLAYER",
+                "缺Cookie先换线 \(context.line.name) -> \(line.name) \(candidate.title)")
+            selectEpisode(line, candidate, isAutoLineFailover: true)
+            return true
+        }
+        return false
+    }
+
     /// 全屏死线自动顺延换线：双引擎均失败且未出画时自动跳到下一条含目标集的线路（最多 2 次）。
     @discardableResult
     private func tryAutoLineFailover() -> Bool {
@@ -1407,6 +1538,7 @@ struct PlayerView: View {
                 playCurrent()
                 // 加载已提交才通知详情页写 fullscreenSync/历史：
                 // 解析阶段提前写会在连点/退出丢弃本集时污染小窗同步。
+                pendingCloudContext = nil
                 onEpisodeCommitted?(line, episode, newResult)
                 scheduleFallbackWatchdog()
                 loadSourceDanmakuDeferred()
@@ -1419,9 +1551,29 @@ struct PlayerView: View {
                 AppLogger.shared.log("PLAYER", "抽屉切换 \(line.name) \(episode.title) startAt=\(Int(startAt))s")
             } catch {
                 if generation == selectGeneration, isViewVisible {
+                    // 缺网盘 Cookie：先换非该网盘线路，能播不弹窗；
+                    // 换线耗尽/无可换才弹窗扫码（替代原 toast）。
+                    if let prompt = CloudLoginDetector.prompt(
+                        error: error, lineName: line.name, episode: episode,
+                        sourceId: sourceId, accounts: store.cloudAccounts) {
+                        let context = CloudRetryContext(
+                            prompt: prompt, line: line, episode: episode)
+                        if tryCloudLineFailover(context: context) { return }
+                        closeEpisodes()
+                        cloudLoginContext = context
+                        CloudLoginDetector.markShown(prompt)
+                        return
+                    }
                     if isAutoLineFailover {
                         currentLineIndex = lines.firstIndex(where: { $0.id == line.id }) ?? currentLineIndex
                         if tryAutoLineFailover() { return }
+                        if let pending = pendingCloudContext {
+                            pendingCloudContext = nil
+                            closeEpisodes()
+                            cloudLoginContext = pending
+                            CloudLoginDetector.markShown(pending.prompt)
+                            return
+                        }
                     }
                     showToast("解析失败：\(error.localizedDescription)")
                 }

@@ -238,6 +238,7 @@ public final class SpiderHost {
                 HostContext context = new HostContext(spiderWorkDir,
                         assets.isDirectory() ? assets : null, loader);
                 applyCloudCookiesToPrefsDir(new File(spiderWorkDir, "shared_prefs"));
+                applyIosPanThreadProxyMode(new File(spiderWorkDir, "shared_prefs"));
                 HostApplication application = new HostApplication(context);
                 initPlugin(loader, jarKey, application);
                 Class.forName(className, true, loader);
@@ -663,6 +664,32 @@ public final class SpiderHost {
                     com.github.catvod.utils.Path.write(f, value);
                 }
             }
+        }
+    }
+
+    /**
+     * iOS 平台适配：王二小系 jar 的网盘多线程代理默认走 Go 守护进程
+     * （下载 Android 二进制/.so 后本地起服务，见 GoProxyManager），iOS 上
+     * 无法执行，play 会直接报「Go 多线程未在启动阶段初始化完成」。
+     * 该 jar 自带纯 Java 实现（merge/j 本地 ServerSocket + /chunk 分片代理），
+     * 由 SharedPreferences 键 pan.thread_proxy_mode=java|go 切换
+     * （NewWexFnw_preferences，merge/e0/l.b() 每次 play 现读）。
+     * 宿主在建源前强制写 java：功能等价（多连接 Range 分片），不降级；
+     * jar 内配置页若被用户改回 go，下次建源仍会被纠正，因为 go 在 iOS 必失败。
+     */
+    private static void applyIosPanThreadProxyMode(File prefsDir) {
+        try {
+            FileSharedPreferences wexPrefs =
+                    FileSharedPreferences.forName(prefsDir, "NewWexFnw_preferences");
+            String current = wexPrefs.getString("pan.thread_proxy_mode", "");
+            if (!"java".equalsIgnoreCase(current)) {
+                wexPrefs.edit().putString("pan.thread_proxy_mode", "java").commit();
+                System.err.println("I/SpiderHost: pan.thread_proxy_mode "
+                        + (current == null || current.isEmpty() ? "(default go)" : current)
+                        + " -> java (iOS 无 Go 守护进程，走 jar 内纯 Java 多线程代理)");
+            }
+        } catch (Throwable t) {
+            System.err.println("W/SpiderHost: applyIosPanThreadProxyMode failed: " + t);
         }
     }
 

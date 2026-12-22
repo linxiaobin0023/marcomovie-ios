@@ -187,7 +187,19 @@ final class JSEngine: SourceEngine {
                 .first { $0.hasPrefix("http://") || $0.hasPrefix("https://") }
         }
         guard let urlString, !urlString.isEmpty else {
-            throw EngineError.emptyResult("JS 源「\(config.name)」play 没有返回播放地址")
+            // 缺网盘 cookie 时 spider 常返回 {url:"", msg:"请先登录…"}，透传 msg 供弹窗扫码判定。
+            let message = SubscriptionParser.stringValue(dict["msg"])
+                ?? SubscriptionParser.stringValue(dict["message"]) ?? ""
+            let signal = CloudLoginDetector.classify(message: message)
+            if signal == .loginRequired || signal == .credentialExpired {
+                throw EngineError.cloudLoginRequired(
+                    provider: CloudLoginDetector.inferProvider(
+                        message: message, urlHint: episode.urlHint,
+                        lineName: nil, flag: episode.flag, proxyURL: nil),
+                    message: message)
+            }
+            throw EngineError.emptyResult(
+                message.isEmpty ? "JS 源「\(config.name)」play 没有返回播放地址" : message)
         }
         var headers = config.headers
         if let headerDict = dict["header"] as? [String: Any] {

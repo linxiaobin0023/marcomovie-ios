@@ -80,8 +80,14 @@ import java.util.zip.ZipEntry;
  */
 public final class DexConvert {
 
-    /** 按需单类落盘缓存版本；改写规则升级时递增自动失效旧 .class 缓存。 */
-    static final String LAZY_CACHE_VERSION = "v9-lazy2";
+    /**
+     * 按需单类落盘缓存版本；改写规则升级时递增自动失效旧 .class 缓存。
+     * v11-lazy4: 跨类构造器需求持久化（needed-ctors.txt）+ 缓存命中
+     * 校验。旧缓存条目可能已毒化（无登记上下文转译、缺转发构造器，
+     * 王二小 merge.q0.d 实测重启 NoSuchMethodError），必须整体失效；
+     * 新机制保证重转后需求落盘、重启命中校验不再复发。
+     */
+    static final String LAZY_CACHE_VERSION = "v11-lazy4";
 
     private DexConvert() { }
 

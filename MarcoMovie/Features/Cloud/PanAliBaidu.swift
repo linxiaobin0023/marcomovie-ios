@@ -12,26 +12,42 @@ enum AliyunPan {
     private static let apiBase = "https://api.aliyundrive.com"
 
     static func startQRLogin() async throws -> QRLoginSession {
+        // 参数与安卓版 startAliQr 对齐（_csrf_token / hsbegin 等缺一可能被风控）。
+        let jar = QRLoginCookieJar()
+        let millis = Int64(Date().timeIntervalSince1970 * 1000)
         let url = "https://passport.aliyundrive.com/newlogin/qrcode/generate.do"
-            + "?appName=aliyundrive&fromSite=52&appEntrance=web&isMobile=false"
-            + "&lang=zh_CN&returnUrl=&bizParams=&_bx-v=2.2.3"
-        let resp = try await CloudHTTP.request(url, headers: ["Referer": "https://www.aliyundrive.com/"])
+            + "?appName=aliyun_drive&fromSite=52&appEntrance=web&_csrf_token="
+            + "&isMobile=false&lang=zh_CN&returnUrl=&bizParams=&_bx-v=2.2.3"
+            + "&hsbegin=\(millis)"
+        let resp = try await CloudHTTP.request(
+            url, headers: ["Referer": "https://www.aliyundrive.com/"],
+            forQRLogin: true, cookieJar: jar)
         guard let content = resp.json?.dict("content")?.dict("data"),
               let codeContent = content.str("codeContent"),
               let t = content.int64("t"), let ck = content.str("ck") else {
             throw CloudError.message("阿里云盘二维码生成失败")
         }
-        return QRLoginSession(qrContent: codeContent, qrImageURL: nil,
-                              context: ["t": String(t), "ck": ck])
+        var session = QRLoginSession(qrContent: codeContent, qrImageURL: nil,
+                                     context: ["t": String(t), "ck": ck])
+        session.cookieJar = jar
+        return session
     }
 
     /// 轮询一次。confirmed 时 secrets 含 refreshToken。
     static func pollQRLogin(session: QRLoginSession) async throws -> (QRLoginState, [String: String]?) {
+        // form 字段与安卓版 pollAli 对齐（旧实现只有 t/ck）。
         let resp = try await CloudHTTP.request(
-            "https://passport.aliyundrive.com/newlogin/qrcode/query.do?appName=aliyundrive&fromSite=52",
+            "https://passport.aliyundrive.com/newlogin/qrcode/query.do?appName=aliyun_drive&fromSite=52&_bx-v=2.2.3",
             method: "POST",
             headers: ["Referer": "https://www.aliyundrive.com/"],
-            formBody: ["t": session.context["t"] ?? "", "ck": session.context["ck"] ?? ""])
+            formBody: ["ck": session.context["ck"] ?? "",
+                       "t": session.context["t"] ?? "",
+                       "appName": "aliyun_drive",
+                       "appEntrance": "web",
+                       "fromSite": "52",
+                       "isMobile": "false",
+                       "lang": "zh_CN"],
+            forQRLogin: true, cookieJar: session.cookieJar)
         guard let data = resp.json?.dict("content")?.dict("data") else {
             throw CloudError.message("扫码状态查询失败")
         }
@@ -40,13 +56,16 @@ enum AliyunPan {
             return (.waiting, nil)
         case "SCANED":
             return (.scanned, nil)
-        case "EXPIRED", "CANCELED":
+        case "EXPIRED":
             return (.expired, nil)
+        case "CANCELED":
+            return (.cancelled, nil)
         case "CONFIRMED":
             guard let bizExt = data.str("bizExt"),
                   let decoded = Data(base64Encoded: bizExt),
                   let json = (try? JSONSerialization.jsonObject(with: decoded)) as? [String: Any],
-                  let refresh = json.dict("pds_login_result")?.str("refreshToken") else {
+                  let refresh = json.dict("pds_login_result")?.str("refreshToken"),
+                  !refresh.isEmpty else {
                 throw CloudError.message("扫码确认后未拿到 refresh_token，可改用手动粘贴")
             }
             return (.confirmed, ["refreshToken": refresh])
@@ -165,50 +184,113 @@ enum AliyunPan {
 // 计算 sign 后 /api/download?type=dlink。
 
 enum BaiduPan {
+    private static let qrHeaders = ["Referer": "https://pan.baidu.com/"]
+
     static func startQRLogin() async throws -> QRLoginSession {
-        let resp = try await CloudHTTP.request(
-            "https://passport.baidu.com/v2/api/getqrcode?lp=pc",
-            headers: ["Referer": "https://pan.baidu.com/"])
-        guard let json = resp.json, let sign = json.str("sign"),
-              let imgurl = json.str("imgurl") else {
+        // 参数与安卓版 startBaiduQr 对齐：gid=UUID、callback=tangram_guid_…、
+        // 二维码内容本地拼 wappass wp 链接渲染（不用服务端图片 URL）。
+        let jar = QRLoginCookieJar()
+        let millis = Int64(Date().timeIntervalSince1970 * 1000)
+        let gid = UUID().uuidString.uppercased()
+        let url = "https://passport.baidu.com/v2/api/getqrcode?lp=pc&qrloginfrom=pc"
+            + "&gid=\(gid)&callback=tangram_guid_\(millis)&apiver=v3&tt=\(millis)"
+            + "&tpl=netdisk&logPage=traceId:pc_loginv5_\(millis),logPage:loginv5&_=\(millis)"
+        let resp = try await CloudHTTP.request(url, headers: qrHeaders,
+                                               forQRLogin: true, cookieJar: jar)
+        guard let json = resp.json, let sign = json.str("sign"), !sign.isEmpty else {
             throw CloudError.message("百度网盘二维码生成失败")
         }
-        let imageURL = imgurl.hasPrefix("http") ? imgurl : "https://" + imgurl
-        return QRLoginSession(qrContent: imageURL, qrImageURL: imageURL,
-                              context: ["sign": sign])
+        let time = json.int64("time") ?? millis / 1000
+        let qr = "https://wappass.baidu.com/wp/?qrlogin&t=\(time)&error=0"
+            + "&sign=\(CloudHTTP.percentEncode(sign))&cmd=login&lp=pc&adapter=3&qrloginfrom=pc"
+        var session = QRLoginSession(qrContent: qr, qrImageURL: nil,
+                                     context: ["sign": sign, "gid": gid])
+        session.cookieJar = jar
+        return session
     }
 
     static func pollQRLogin(session: QRLoginSession) async throws -> (QRLoginState, [String: String]?) {
+        // 已拿到 bduss ticket 时直接重试交换（安卓 cachedTicket）。
+        if let ticket = session.cookieJar.cachedTicket, !ticket.isEmpty {
+            return (.confirmed, try await exchange(bduss: ticket, session: session))
+        }
         let sign = session.context["sign"] ?? ""
-        let resp = try await CloudHTTP.request(
-            "https://passport.baidu.com/channel/unicast?channel_id=\(sign)&tpl=netdisk&gid=&callback=",
-            headers: ["Referer": "https://pan.baidu.com/"])
-        // 响应形如 {"channel_id":"...","errno":0,"v":"{\"status\":0,...}"}
+        let gid = session.context["gid"] ?? ""
+        let millis = Int64(Date().timeIntervalSince1970 * 1000)
+        // unicast 长轮询参数与安卓对齐，超时 38s（旧实现 15s 截断长轮询，
+        // 且 errno/status 映射全错：errno=1 才是等待、status=2 是过期）。
+        let url = "https://passport.baidu.com/channel/unicast"
+            + "?channel_id=\(CloudHTTP.percentEncode(sign))"
+            + "&gid=\(CloudHTTP.percentEncode(gid))"
+            + "&tpl=netdisk&_sdkFrom=1&callback=tangram_guid_\(millis)"
+            + "&apiver=v3&tt=\(millis)&_=\(millis)"
+        let resp = try await CloudHTTP.request(url, headers: qrHeaders,
+                                               forQRLogin: true,
+                                               cookieJar: session.cookieJar,
+                                               timeout: 38)
         guard let json = resp.json else { return (.waiting, nil) }
-        if json.int("errno") != 0 { return (.expired, nil) }
-        guard let vText = json.str("v"),
-              let vData = vText.data(using: .utf8),
-              let v = (try? JSONSerialization.jsonObject(with: vData)) as? [String: Any] else {
+        // errno=1：等待扫码（长轮询超时返回）；errno=0：channel_v 有状态。
+        if json.int("errno") == 1 { return (.waiting, nil) }
+        guard json.int("errno") == 0 else { return (.waiting, nil) }
+        let channelText = json.str("channel_v") ?? json.str("v") ?? ""
+        guard let channelData = channelText.data(using: .utf8),
+              let channel = (try? JSONSerialization.jsonObject(with: channelData))
+                as? [String: Any] else {
             return (.waiting, nil)
         }
-        switch v.int("status") ?? -1 {
+        switch channel.int("status") ?? -1 {
         case 0:
             return (.waiting, nil)
         case 1:
             return (.scanned, nil)
         case 2:
-            guard let bduss = v.str("bduss") else { throw CloudError.message("扫码确认后未拿到 BDUSS") }
-            let login = try await CloudHTTP.request(
-                "https://passport.baidu.com/v3/login/main/qrbdusslogin?bduss=\(CloudHTTP.percentEncode(bduss))",
-                headers: ["Referer": "https://pan.baidu.com/"])
-            var cookie = login.cookieHeader
-            if !cookie.contains("BDUSS=") {
-                cookie = CloudHTTP.mergeCookies(old: cookie, new: "BDUSS=\(bduss)")
-            }
-            return (.confirmed, ["cookie": cookie])
-        default:
             return (.expired, nil)
+        default:
+            // status=3 等确认态：v 字段即 bduss ticket。
+            guard let bduss = channel.str("v"), !bduss.isEmpty else {
+                return (.waiting, nil)
+            }
+            session.cookieJar.cachedTicket = bduss
+            return (.confirmed, try await exchange(bduss: bduss, session: session))
         }
+    }
+
+    /// bduss 换完整 Cookie 并校验（安卓顺序）：qrbdusslogin 收
+    /// BDUSS/STOKEN/PTOKEN → pan 首页补 Cookie → membership 校验 uk。
+    private static func exchange(bduss: String,
+                                 session: QRLoginSession) async throws -> [String: String] {
+        let jar = session.cookieJar
+        let millis = Int64(Date().timeIntervalSince1970 * 1000)
+        let login = try await CloudHTTP.request(
+            "https://passport.baidu.com/v3/login/main/qrbdusslogin?v=\(millis)"
+                + "&bduss=\(CloudHTTP.percentEncode(bduss))"
+                + "&u=\(CloudHTTP.percentEncode("https://pan.baidu.com/disk/home"))"
+                + "&loginVersion=v4&qrcode=1&tpl=netdisk&apiver=v3&tt=\(millis)",
+            headers: qrHeaders, forQRLogin: true, cookieJar: jar)
+        if let sessionJSON = login.json?.dict("data")?.dict("session") {
+            if let value = sessionJSON.str("bduss") { jar.put(name: "BDUSS", value: value) }
+            if let value = sessionJSON.str("stoken") { jar.put(name: "STOKEN", value: value) }
+            if let value = sessionJSON.str("ptoken") { jar.put(name: "PTOKEN", value: value) }
+        }
+        if jar.value(for: "BDUSS") == nil {
+            jar.put(name: "BDUSS", value: bduss)
+        }
+        // pan 首页补齐 BAIDUID 等 Cookie（失败不阻断，后面 membership 校验兜底）。
+        _ = try? await CloudHTTP.request(
+            "https://pan.baidu.com/disk/home", headers: qrHeaders,
+            forQRLogin: true, cookieJar: jar)
+        let info = try await CloudHTTP.request(
+            "https://pan.baidu.com/rest/2.0/membership/user/info"
+                + "?method=query&clienttype=0&app_id=250528&web=1",
+            headers: qrHeaders, forQRLogin: true, cookieJar: jar)
+        let errno = info.json?.int("errno") ?? -1
+        let uk = info.json?.int64("uk")
+            ?? info.json?.dict("user_info")?.int64("uk") ?? 0
+        guard errno == 0, uk > 0, let bdussValue = jar.value(for: "BDUSS"),
+              bdussValue.count >= 16 else {
+            throw CloudError.message("百度账号状态校验未通过（errno=\(errno)），正在重试…")
+        }
+        return ["cookie": jar.cookieHeader]
     }
 
     private static func cookie(account: CloudAccount) throws -> String {

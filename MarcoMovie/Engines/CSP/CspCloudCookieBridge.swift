@@ -23,6 +23,10 @@ enum CspCloudCookieBridge {
                 if let cookie = trimmedNonEmpty(account.secrets["cookie"]), out["quark"] == nil {
                     out["quark"] = cookie
                 }
+            case .uc:
+                if let cookie = trimmedNonEmpty(account.secrets["cookie"]), out["uc"] == nil {
+                    out["uc"] = cookie
+                }
             case .pan115:
                 if let cookie = trimmedNonEmpty(account.secrets["cookie"]), out["pan115"] == nil {
                     out["pan115"] = cookie

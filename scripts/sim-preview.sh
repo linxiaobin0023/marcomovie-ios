@@ -89,6 +89,18 @@ for d in Vendor/Python.xcframework Vendor/OpenJDK/OpenJDK.xcframework build/host
   [ -e "$d" ] || echo "警告: 缺 $d（对应引擎可能降级；先跑 bash scripts/mac-build.sh 补齐）"
 done
 
+# host.jar 新鲜度：rsync 同步排除 build/，Mac 上旧 host.jar 不会被
+# 覆盖，Java 侧修复预览会装到旧包（2026-12-22 王二小修复实测）。
+# host 源码或构建脚本比 host.jar 新（或 host.jar 缺失）时自动重打。
+HOST_SRC_DIR="MarcoMovie/Engines/CSP/host/src"
+if [ ! -s build/host.jar ] \
+   || [ -n "$(find "$HOST_SRC_DIR" scripts/build-host-jar.sh -newer build/host.jar -print -quit 2>/dev/null)" ]; then
+  echo "== host.jar 缺失或落后于 host 源码，重打 =="
+  bash scripts/build-host-jar.sh || { echo "host.jar 重打失败，预览中止（避免装旧 Java 包）"; exit 1; }
+else
+  echo "host.jar 新鲜（不落后于 host 源码）"
+fi
+
 command -v xcodegen >/dev/null 2>&1 || { echo "缺 xcodegen（~/bin）"; exit 1; }
 xcodegen generate || exit 1
 

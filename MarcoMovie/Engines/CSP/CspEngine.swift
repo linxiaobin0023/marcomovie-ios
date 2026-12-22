@@ -138,6 +138,22 @@ final class CspEngine: SourceEngine {
         }
     }
 
+    /// 网盘 Cookie 更新后销毁全部缓存 Spider 实例：部分 spider 在
+    /// init 时读一次 cookie 存静态字段，同进程重试仍用旧/空 cookie。
+    /// 销毁经 CspWorker 串行队列排在 syncCloudCookies 之后，
+    /// 下次 invoke 重建实例必读到新凭据。
+    func invalidateSpiderHandles() {
+        let stale: [String] = lock.withLock {
+            let all = handles.values.map(\.handle)
+            handles.removeAll()
+            return all
+        }
+        guard runtime.isStarted else { return }
+        for handle in stale {
+            CspWorker.enqueue { [runtime] in runtime.destroySpider(handle: handle) }
+        }
+    }
+
     func resolvePage(_ page: PlaySniffNeeded) async throws -> PlayResult {
         var result = try await WebViewEngine.sniff(url: page.url, headers: page.headers)
         if result.danmakuURL == nil { result.danmakuURL = page.danmakuURL }
@@ -377,19 +393,21 @@ final class CspEngine: SourceEngine {
             throw EngineError.network(
                 "该源为 AiNew 类高危形态，已预检隔离跳过（\(config.api)）")
         }
-        if CspCrashGuard.isBlacklisted(api: config.api) {
-            throw EngineError.network("该源上次导致 JVM 崩溃，已隔离跳过（\(config.api)）")
+        if CspCrashGuard.isQuarantined(api: config.api) {
+            throw EngineError.cspQuarantined(api: config.api, name: config.name)
         }
         let handle = try await spiderHandle(config: config)
         let argsData = try JSONSerialization.data(withJSONObject: args)
         let argsJSON = String(decoding: argsData, as: UTF8.self)
         do {
             // Codex aef0369 合并：JNI 串行队列+超时唤醒，避免 Zero 卡死拖住调用方。
-            return try await CspWorker.run(timeout: 90, stage: "「\(config.name)」\(method)") { [runtime] in
-                CspCrashGuard.begin(api: config.api, name: config.name, method: method)
-                defer { CspCrashGuard.end() }
+            let result = try await CspWorker.run(timeout: 90, stage: "「\(config.name)」\(method)") { [runtime] in
+                let marker = CspCrashGuard.begin(api: config.api, name: config.name, method: method)
+                defer { CspCrashGuard.end(marker) }
                 return try runtime.invokeSpider(handle: handle, method: method, argsJSON: argsJSON)
             }
+            CspCrashGuard.recordSuccess(api: config.api)
+            return result
         } catch let timeout as CspWorker.Timeout {
             // 超时实例回收：排队等当前 JNI 结束后销毁，下次调用重建。
             lock.withLock { handles[config.id] = nil }
@@ -422,21 +440,32 @@ final class CspEngine: SourceEngine {
         let className = Self.spiderClassName(api: api)
         let ext = config.ext
         // 统一经 CspWorker.run 异步派发到 64MB 大栈线程，严禁在 Swift 协作线程池同步阻塞 semaphore.wait。
+        // 尝试顺序：剥 Guard 名 -> NoSuchMethodError 时同名自愈重试一次
+        // （失败已释放 loader，新 loader 加载持久化构造器需求后重转
+        // 缺失类即可恢复）-> 原 Guard 名。全失败时抛首次剥离的真实
+        // 错误，不让回退原名的 ClassNotFound 掩盖真因。
+        func attempt(_ targetClass: String) async throws -> String {
+            let handle = try await CspWorker.run(timeout: 60, stage: "「\(config.name)」createSpider") { [runtime] in
+                let marker = CspCrashGuard.begin(api: config.api, name: config.name, method: "createSpider")
+                defer { CspCrashGuard.end(marker) }
+                return try runtime.createSpider(convertedJar: jarURL, className: targetClass, ext: ext)
+            }
+            CspCrashGuard.recordSuccess(api: config.api)
+            return handle
+        }
         let handle: String
         do {
-            handle = try await CspWorker.run(timeout: 60, stage: "「\(config.name)」createSpider") { [runtime] in
-                CspCrashGuard.begin(api: config.api, name: config.name, method: "createSpider")
-                defer { CspCrashGuard.end() }
-                return try runtime.createSpider(convertedJar: jarURL, className: className, ext: ext)
+            handle = try await attempt(className)
+        } catch let firstError {
+            var recovered: String?
+            if "\(firstError)".contains("NoSuchMethodError") {
+                recovered = try? await attempt(className)
             }
-        } catch {
-            guard api != config.api else { throw error }
-            let originalClass = Self.spiderClassName(api: config.api)
-            handle = try await CspWorker.run(timeout: 60, stage: "「\(config.name)」createSpider") { [runtime] in
-                CspCrashGuard.begin(api: config.api, name: config.name, method: "createSpider")
-                defer { CspCrashGuard.end() }
-                return try runtime.createSpider(convertedJar: jarURL, className: originalClass, ext: ext)
+            if recovered == nil, api != config.api {
+                recovered = try? await attempt(Self.spiderClassName(api: config.api))
             }
+            guard let recovered else { throw firstError }
+            handle = recovered
         }
         var evicted: [String] = []
         lock.withLock {

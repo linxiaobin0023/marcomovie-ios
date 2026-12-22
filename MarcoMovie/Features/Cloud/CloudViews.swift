@@ -1,4 +1,5 @@
 import CoreImage.CIFilterBuiltins
+import Photos
 import SwiftUI
 
 // MARK: - 网盘与媒体库首页（D4：黑白灰 + 玻璃，20pt 边距）
@@ -14,10 +15,16 @@ struct CloudHomeView: View {
                     emptyState
                 } else {
                     ForEach(store.cloudAccounts) { account in
-                        NavigationLink {
-                            CloudBrowseView(account: account, parentId: nil, title: account.name)
-                        } label: {
-                            accountRow(account)
+                        Group {
+                            if account.kind.supportsBrowse {
+                                NavigationLink {
+                                    CloudBrowseView(account: account, parentId: nil, title: account.name)
+                                } label: {
+                                    accountRow(account)
+                                }
+                            } else {
+                                accountRow(account)
+                            }
                         }
                         .buttonStyle(MMPressStyle())
                         .contextMenu {
@@ -63,7 +70,7 @@ struct CloudHomeView: View {
             Text("把你的片库接进来")
                 .font(MMDesign.Typography.title)
                 .foregroundColor(MMDesign.textPrimary)
-            Text("支持 Emby / Jellyfin / AList 媒体库，以及阿里云盘、百度网盘、夸克、115 扫码登录。凭据只加密保存在本机。")
+            Text("支持 Emby / Jellyfin / AList 媒体库，以及阿里云盘、百度网盘、夸克、UC、115 扫码登录（UC 仅存 Cookie 供源站复用）。凭据只加密保存在本机。")
                 .font(MMDesign.Typography.body)
                 .foregroundColor(MMDesign.textSecondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -87,15 +94,19 @@ struct CloudHomeView: View {
                     .lineLimit(1)
                 Text(account.kind.isMediaServer
                      ? "\(account.kind.displayName) · \(account.serverURL)"
-                     : account.kind.displayName)
+                     : (account.kind.supportsBrowse
+                        ? account.kind.displayName
+                        : "\(account.kind.displayName) · 仅供源站复用 Cookie"))
                     .font(MMDesign.Typography.caption)
                     .foregroundColor(MMDesign.textSecondary)
                     .lineLimit(1)
             }
             Spacer()
-            Image(systemName: "chevron.right")
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundColor(MMDesign.textTertiary)
+            if account.kind.supportsBrowse {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(MMDesign.textTertiary)
+            }
         }
         .padding(16)
         .mmCard()
@@ -107,7 +118,11 @@ struct CloudHomeView: View {
 struct CloudAddAccountView: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.dismiss) private var dismiss
-    @State private var kind: CloudProviderKind = .emby
+    @State private var kind: CloudProviderKind
+
+    init(initialKind: CloudProviderKind = .emby) {
+        _kind = State(initialValue: initialKind)
+    }
     @State private var name = ""
     @State private var serverURL = ""
     @State private var username = ""
@@ -153,13 +168,14 @@ struct CloudAddAccountView: View {
                 }
             }) {
                 CloudQRLoginView(kind: kind) { secrets in
+                    // 先新增账号并等落盘+同步，扫码视图随后自动退出弹窗，
+                    // sheet onDismiss 再关添加页。
                     let account = CloudAccount(
                         kind: kind,
                         name: name.isEmpty ? kind.displayName : name,
                         secrets: secrets)
-                    store.addCloudAccount(account)
+                    await store.addCloudAccountAndSync(account)
                     dismissAfterQR = true
-                    showQR = false
                 }
             }
         }
@@ -317,24 +333,101 @@ struct CloudAddAccountView: View {
 
 struct CloudQRLoginView: View {
     let kind: CloudProviderKind
-    let onSuccess: ([String: String]) -> Void
+    /// 扫码确认后回调：调用方在此保存凭据并持久化（await 完成），
+    /// 返回后本视图才自动退出弹窗（安卓时序：先保存，成功才 dismiss）。
+    let onSuccess: ([String: String]) async -> Void
+    /// 用户取消/下滑关闭（未扫码成功）时回调，播放弹窗据此记冷却。
+    /// 保存完成且弹窗已退出后回调，播放场景据此自动重试同集同线路。
+    var onFinished: (() -> Void)? = nil
+    var onCancel: (() -> Void)? = nil
+    /// 非 sheet 直达入口的退出动作（成功/取消均走此回调，
+    /// 如截图模式根视图切回首页）。nil 时用系统 dismiss 关闭 sheet；
+    /// 直达页不在 sheet 里，dismiss 是空操作，必须传此回调
+    /// 才能真正退出二维码页。
+    var onExit: (() -> Void)? = nil
+    /// 截图验证用：直接呈现过期态（遮罩 + 点击刷新），不发网络请求。
+    var initialExpiredForScreenshot = false
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     @State private var session: QRLoginSession?
     @State private var state: QRLoginState = .waiting
     @State private var errorText: String?
-    @State private var polling = false
     @State private var pollTask: Task<Void, Never>?
     @State private var qrImageFailed = false
+    @State private var finished = false
+    @State private var saving = false
+    /// 保存完成、成功态短暂展示中，随后自动退出。
+    @State private var succeeded = false
+    /// 代次号（安卓 attemptSeq）：刷新/关闭后旧会话结果一律丢弃。
+    @State private var generation = 0
+    @State private var actionFeedback: String?
+    @State private var manualCredential = ""
+
+    private var isRefreshable: Bool {
+        !succeeded && (state == .expired || state == .cancelled
+                       || errorText != nil || qrImageFailed)
+    }
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 24) {
                 Spacer()
-                qrImage
-                    .frame(width: 240, height: 240)
+                // 二维码区整体可点击：过期/失败时点击自动生成新码并重启轮询，
+                // 未过期点击也可手动刷新；保存中禁用。
+                Button {
+                    restartLogin()
+                } label: {
+                    ZStack {
+                        qrImage
+                            .frame(width: 240, height: 240)
+                            .clipShape(RoundedRectangle(cornerRadius: 16))
+                        if isRefreshable && !saving {
+                            RoundedRectangle(cornerRadius: 16)
+                                .fill(Color.black.opacity(0.55))
+                                .frame(width: 240, height: 240)
+                            VStack(spacing: 10) {
+                                Image(systemName: "arrow.clockwise.circle.fill")
+                                    .font(.system(size: 44, weight: .medium))
+                                    .foregroundColor(.white)
+                                Text(state == .cancelled ? "已取消，点击刷新"
+                                     : "二维码已过期，点击刷新")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundColor(.white)
+                            }
+                        }
+                        if saving {
+                            RoundedRectangle(cornerRadius: 16)
+                                .fill(Color.black.opacity(0.45))
+                                .frame(width: 240, height: 240)
+                            VStack(spacing: 10) {
+                                ProgressView().tint(.white)
+                                Text("登录成功，正在保存…")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundColor(.white)
+                            }
+                        }
+                        if succeeded {
+                            RoundedRectangle(cornerRadius: 16)
+                                .fill(Color.black.opacity(0.45))
+                                .frame(width: 240, height: 240)
+                            VStack(spacing: 10) {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .font(.system(size: 44, weight: .medium))
+                                    .foregroundColor(.white)
+                                Text("登录成功")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundColor(.white)
+                            }
+                        }
+                    }
                     .padding(20)
                     .mmCard(radius: 30)
+                    .contentShape(RoundedRectangle(cornerRadius: 30))
+                }
+                .buttonStyle(.plain)
+                .disabled(saving || succeeded)
+                .accessibilityLabel(isRefreshable ? "二维码已过期，点击刷新" : "二维码，点击刷新")
                 Text(statusText)
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundColor(MMDesign.textPrimary)
@@ -345,7 +438,49 @@ struct CloudQRLoginView: View {
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, MMDesign.Space.page)
                 }
-                if state == .expired || state == .cancelled || errorText != nil || qrImageFailed {
+                if session != nil && !succeeded {
+                    // 同机扫码配套：二维码在本机屏幕上没法用本机网盘 App 扫，
+                    // 存相册后去网盘 App 相册扫码，或复制登录链接。
+                    HStack(spacing: 12) {
+                        Button {
+                            Task { await saveQRToAlbum() }
+                        } label: {
+                            Label("保存到相册", systemImage: "square.and.arrow.down")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundColor(MMDesign.textPrimary)
+                                .padding(.horizontal, 18).frame(height: 44)
+                                .mmGlass(radius: 22)
+                        }
+                        .buttonStyle(MMPressStyle())
+                        .disabled(isRefreshable || saving)
+                        .opacity(isRefreshable || saving ? 0.4 : 1)
+                        if let content = session?.qrContent, content.hasPrefix("http") {
+                            Button {
+                                UIPasteboard.general.string = content
+                                actionFeedback = "登录链接已复制"
+                            } label: {
+                                Label("复制登录链接", systemImage: "link")
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundColor(MMDesign.textPrimary)
+                                    .padding(.horizontal, 18).frame(height: 44)
+                                    .mmGlass(radius: 22)
+                            }
+                            .buttonStyle(MMPressStyle())
+                            .disabled(isRefreshable || saving)
+                            .opacity(isRefreshable || saving ? 0.4 : 1)
+                        }
+                    }
+                    if let actionFeedback {
+                        Text(actionFeedback)
+                            .font(MMDesign.Typography.caption)
+                            .foregroundColor(MMDesign.textSecondary)
+                    }
+                    Text("本机扫码：保存到相册后，打开\(kind.displayName) App 用相册扫码确认。")
+                        .font(MMDesign.Typography.caption)
+                        .foregroundColor(MMDesign.textTertiary)
+                        .multilineTextAlignment(.center)
+                }
+                if isRefreshable {
                     Button("刷新二维码") {
                         restartLogin()
                     }
@@ -355,6 +490,36 @@ struct CloudQRLoginView: View {
                     .frame(height: 48)
                     .background(MMDesign.ink)
                     .clipShape(Capsule())
+                    // 二维码生成失败时手动粘贴入口必须可见，
+                    // 播放弹窗场景没有添加账号页可退回去填。
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("或手动粘贴凭据")
+                            .font(MMDesign.Typography.caption)
+                            .foregroundColor(MMDesign.textSecondary)
+                        TextField(kind.manualCredentialHint, text: $manualCredential)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .font(.system(size: 15))
+                            .foregroundColor(MMDesign.textPrimary)
+                            .padding(.horizontal, 16)
+                            .frame(height: 52)
+                            .mmCard(radius: 18)
+                        let manualDisabled = manualCredential
+                            .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        Button {
+                            submitManualCredential()
+                        } label: {
+                            Text("用手动凭据登录")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundColor(MMDesign.textPrimary)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 48)
+                                .mmGlass(radius: 24)
+                                .opacity(manualDisabled ? 0.4 : 1)
+                        }
+                        .buttonStyle(MMPressStyle())
+                        .disabled(manualDisabled || saving)
+                    }
                 }
                 Spacer()
             }
@@ -363,31 +528,71 @@ struct CloudQRLoginView: View {
             .mmNavigationBar()
             .mmPageBackground()
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") {
-                        polling = false
-                        pollTask?.cancel()
-                        pollTask = nil
-                        dismiss()
+                // 保存中/已成功后不再显示取消：成功后只等自动退出。
+                if QRLoginSuccessExit.showsCancel(saving: saving,
+                                                  succeeded: succeeded) {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("取消") {
+                            generation += 1
+                            pollTask?.cancel()
+                            pollTask = nil
+                            if !finished {
+                                finished = true
+                                onCancel?()
+                            }
+                            if let onExit {
+                                onExit()
+                            } else {
+                                dismiss()
+                            }
+                        }
                     }
                 }
             }
-            .onAppear { restartLogin() }
+            .onAppear {
+                if initialExpiredForScreenshot {
+                    session = QRLoginSession(qrContent: "expired-demo-qr",
+                                             qrImageURL: nil, context: [:])
+                    state = .expired
+                } else {
+                    restartLogin()
+                }
+            }
             .onDisappear {
-                polling = false
+                generation += 1
                 pollTask?.cancel()
                 pollTask = nil
+                if !finished {
+                    finished = true
+                    onCancel?()
+                }
             }
+            .onChange(of: scenePhase) { phase in
+                // 回前台立即轮询一次（安卓 80ms），用户在网盘 App 确认后
+                // 切回来不用等下一个 3s 周期。
+                guard phase == .active, let session, !saving, !succeeded, !finished,
+                      state == .waiting || state == .scanned else { return }
+                let gen = generation
+                pollTask?.cancel()
+                pollTask = Task {
+                    await poll(session, generation: gen,
+                               initialDelay: QRLoginPolling.foregroundDelay)
+                }
+            }
+            .interactiveDismissDisabled(saving || succeeded)
         }
     }
 
     private var statusText: String {
+        if succeeded { return "登录成功" }
+        if saving { return "登录成功，正在保存…" }
+        if session == nil && errorText == nil { return "正在获取最新二维码…" }
         switch state {
         case .waiting: return "用\(kind.displayName) App 扫码"
         case .scanned: return "已扫码，请在手机上确认"
         case .confirmed: return "登录成功"
-        case .expired: return "二维码已过期"
-        case .cancelled: return "已取消登录"
+        case .expired: return "二维码已过期，点击二维码刷新"
+        case .cancelled: return "已取消登录，点击二维码重新扫码"
         }
     }
 
@@ -441,58 +646,173 @@ struct CloudQRLoginView: View {
         return UIImage(cgImage: cg)
     }
 
-    private func restartLogin() {
-        polling = false
-        pollTask?.cancel()
-        pollTask = Task { await start() }
+    /// 保存二维码图片到相册（百度为图片 URL 先下载，其余本地生成）。
+    private func saveQRToAlbum() async {
+        guard let session else { return }
+        let image: UIImage?
+        if let imageURL = session.qrImageURL, let url = URL(string: imageURL),
+           let (data, _) = try? await URLSession.shared.data(from: url) {
+            image = UIImage(data: data)
+        } else {
+            image = Self.makeQRCode(session.qrContent)
+        }
+        guard let image else {
+            actionFeedback = "二维码图片生成失败"
+            return
+        }
+        let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+        guard status == .authorized || status == .limited else {
+            actionFeedback = "没有相册权限，可改用复制登录链接"
+            return
+        }
+        do {
+            try await PHPhotoLibrary.shared().performChanges {
+                PHAssetChangeRequest.creationRequestForAsset(from: image)
+            }
+            actionFeedback = "已保存到相册，去\(kind.displayName) App 相册扫码"
+        } catch {
+            actionFeedback = "保存失败：\(error.localizedDescription)"
+        }
     }
 
-    private func start() async {
+    /// 点击二维码/刷新按钮：作废旧会话，立即生成新码并重启轮询。
+    private func restartLogin() {
+        guard !saving, !succeeded, !finished else { return }
+        generation += 1
+        let gen = generation
+        pollTask?.cancel()
         errorText = nil
+        actionFeedback = nil
         qrImageFailed = false
         state = .waiting
         session = nil
+        pollTask = Task { await start(generation: gen) }
+    }
+
+    private func start(generation gen: Int) async {
         do {
             let newSession = try await CloudService.startQRLogin(kind: kind)
-            guard !Task.isCancelled else { return }
+            guard gen == generation, !Task.isCancelled, !finished else { return }
             session = newSession
-            await poll(newSession)
+            await poll(newSession, generation: gen,
+                       initialDelay: QRLoginPolling.firstDelay)
         } catch {
-            guard !Task.isCancelled else { return }
-            errorText = error.localizedDescription
+            guard gen == generation, !Task.isCancelled, !finished else { return }
+            state = .expired
+            errorText = CloudHTTP.chineseMessage(for: error)
         }
     }
 
-    private func poll(_ session: QRLoginSession) async {
-        polling = true
-        // 最长轮询约 5 分钟。
-        for _ in 0..<150 {
-            guard polling, !Task.isCancelled else { return }
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
-            guard polling, !Task.isCancelled else { return }
+    private func submitManualCredential() {
+        let value = manualCredential.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty, !finished, !saving, !succeeded else { return }
+        generation += 1
+        let gen = generation
+        pollTask?.cancel()
+        pollTask = nil
+        Task {
+            await completeSuccess(
+                secrets: kind == .aliyun ? ["refreshToken": value]
+                                         : ["cookie": value],
+                generation: gen)
+        }
+    }
+
+    /// 成功统一时序（所有入口一致）：先保存 Cookie 并持久化+同步
+    /// （await onSuccess），成功态短暂展示约 0.8s，再自动退出——
+    /// sheet 入口 dismiss 关弹窗，直达页走调用方自定义退出切回首页；
+    /// 退出后 onFinished 供播放场景重试同集同线路。
+    private func completeSuccess(secrets: [String: String],
+                                 generation gen: Int) async {
+        state = .confirmed
+        saving = true
+        errorText = nil
+        await onSuccess(secrets)
+        guard gen == generation else { return }
+        saving = false
+        succeeded = true
+        finished = true
+        try? await Task.sleep(nanoseconds: UInt64(
+            QRLoginSuccessExit.successDisplayDelay * 1_000_000_000))
+        guard gen == generation else { return }
+        switch QRLoginSuccessExit.decide(hasCustomExit: onExit != nil) {
+        case .customExit:
+            onExit?()
+        case .dismissSheet:
+            dismiss()
+        }
+        onFinished?()
+    }
+
+    /// 轮询状态机（安卓节奏：首轮 1.5s、后续 3s、本地 5 分钟过期）：
+    /// confirmed 且凭据非空 → 保存持久化（await onSuccess）→ 自动退出弹窗；
+    /// expired/cancelled/连续失败 → 过期遮罩，点击二维码刷新；
+    /// 交换 Cookie 失败不吞错：保留 cachedTicket 下一轮重试并提示。
+    private func poll(_ session: QRLoginSession, generation gen: Int,
+                      initialDelay: TimeInterval) async {
+        var delay = initialDelay
+        var consecutiveErrors = 0
+        while gen == generation, !finished, !saving {
+            if session.isLocallyExpired() {
+                state = .expired
+                errorText = nil
+                return
+            }
             do {
-                let (newState, secrets) = try await CloudService.pollQRLogin(kind: kind, session: session)
-                guard polling, !Task.isCancelled else { return }
-                state = newState
-                switch newState {
-                case .confirmed:
-                    polling = false
-                    if let secrets { onSuccess(secrets) }
+                try await Task.sleep(
+                    nanoseconds: UInt64(delay * 1_000_000_000))
+            } catch {
+                return
+            }
+            delay = QRLoginPolling.interval
+            guard gen == generation, !finished, !saving else { return }
+            if session.isLocallyExpired() {
+                state = .expired
+                errorText = nil
+                return
+            }
+            do {
+                let (newState, secrets) = try await CloudService.pollQRLogin(
+                    kind: kind, session: session)
+                guard gen == generation, !finished else { return }
+                consecutiveErrors = 0
+                switch QRLoginDecision.decide(state: newState, secrets: secrets) {
+                case .keepPolling:
+                    state = newState
+                    errorText = nil
+                case .expiredRefreshable:
+                    state = newState
+                    errorText = nil
                     return
-                case .expired, .cancelled:
-                    polling = false
+                case .failRefreshable:
+                    state = .expired
+                    errorText = "登录确认后未拿到凭据，点击二维码重新扫码"
                     return
-                case .waiting, .scanned:
-                    continue
+                case .saveAndDismiss:
+                    guard let secrets else { return }
+                    // 先保存 Cookie 并持久化 + 同步 CSP 桥，成功态短暂
+                    // 展示后自动退出，调用方随后自动重试播放。
+                    await completeSuccess(secrets: secrets, generation: gen)
+                    return
                 }
             } catch {
-                // 单次轮询失败不中断（百度 unicast 是长轮询，超时常见）。
-                continue
+                guard gen == generation, !finished, !Task.isCancelled else { return }
+                consecutiveErrors += 1
+                if session.cookieJar.cachedTicket != nil {
+                    // 已扫码确认、正在换 Cookie：明确提示，不装作等待扫码。
+                    state = .scanned
+                }
+                if consecutiveErrors >= QRLoginPolling.maxConsecutiveErrors {
+                    state = .expired
+                    errorText = CloudHTTP.chineseMessage(for: error)
+                        + " 点击二维码刷新重试。"
+                    return
+                }
+                if consecutiveErrors >= 2 {
+                    errorText = CloudHTTP.chineseMessage(for: error)
+                }
             }
         }
-        guard polling, !Task.isCancelled else { return }
-        polling = false
-        state = .expired
     }
 }
 

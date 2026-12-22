@@ -5,6 +5,9 @@ import Foundation
 /// 显式管理并加密落盘。
 enum CloudHTTP {
     static let desktopUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+    /// 扫码登录 UA 与安卓版一致（Windows Chrome 126），
+    /// 各家 CAS 端点按桌面浏览器形态下发/校验。
+    static let qrDesktopUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 
     private static let session: URLSession = {
         let config = URLSessionConfiguration.ephemeral
@@ -15,6 +18,63 @@ enum CloudHTTP {
         return URLSession(configuration: config)
     }()
 
+    /// 扫码登录专用会话：TLS 上限压到 1.2。
+    /// 实测（2026-12-22 Mac 模拟器 + Clash TUN）：iOS 默认 TLS1.3
+    /// 后量子 ClientHello 经 TUN 隧道到 uop.quark.cn 时握手被断
+    /// （read_server_hello 阶段 server closed，13s 后 TLS 错误/超时），
+    /// 同机 curl 与 macOS URLSession 均正常，UC 端点同栈可通。
+    /// 五家扫码端点均支持 TLS1.2，压上限后 ClientHello 变小，
+    /// 避开隧道分片/嗅探问题；超时缩到 15s 配合上层重试。
+    private static let qrSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 15
+        config.httpMaximumConnectionsPerHost = 4
+        config.httpShouldSetCookies = false
+        config.httpCookieAcceptPolicy = .never
+        config.tlsMaximumSupportedProtocolVersion = .TLSv12
+        return URLSession(configuration: config)
+    }()
+
+    /// 网络层瞬时失败（可有限重试）：超时/TLS 中断/连接丢失/DNS。
+    static func isTransientNetworkError(_ error: Error) -> Bool {
+        guard let urlError = error as? URLError else { return false }
+        switch urlError.code {
+        case .timedOut, .secureConnectionFailed, .networkConnectionLost,
+             .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed,
+             .notConnectedToInternet, .internationalRoamingOff,
+             .callIsActive, .dataNotAllowed:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// 错误中文化：不把英文 URLError 原文甩给用户，给可操作提示。
+    static func chineseMessage(for error: Error) -> String {
+        if let cloudError = error as? CloudError {
+            return cloudError.localizedDescription
+        }
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .timedOut:
+                return "网络超时，二维码没生成出来。检查网络/代理后点「刷新二维码」，或在下方手动粘贴 Cookie。"
+            case .secureConnectionFailed, .serverCertificateUntrusted,
+                 .serverCertificateHasBadDate, .serverCertificateHasUnknownRoot,
+                 .serverCertificateNotYetValid, .clientCertificateRejected,
+                 .clientCertificateRequired:
+                return "安全连接失败（TLS），多为代理/TUN 出口拦截。可换网络或把该网盘域名设为直连后刷新，或在下方手动粘贴 Cookie。"
+            case .notConnectedToInternet, .networkConnectionLost,
+                 .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed:
+                return "网络连不上，二维码没生成出来。检查网络/代理后点「刷新二维码」，或在下方手动粘贴 Cookie。"
+            case .cancelled:
+                return "已取消"
+            default:
+                return "二维码生成失败（网络错误 \(urlError.code.rawValue)），点「刷新二维码」重试，或在下方手动粘贴 Cookie。"
+            }
+        }
+        return "二维码生成失败：\(error.localizedDescription)"
+    }
+
     struct Response {
         var data: Data
         var status: Int
@@ -22,7 +82,17 @@ enum CloudHTTP {
         var setCookies: [String]
 
         var json: [String: Any]? {
-            (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            if let dict = (try? JSONSerialization.jsonObject(with: data))
+                as? [String: Any] {
+                return dict
+            }
+            // JSONP 兜底（百度 getqrcode/unicast 带 callback=tangram_guid_…，
+            // 响应形如 tangram_guid_123({...})，安卓 parseJsonpOrJson 同理）。
+            let text = self.text
+            guard let start = text.firstIndex(of: "{"),
+                  let end = text.lastIndex(of: "}"), start < end else { return nil }
+            let inner = Data(text[start...end].utf8)
+            return (try? JSONSerialization.jsonObject(with: inner)) as? [String: Any]
         }
         var text: String { String(data: data, encoding: .utf8) ?? "" }
         /// Set-Cookie 合并成 Cookie 头形态（只取 name=value）。
@@ -39,14 +109,24 @@ enum CloudHTTP {
                         headers: [String: String] = [:],
                         jsonBody: [String: Any]? = nil,
                         formBody: [String: String]? = nil,
-                        rawBody: Data? = nil) async throws -> Response {
+                        rawBody: Data? = nil,
+                        forQRLogin: Bool = false,
+                        cookieJar: QRLoginCookieJar? = nil,
+                        timeout: TimeInterval? = nil) async throws -> Response {
         guard let url = URL(string: urlString) else {
             throw CloudError.message("地址无效：\(urlString)")
         }
         var req = URLRequest(url: url)
         req.httpMethod = method
-        req.setValue(desktopUA, forHTTPHeaderField: "User-Agent")
+        if let timeout { req.timeoutInterval = timeout }
+        req.setValue(forQRLogin ? qrDesktopUA : desktopUA, forHTTPHeaderField: "User-Agent")
         for (key, value) in headers { req.setValue(value, forHTTPHeaderField: key) }
+        // 扫码会话 Cookie 罐：回送已收集 Cookie（显式 Cookie 头优先合并）。
+        if let cookieJar, !cookieJar.cookieHeader.isEmpty {
+            let merged = mergeCookies(old: cookieJar.cookieHeader,
+                                      new: headers["Cookie"] ?? "")
+            req.setValue(merged, forHTTPHeaderField: "Cookie")
+        }
         if let jsonBody {
             req.httpBody = try JSONSerialization.data(withJSONObject: jsonBody)
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -58,7 +138,7 @@ enum CloudHTTP {
         } else if let rawBody {
             req.httpBody = rawBody
         }
-        let (data, urlResponse) = try await session.data(for: req)
+        let (data, urlResponse) = try await (forQRLogin ? qrSession : session).data(for: req)
         let http = urlResponse as? HTTPURLResponse
         var headerDict: [String: String] = [:]
         http?.allHeaderFields.forEach { key, value in
@@ -69,8 +149,10 @@ enum CloudHTTP {
         if let raw = headerDict["set-cookie"] {
             cookies = splitSetCookie(raw)
         }
-        return Response(data: data, status: http?.statusCode ?? 0,
-                        headers: headerDict, setCookies: cookies)
+        let response = Response(data: data, status: http?.statusCode ?? 0,
+                                headers: headerDict, setCookies: cookies)
+        cookieJar?.absorb(cookieHeader: response.cookieHeader)
+        return response
     }
 
     static func percentEncode(_ value: String) -> String {

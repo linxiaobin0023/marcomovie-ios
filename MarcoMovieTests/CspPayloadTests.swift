@@ -70,6 +70,6 @@ final class CspPayloadTests: XCTestCase {
                        "com.github.catvod.spider.AiPan1MeGuard")
         XCTAssertEqual(CspEngine.spiderClassName(api: "csp_AiQwMkvGuard"),
                        "com.github.catvod.spider.AiQwMkvGuard")
-        XCTAssertTrue(DexConversionPipeline.converterVersion.contains("v8"))
+        XCTAssertTrue(DexConversionPipeline.converterVersion.contains("v10"))
     }
 }

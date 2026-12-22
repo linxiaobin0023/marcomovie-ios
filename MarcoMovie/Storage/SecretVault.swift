@@ -117,7 +117,21 @@ enum SecretVault {
         }
         do {
             let box = try AES.GCM.SealedBox(combined: combined)
-            let data = try AES.GCM.open(box, using: try key())
+            // 双钥并存时两把都试：Keychain 与 vault.key 可能各有一把
+            // （单测宿主/签名环境差异会生成 Keychain 钥，影子覆盖文件钥，
+            // 2026-12-22 实测夸克 Cookie 因此解密失败被判未配置）。
+            // 任一解开即成功；绝不覆盖任一存储，避免另一把钥的密文永久丢失。
+            var data: Data?
+            var lastError: Error?
+            for candidate in try keyCandidates() {
+                do {
+                    data = try AES.GCM.open(box, using: candidate)
+                    break
+                } catch {
+                    lastError = error
+                }
+            }
+            guard let data else { throw lastError ?? VaultError.keyUnavailable("无可用密钥") }
             // UTF-8 解码失败回落原密文（不覆盖凭据）；成功则双向填缓存。
             guard let plain = String(data: data, encoding: .utf8) else { return stored }
             if !plain.isEmpty {
@@ -147,25 +161,52 @@ enum SecretVault {
     /// 旧钥，同样永久丢凭据。现：瞬时错误抛错，绝不生成/覆盖。
     private static let keyLock = NSLock()
 
+    /// 解密候选钥：文件钥优先（历史密文多由它加密），Keychain 钥其次，
+    /// 两把不同则都返回。无任何钥时走生成路径。
+    private static func keyCandidates() throws -> [SymmetricKey] {
+        keyLock.lock()
+        defer { keyLock.unlock() }
+        var out: [SymmetricKey] = []
+        var seen = Set<Data>()
+        if let data = fileLoad(), data.count == 32, seen.insert(data).inserted {
+            out.append(SymmetricKey(data: data))
+        }
+        let (keychainData, _) = keychainLoad()
+        if let keychainData, keychainData.count == 32, seen.insert(keychainData).inserted {
+            out.append(SymmetricKey(data: keychainData))
+        }
+        if out.count > 1 {
+            AppLogger.shared.log("VAULT", "检测到 Keychain 与 vault.key 双钥并存，解密双钥都试")
+        }
+        if !out.isEmpty { return out }
+        return [try generateKeyLocked()]
+    }
+
     private static func key() throws -> SymmetricKey {
         keyLock.lock()
         defer { keyLock.unlock() }
         if let cachedKey { return cachedKey }
 
+        // 加密主钥以文件钥为准（与历史密文一致），无文件钥才用 Keychain。
+        if let data = fileLoad(), data.count == 32 {
+            let resolved = SymmetricKey(data: data)
+            cachedKey = resolved
+            return resolved
+        }
         let (keychainData, status) = keychainLoad()
         if let keychainData, keychainData.count == 32 {
             let resolved = SymmetricKey(data: keychainData)
             cachedKey = resolved
             return resolved
         }
-        if let data = fileLoad(), data.count == 32 {
-            let resolved = SymmetricKey(data: data)
-            cachedKey = resolved
-            if status == errSecItemNotFound {
-                keychainStore(data)
-            }
-            return resolved
-        }
+        let generated = try generateKeyLocked(status: status)
+        cachedKey = generated
+        return generated
+    }
+
+    /// 调用方须持 keyLock。仅在明确无条目/无权限时生成，瞬时错误抛错不覆盖。
+    private static func generateKeyLocked(status: OSStatus? = nil) throws -> SymmetricKey {
+        let status = status ?? keychainLoad().1
         // 仅在明确无条目（errSecItemNotFound）或当前环境无 Keychain 权限（无签名测试/LiveContainer
         // 常见 errSecMissingEntitlement / errSecUnimplemented）时允许新生成密钥并落盘 vault.key (0600)；
         // 锁屏等瞬时错误（errSecInteractionNotAllowed 等）依然严格抛错，绝不覆盖旧密钥。

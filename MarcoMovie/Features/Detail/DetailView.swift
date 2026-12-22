@@ -83,6 +83,41 @@ struct DetailView: View {
     @State private var inlinePrebufferedNextForEpisodeId: String? = nil
     /// 小窗切换中展示的明确文案（同集换线路也能即时反馈，不受 episode.id 相同影响）。
     @State private var switchingLabel: String? = nil
+    /// 播放缺网盘 Cookie 弹窗上下文（解析失败三重门命中后挂 alert 扫码按钮）。
+    @State private var cloudLoginContext: CloudRetryContext? = nil
+    /// 自动换线期间暂存的缺 Cookie 上下文：换线能播不弹窗，换线也失败才弹。
+    @State private var pendingCloudContext: CloudRetryContext? = nil
+    /// 扫码 sheet 呈现上下文（item 驱动，成功后重试同集同线路）。
+    @State private var cloudQRContext: CloudRetryContext? = nil
+    /// CSP 临时隔离待解除重试的集（弹窗给「解除隔离并重试」，
+    /// 不要只剩「好」把用户堵死在隔离里）。
+    @State private var quarantinedRetry: (episode: PlayEpisode, lineName: String, api: String)? = nil
+    /// 详情加载因 CSP 隔离失败时的 api（重试钮先解除隔离）。
+    @State private var detailQuarantinedApi: String? = nil
+
+    private struct CloudRetryContext: Identifiable {
+        let id = UUID()
+        let prompt: CloudLoginDetector.Prompt
+        let episode: PlayEpisode
+        let lineName: String
+    }
+
+    /// 扫码弹窗（独立函数避免 body 表达式类型检查超时）：
+    /// 先保存 Cookie 并持久化+同步，视图自动退出弹窗后重试同集同线路。
+    private func cloudQRLoginSheet(_ context: CloudRetryContext) -> CloudQRLoginView {
+        CloudQRLoginView(kind: context.prompt.provider, onSuccess: { secrets in
+            await store.saveCloudSecretsAndSync(
+                kind: context.prompt.provider, secrets: secrets)
+            CloudLoginDetector.recordSuccess(provider: context.prompt.provider)
+        }, onFinished: {
+            cloudQRContext = nil
+            preloadedResults[preloadKey(context.episode, lineName: context.lineName)] = nil
+            beginPlay(context.episode, lineName: context.lineName)
+        }, onCancel: {
+            CloudLoginDetector.recordDeclined(context.prompt)
+            resumeInlinePlayback()
+        })
+    }
 
     private struct InlinePlayback: Identifiable {
         /// 全屏返回同步剧集时沿用同一 id，小窗视图不重建（重建会
@@ -174,7 +209,12 @@ struct DetailView: View {
                         EmptyStateView(title: "详情加载失败",
                                        message: detailLoadError,
                                        systemImage: "wifi.exclamationmark",
-                                       actionTitle: "重试") {
+                                       actionTitle: detailQuarantinedApi == nil
+                                           ? "重试" : "解除隔离并重试") {
+                            if let api = detailQuarantinedApi {
+                                CspCrashGuard.clearQuarantine(api: api)
+                                detailQuarantinedApi = nil
+                            }
                             Task { await retryDetailAndAutoPlay(autoplay: false) }
                         }
                         .frame(minHeight: 220)
@@ -229,6 +269,28 @@ struct DetailView: View {
         .animation(.easeOut(duration: 0.1), value: isLoading)
         .preferredColorScheme(.dark)
         .alert("出错了", isPresented: errorBinding) {
+            if let retry = quarantinedRetry {
+                Button("解除隔离并重试") {
+                    errorMessage = nil
+                    failedEpisode = nil
+                    quarantinedRetry = nil
+                    CspCrashGuard.clearQuarantine(api: retry.api)
+                    beginPlay(retry.episode, lineName: retry.lineName)
+                }
+            }
+            if let context = cloudLoginContext {
+                Button("扫码登录\(context.prompt.provider.displayName)") {
+                    errorMessage = nil
+                    failedEpisode = nil
+                    cloudLoginContext = nil
+                    CloudLoginDetector.markShown(context.prompt)
+                    // alert 收起后再 present sheet，避免同帧双呈现被吞。
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                        playerSession.pauseAll()
+                        cloudQRContext = context
+                    }
+                }
+            }
             if let failed = failedEpisode, let fallback = fallbackEpisode(for: failed) {
                 Button("换「\(fallback.line.name)」重试") {
                     errorMessage = nil
@@ -241,12 +303,17 @@ struct DetailView: View {
                     beginPlay(fallback.episode, lineName: fallback.line.name)
                 }
             }
-            Button("好", role: .cancel) {
+            Button(cloudLoginContext == nil ? "好" : "暂不", role: .cancel) {
+                if let context = cloudLoginContext {
+                    CloudLoginDetector.recordDeclined(context.prompt)
+                    cloudLoginContext = nil
+                }
                 errorMessage = nil
                 failedEpisode = nil
+                quarantinedRetry = nil
             }
         } message: {
-            Text(errorMessage ?? "")
+            Text(cloudAlertMessage)
         }
         .alert("提示", isPresented: Binding(
             get: { noticeMessage != nil },
@@ -254,6 +321,9 @@ struct DetailView: View {
             Button("好", role: .cancel) { noticeMessage = nil }
         } message: {
             Text(noticeMessage ?? "")
+        }
+        .sheet(item: $cloudQRContext) { context in
+            cloudQRLoginSheet(context)
         }
         .sheet(isPresented: $showAIQA) {
             AIQAView(title: displayItem.title,
@@ -300,7 +370,8 @@ struct DetailView: View {
                 },
                 onPreloadNextEpisode: { line, episode in
                     startPreload(episode, lineName: line.name)
-                })
+                },
+                sourceId: source.id.uuidString)
         }
         .mmAnimation(MMDesign.Motion.spring, value: selectedLineIndex)
         .mmAnimation(MMDesign.Motion.spring, value: inline == nil)
@@ -545,6 +616,17 @@ struct DetailView: View {
                 set: { if !$0 { errorMessage = nil } })
     }
 
+    /// 缺 Cookie 弹窗文案：源站原 msg + 扫码说明。
+    private var cloudAlertMessage: String {
+        guard let context = cloudLoginContext else { return errorMessage ?? "" }
+        let provider = context.prompt.provider.displayName
+        let head = context.prompt.isExpired
+            ? "\(provider)登录已失效，重新扫码后自动重试播放。"
+            : "这条线路需要\(provider)登录，扫码存 Cookie 后自动重试播放。"
+        let raw = context.prompt.message
+        return raw.isEmpty || raw == head ? head : "\(raw)\n\(head)"
+    }
+
     // MARK: - 头部信息
 
     private var header: some View {
@@ -611,6 +693,18 @@ struct DetailView: View {
                         },
                         onAutoFallbackChange: { didFallback in
                             inlineDidAutoFallback = didFallback
+                        },
+                        cloudLoginProvider: CloudLoginDetector.engineErrorProvider(
+                            lineName: inline.lineName, episode: inline.episode,
+                            proxyURL: inline.result.url, accounts: store.cloudAccounts),
+                        onCloudLogin: { provider in
+                            let prompt = CloudLoginDetector.Prompt(
+                                provider: provider, message: "",
+                                sourceId: source.id.uuidString, isExpired: false)
+                            playerSession.pauseAll()
+                            cloudQRContext = CloudRetryContext(
+                                prompt: prompt, episode: inline.episode,
+                                lineName: inline.lineName)
                         })
                     .background(GeometryReader { inlineGeo in
                         let obscured = !backButtonFrame.isEmpty
@@ -1229,6 +1323,9 @@ struct DetailView: View {
                 elapsedMs: Date().timeIntervalSince(start) * 1000,
                 succeeded: false)
             AppLogger.shared.log("DETAIL", "\(item.title) 详情加载失败: \(error.localizedDescription)")
+            if case EngineError.cspQuarantined(let api, _) = error {
+                detailQuarantinedApi = api
+            }
             if !showedCache {
                 detailLoadError = error.localizedDescription
                 errorMessage = error.localizedDescription
@@ -1550,7 +1647,11 @@ struct DetailView: View {
             let pos = kind == .mpv ? mpv.currentTime : av.currentTime
             let dur = kind == .mpv ? mpv.duration : av.duration
             let size = kind == .mpv ? mpv.videoSize : av.videoSize
+            let audioTracks = (kind == .mpv ? mpv.tracks : av.tracks)
+                .filter { $0.kind == .audio }
             return ["kind": kind?.rawValue ?? "none",
+                    "audioTracks": "\(audioTracks.count)",
+                    "audioSelected": "\(audioTracks.contains { $0.selected })",
                     "sessionKind": playerSession.activeKind?.rawValue ?? "none",
                     "playing": "\(playing)", "firstFrame": "\(first)",
                     "pos": String(format: "%.2f", pos),
@@ -1959,6 +2060,44 @@ struct DetailView: View {
         return true
     }
 
+    /// 缺 Cookie 时先换到不依赖该网盘的线路（同集），最多顺延
+    /// LineFailoverPolicy.maxAutoSwitches 条；成功出画由 present 清暂存。
+    private func tryCloudLineFailover(context: CloudRetryContext,
+                                      episode: PlayEpisode) -> Bool {
+        guard let detail, lineFailoverCount < LineFailoverPolicy.maxAutoSwitches
+        else { return false }
+        var tried = lineFailoverTried
+        tried.insert(context.lineName)
+        for line in detail.lines where !tried.contains(line.name) {
+            guard let candidate = line.episodes.first(where: { $0.title == episode.title })
+            else { continue }
+            let lineProvider = CloudLoginDetector.inferProvider(
+                message: nil, urlHint: candidate.urlHint,
+                lineName: line.name, flag: candidate.flag, proxyURL: nil)
+            // 同网盘线路换过去照样缺 Cookie，跳过；异网盘但无账号也跳过。
+            if let lineProvider,
+               lineProvider == context.prompt.provider
+                || !store.cloudAccounts.contains(where: { $0.kind == lineProvider }) {
+                continue
+            }
+            lineFailoverTried = tried
+            lineFailoverCount += 1
+            pendingCloudContext = context
+            if let idx = detail.lines.firstIndex(where: { $0.name == line.name }),
+               idx != selectedLineIndex {
+                suppressNextLinePreload = true
+                selectedLineIndex = idx
+            }
+            inlineAutoLineNotice = "原线路需要\(context.prompt.provider.displayName)登录，已自动切换至 \(line.name)…"
+            AppLogger.shared.log(
+                "DETAIL",
+                "缺Cookie先换线 \(context.lineName) -> \(line.name) \(candidate.title)")
+            beginPlay(candidate, lineName: line.name, isAutoLineFailover: true)
+            return true
+        }
+        return false
+    }
+
     /// 切集/切线路解析失败时恢复小窗当前集播放（按其引擎）；
     /// 若原引擎已因超时等被清空，换新 playbackID 触发小窗重载而不对着空引擎 play。
     private func resumeInlinePlayback() {
@@ -2055,8 +2194,47 @@ struct DetailView: View {
         } catch {
             guard generation == playGeneration else { return }
             AppLogger.shared.log("DETAIL", "解析播放地址失败 \(episode.title): \(error.localizedDescription)")
-            if isAutoLineFailover, tryAutoLineFailover(failedLineName: lineName, episode: episode) {
+            // CSP 临时隔离：弹窗给「解除隔离并重试」同集同线路，
+            // 不走换线/扫码判定。
+            if case EngineError.cspQuarantined(let api, _) = error {
+                resumeInlinePlayback()
+                failedEpisode = (episode.title, lineName)
+                quarantinedRetry = (episode, lineName, api)
+                errorMessage = error.localizedDescription
                 return
+            }
+            // 缺网盘 Cookie 三重门判定：先自动换到非该网盘线路，
+            // 能播不弹窗；换线也失败/无可换线路才弹窗扫码。
+            if let prompt = CloudLoginDetector.prompt(
+                error: error, lineName: lineName, episode: episode,
+                sourceId: source.id.uuidString, accounts: store.cloudAccounts) {
+                let context = CloudRetryContext(
+                    prompt: prompt, episode: episode, lineName: lineName)
+                if tryCloudLineFailover(context: context, episode: episode) {
+                    return
+                }
+                resumeInlinePlayback()
+                failedEpisode = (episode.title, lineName)
+                cloudLoginContext = context
+                CloudLoginDetector.markShown(prompt)
+                errorMessage = error.localizedDescription
+                return
+            }
+            if isAutoLineFailover {
+                if tryAutoLineFailover(failedLineName: lineName, episode: episode) {
+                    return
+                }
+                // 换线耗尽：暂存的缺 Cookie 上下文此时弹窗。
+                if let pending = pendingCloudContext {
+                    pendingCloudContext = nil
+                    resumeInlinePlayback()
+                    failedEpisode = (pending.episode.title, pending.lineName)
+                    cloudLoginContext = pending
+                    CloudLoginDetector.markShown(pending.prompt)
+                    errorMessage = pending.prompt.message.isEmpty
+                        ? error.localizedDescription : pending.prompt.message
+                    return
+                }
             }
             // 切集失败恢复旧集播放（beginPlay 时已暂停旧集）。
             resumeInlinePlayback()
@@ -2107,6 +2285,8 @@ struct DetailView: View {
                                 episode: episode, lineName: lineName)
             return
         }
+        // 换线/重试已成功出小窗：暂存的缺 Cookie 弹窗作废（能播不弹窗）。
+        pendingCloudContext = nil
         store.recordHistory(item: displayItem, source: source, episodeTitle: episode.title,
                             episode: episode, lineName: lineName)
         // 先内嵌小窗播放，点全屏再进横屏极简控制（视频同款）。
@@ -2182,6 +2362,9 @@ private struct InlineMiniPlayer: View {
     var onFirstFrameConfirmed: (() -> Void)? = nil
     var onExhaustedEngines: (() -> Bool)? = nil
     var onAutoFallbackChange: ((Bool) -> Void)? = nil
+    /// 引擎加载失败且推断缺该网盘 Cookie 时，错误卡挂扫码按钮。
+    var cloudLoginProvider: CloudProviderKind? = nil
+    var onCloudLogin: ((CloudProviderKind) -> Void)? = nil
 
     @State private var lastReported: Double = -10
     private let progressTimer = Timer.publish(every: 5, on: .main, in: .common).autoconnect()
@@ -2295,18 +2478,29 @@ private struct InlineMiniPlayer: View {
                         .foregroundColor(.white.opacity(0.7))
                         .lineLimit(2).multilineTextAlignment(.center)
                         .padding(.horizontal, 24)
-                    Button("重试") {
-                        frameReady = false
-                        timeoutMessage = nil
-                        didAutoFallback = false
-                        fallbackNotice = nil
-                        // 强制真重载：此前重试复用已卡死的 item，点了等于没点。
-                        startPlayback(forceReload: true)
+                    HStack(spacing: 10) {
+                        Button("重试") {
+                            frameReady = false
+                            timeoutMessage = nil
+                            didAutoFallback = false
+                            fallbackNotice = nil
+                            // 强制真重载：此前重试复用已卡死的 item，点了等于没点。
+                            startPlayback(forceReload: true)
+                        }
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundColor(.black)
+                        .padding(.horizontal, 22).frame(height: 36)
+                        .background(.white, in: Capsule())
+                        if let cloudLoginProvider, let onCloudLogin {
+                            Button("扫码登录\(cloudLoginProvider.displayName)") {
+                                onCloudLogin(cloudLoginProvider)
+                            }
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 18).frame(height: 36)
+                            .mmPlayerGlass(radius: 18)
+                        }
                     }
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundColor(.black)
-                    .padding(.horizontal, 22).frame(height: 36)
-                    .background(.white, in: Capsule())
                 }
             } else if (isBuffering || !surfaceFrameReady)
                 && activeErrorMessage == nil && wantsToPlay {

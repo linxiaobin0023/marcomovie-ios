@@ -177,11 +177,20 @@ final class NativeJvmRuntime: JvmRuntime {
         try FileManager.default.createDirectory(
             at: workDir.appendingPathComponent("tmp"), withIntermediateDirectories: true)
         if !api.isStarted() {
+            // SIGPIPE 必须全进程忽略：网盘分片代理（jar 内 Java chunk 服务）与
+            // AVPlayer 之间频繁断连重连 Range，写已关闭 socket 触发 SIGPIPE；
+            // 信号若落到原生线程，内嵌 Zero VM 的 bsd 信号处理走
+            // fetch_frame_from_context -> ShouldNotCallThis 致命错误整进程退出
+            // （2026-12-22 花卷夸克原画点播实测 hs_err os_bsd_zero.cpp:92）。
+            // JVM 本身也要求 SIGPIPE 被忽略（写失败以 EPIPE 异常返回 Java）。
+            signal(SIGPIPE, SIG_IGN)
             var err = [CChar](repeating: 0, count: 2048)
             let ok = api.start(javaHome.path, hostJar.path, workDir.path, &err, Int32(err.count))
             guard ok else {
                 throw EngineError.parse("JVM 点火失败：\(String(cString: err))")
             }
+            // 点火期间 JVM 可能装自己的信号处理，点火后再次确认 SIGPIPE 忽略。
+            signal(SIGPIPE, SIG_IGN)
             AppLogger.shared.log("CSP", "JVM 点火成功 java.home=\(javaHome.path)")
         }
         self.workDir = workDir

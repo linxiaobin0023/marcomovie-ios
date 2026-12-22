@@ -18,10 +18,14 @@ struct ScreenshotModeView: View {
     @State private var source: SourceConfig?
     @State private var player: (title: String, result: PlayResult, lines: [PlayLine])?
     @State private var error: String?
+    /// 直达扫码页不在 sheet 里，成功后靠此状态切回首页退出二维码页。
+    @State private var qrLoginExited = false
 
     var body: some View {
         Group {
-            if mode == "settings" {
+            if qrLoginExited {
+                HomeView()
+            } else if mode == "settings" {
                 NavigationStack { SettingsView() }
             } else if mode == "profile" {
                 ProfileView()
@@ -31,6 +35,32 @@ struct ScreenshotModeView: View {
                 NavigationStack { CloudHomeView() }
             } else if mode == "cloud-add" {
                 CloudAddAccountView()
+            } else if mode == "cloud-add-uc" {
+                CloudAddAccountView(initialKind: .uc)
+            } else if mode == "cloud-qr-uc" {
+                CloudQRLoginView(kind: .uc, onSuccess: { secrets in
+                    await store.saveCloudSecretsAndSync(kind: .uc, secrets: secrets)
+                }, onExit: { qrLoginExited = true })
+            } else if mode == "cloud-qr-quark" {
+                CloudQRLoginView(kind: .quark, onSuccess: { secrets in
+                    await store.saveCloudSecretsAndSync(kind: .quark, secrets: secrets)
+                }, onExit: { qrLoginExited = true })
+            } else if mode == "cloud-qr-baidu" {
+                CloudQRLoginView(kind: .baidu, onSuccess: { secrets in
+                    await store.saveCloudSecretsAndSync(kind: .baidu, secrets: secrets)
+                }, onExit: { qrLoginExited = true })
+            } else if mode == "cloud-qr-aliyun" {
+                CloudQRLoginView(kind: .aliyun, onSuccess: { secrets in
+                    await store.saveCloudSecretsAndSync(kind: .aliyun, secrets: secrets)
+                }, onExit: { qrLoginExited = true })
+            } else if mode == "cloud-qr-pan115" {
+                CloudQRLoginView(kind: .pan115, onSuccess: { secrets in
+                    await store.saveCloudSecretsAndSync(kind: .pan115, secrets: secrets)
+                }, onExit: { qrLoginExited = true })
+            } else if mode == "cloud-qr-expired" {
+                CloudQRLoginView(kind: .quark, onSuccess: { _ in },
+                                 onExit: { qrLoginExited = true },
+                                 initialExpiredForScreenshot: true)
             } else if mode == "ai" {
                 AIRecommendView()
             } else if mode == "downloads" {

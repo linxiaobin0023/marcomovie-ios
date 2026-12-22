@@ -46,6 +46,13 @@ enum EngineError: Error, LocalizedError {
     case notImplemented(kind: SourceKind, integrationPath: String)
     /// 请求成功但结果为空（如详情接口没有返回该条目）。
     case emptyResult(String)
+    /// 播放缺网盘登录凭据：spider 返回空 url 且 msg 明确含登录/Cookie
+    /// 语义。provider 可能为 nil（msg 没写明哪家，由 UI 层结合
+    /// 线路名/urlHint 推断）；message 为源站原始文案。
+    case cloudLoginRequired(provider: CloudProviderKind?, message: String)
+    /// CSP 站连续两次进程异常消失后临时隔离（30 分钟自动恢复）。
+    /// UI 应给「解除隔离并重试」，不要只剩「好」把用户堵死。
+    case cspQuarantined(api: String, name: String)
 
     var errorDescription: String? {
         switch self {
@@ -59,6 +66,11 @@ enum EngineError: Error, LocalizedError {
             return "该源类型（\(kind.displayName)）尚未集成。集成路径：\(integrationPath)"
         case .emptyResult(let message):
             return "结果为空：\(message)"
+        case .cloudLoginRequired(_, let message):
+            return message.isEmpty ? "需要登录网盘后播放" : message
+        case .cspQuarantined(_, let name):
+            return "「\(name)」上次运行异常，已临时隔离（30 分钟内自动恢复），"
+                + "可解除隔离立即重试"
         }
     }
 }

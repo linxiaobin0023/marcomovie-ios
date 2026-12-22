@@ -81,7 +81,26 @@ enum CspResultParser {
                           episode: PlayEpisode,
                           localProxyPort: Int? = nil) throws -> PlayResult {
         let root = try parseRoot(json)
-        let url = try playbackURL(root["url"], localProxyPort: localProxyPort)
+        // spider 缺网盘 cookie 时典型返回 {url:"", msg:"请先登录夸克…"}：
+        // msg 必须透传，否则上层只看到笼统空 url、无法弹窗扫码。
+        let message = stringValue(root["msg"]) ?? stringValue(root["message"]) ?? ""
+        let url: String
+        do {
+            url = try playbackURL(root["url"], localProxyPort: localProxyPort)
+        } catch {
+            let signal = CloudLoginDetector.classify(message: message)
+            if signal == .loginRequired || signal == .credentialExpired {
+                throw EngineError.cloudLoginRequired(
+                    provider: CloudLoginDetector.inferProvider(
+                        message: message, urlHint: episode.urlHint,
+                        lineName: nil, flag: episode.flag, proxyURL: nil),
+                    message: message)
+            }
+            if !message.isEmpty, case EngineError.emptyResult = error {
+                throw EngineError.emptyResult(message)
+            }
+            throw error
+        }
         var rawHeaders = root["header"] as? [String: Any]
         if let text = root["header"] as? String {
             rawHeaders = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any]

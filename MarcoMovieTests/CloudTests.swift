@@ -137,4 +137,131 @@ final class CloudTests: XCTestCase {
     func testQRCodeGeneration() {
         XCTAssertNotNil(CloudQRLoginView.makeQRCode("https://115.com/scan/dg-test"))
     }
+
+    // MARK: 扫码网络错误（夸克 TLS 中断回归）
+
+    func testTransientNetworkErrorClassification() {
+        XCTAssertTrue(CloudHTTP.isTransientNetworkError(URLError(.timedOut)))
+        XCTAssertTrue(CloudHTTP.isTransientNetworkError(URLError(.secureConnectionFailed)))
+        XCTAssertTrue(CloudHTTP.isTransientNetworkError(URLError(.dnsLookupFailed)))
+        XCTAssertTrue(CloudHTTP.isTransientNetworkError(URLError(.networkConnectionLost)))
+        XCTAssertFalse(CloudHTTP.isTransientNetworkError(URLError(.cancelled)))
+        XCTAssertFalse(CloudHTTP.isTransientNetworkError(URLError(.badURL)))
+        XCTAssertFalse(CloudHTTP.isTransientNetworkError(CloudError.message("夸克二维码生成失败")))
+    }
+
+    func testChineseNetworkErrorMessage() {
+        let tls = CloudHTTP.chineseMessage(for: URLError(.secureConnectionFailed))
+        XCTAssertTrue(tls.contains("安全连接失败"))
+        XCTAssertTrue(tls.contains("手动粘贴"))
+        XCTAssertFalse(tls.contains("TLS error"))
+        let timeout = CloudHTTP.chineseMessage(for: URLError(.timedOut))
+        XCTAssertTrue(timeout.contains("网络超时"))
+        XCTAssertFalse(timeout.contains("timed out"))
+        XCTAssertEqual(CloudHTTP.chineseMessage(for: CloudError.message("夸克二维码生成失败")),
+                       "夸克二维码生成失败")
+    }
+
+    // MARK: 扫码状态机（安卓对齐）
+
+    func testCasStatusMapping() {
+        // 夸克/UC：50004001 等待、50004002 过期（不是已扫码）、2000000 确认。
+        XCTAssertEqual(QRLoginState.fromCasStatus(50004001), .waiting)
+        XCTAssertEqual(QRLoginState.fromCasStatus(50004002), .expired)
+        XCTAssertEqual(QRLoginState.fromCasStatus(2000000), .confirmed)
+        XCTAssertEqual(QRLoginState.fromCasStatus(50004003), .waiting)
+        XCTAssertEqual(QRLoginState.fromCasStatus(0), .waiting)
+    }
+
+    func testQRLoginDecision() {
+        XCTAssertEqual(QRLoginDecision.decide(state: .waiting, secrets: nil),
+                       .keepPolling)
+        XCTAssertEqual(QRLoginDecision.decide(state: .scanned, secrets: nil),
+                       .keepPolling)
+        // confirmed + 凭据非空 → 保存并关弹窗。
+        XCTAssertEqual(QRLoginDecision.decide(
+            state: .confirmed, secrets: ["cookie": "__pus=abc"]),
+            .saveAndDismiss)
+        // confirmed 但凭据为空 → 不卡死，进入可点击刷新态。
+        XCTAssertEqual(QRLoginDecision.decide(state: .confirmed, secrets: nil),
+                       .failRefreshable)
+        XCTAssertEqual(QRLoginDecision.decide(state: .confirmed, secrets: [:]),
+                       .failRefreshable)
+        XCTAssertEqual(QRLoginDecision.decide(
+            state: .confirmed, secrets: ["cookie": "  "]),
+            .failRefreshable)
+        // expired/cancelled → 遮罩点击刷新。
+        XCTAssertEqual(QRLoginDecision.decide(state: .expired, secrets: nil),
+                       .expiredRefreshable)
+        XCTAssertEqual(QRLoginDecision.decide(state: .cancelled, secrets: nil),
+                       .expiredRefreshable)
+    }
+
+    func testQRLoginSuccessExitDecision() {
+        // sheet 入口（播放弹窗/媒体库添加）保存后 dismiss 关弹窗；
+        // 直达页不在 sheet 里 dismiss 是空操作，必须走自定义退出，
+        // 否则登录成功后停在二维码页（2026-12-22 用户实测）。
+        XCTAssertEqual(QRLoginSuccessExit.decide(hasCustomExit: false),
+                       .dismissSheet)
+        XCTAssertEqual(QRLoginSuccessExit.decide(hasCustomExit: true),
+                       .customExit)
+        XCTAssertEqual(QRLoginSuccessExit.successDisplayDelay, 0.8,
+                       accuracy: 0.001)
+        // 保存中/已成功后不再显示取消按钮。
+        XCTAssertTrue(QRLoginSuccessExit.showsCancel(
+            saving: false, succeeded: false))
+        XCTAssertFalse(QRLoginSuccessExit.showsCancel(
+            saving: true, succeeded: false))
+        XCTAssertFalse(QRLoginSuccessExit.showsCancel(
+            saving: false, succeeded: true))
+    }
+
+    func testQRLoginPollingRhythm() {
+        XCTAssertEqual(QRLoginPolling.delay(isFirstPoll: true), 1.5)
+        XCTAssertEqual(QRLoginPolling.delay(isFirstPoll: false), 3)
+        XCTAssertEqual(QRLoginPolling.foregroundDelay, 0.08, accuracy: 0.001)
+        XCTAssertEqual(QRLoginPolling.sessionTTL, 300)
+    }
+
+    func testQRLoginSessionLocalExpiry() {
+        var session = QRLoginSession(qrContent: "x", qrImageURL: nil, context: [:])
+        XCTAssertFalse(session.isLocallyExpired())
+        session.createdAt = Date().addingTimeInterval(-301)
+        XCTAssertTrue(session.isLocallyExpired())
+    }
+
+    func testQuarkQRURLMatchesAndroid() {
+        let url = QuarkPan.qrURL(token: "tok en/+")
+        XCTAssertTrue(url.hasPrefix("https://su.quark.cn/4_eMHBJ?"))
+        XCTAssertTrue(url.contains(
+            "uc_param_str=dsdnfrpfbivesscpgimibtbmnijblauputogpintnwktprchmt"))
+        XCTAssertTrue(url.contains("token=tok%20en%2F%2B"))
+        XCTAssertTrue(url.contains("client_id=532"))
+        XCTAssertTrue(url.contains("ssb=weblogin"))
+        XCTAssertTrue(url.contains("uc_biz_str=S%3Acustom"))
+        XCTAssertTrue(url.contains("OPT%3ASAREA%400"))
+    }
+
+    func testQuarkUsableCookie() {
+        XCTAssertTrue(QuarkPan.isUsableCookie("__pus=abc; __kp=1"))
+        XCTAssertTrue(QuarkPan.isUsableCookie("__puus=abc"))
+        XCTAssertFalse(QuarkPan.isUsableCookie("__kp=1; __kps=2"))
+        XCTAssertFalse(QuarkPan.isUsableCookie("__pus=; __kp=1"))
+        XCTAssertFalse(QuarkPan.isUsableCookie(""))
+    }
+
+    func testQRLoginCookieJar() {
+        let jar = QRLoginCookieJar()
+        jar.absorb(cookieHeader: "BAIDUID=1; BDUSS=old")
+        jar.absorb(cookieHeader: "BDUSS=new; STOKEN=s")
+        XCTAssertEqual(jar.value(for: "BDUSS"), "new")
+        XCTAssertEqual(jar.value(for: "BAIDUID"), "1")
+        jar.put(name: "PTOKEN", value: "p")
+        XCTAssertEqual(jar.value(for: "PTOKEN"), "p")
+        jar.put(name: "EMPTY", value: "")
+        XCTAssertNil(jar.value(for: "EMPTY"))
+        XCTAssertNil(jar.cachedTicket)
+        jar.cachedTicket = "ticket-1"
+        XCTAssertEqual(jar.cachedTicket, "ticket-1")
+    }
 }

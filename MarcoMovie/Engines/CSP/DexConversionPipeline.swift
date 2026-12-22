@@ -63,7 +63,12 @@ enum DexConversionPipeline {
     /// v5: 递归调用环注入 StackGuard 栈深守卫（AiNew 崩溃根治）。
     // v7: CipherCompat 运行时 PKCS7 转发（Codex 269c299），旧 class 缓存需重建。
     // v8: CompatibleDexReader 构造器跨指令/多级继承重写 + FishNative/WexNative 纯 Java shim + Java8 接口版本修复。
-    static let converterVersion = "dex2jar-2.4+asm-frames-v8-ctor-native-itf"
+    // v9: 0 构造器类父类为 host 类（如抽象枚举父类 Enum）时按 host 构造器签名补转发构造器
+    //     （王二小 20261221 新 jar merge.z0.h 无 <init> 致全站 NoSuchMethodError）。
+    // v10: LazyDex 跨类构造器需求持久化+缓存命中校验（重启后王二小
+    //     NoSuchMethodError 根治）；同时重置崩溃黑名单，让此前被
+    //     强杀/失败隔离的站（如花卷）恢复试跑，修复才真正生效。
+    static let converterVersion = "dex2jar-2.4+asm-frames-v10-ctor-native-itf-enum-lazy"
 
     static func isConverted(md5: String) -> Bool {
         guard let dir = try? jarDirectory(md5: md5) else { return false }

@@ -7,7 +7,7 @@ import Foundation
 // 内存中为明文字典。store.json 里只出现 enc:v1: 密文。
 
 enum CloudProviderKind: String, Codable, CaseIterable, Identifiable {
-    case emby, jellyfin, alist, aliyun, baidu, quark, pan115
+    case emby, jellyfin, alist, aliyun, baidu, quark, uc, pan115
 
     var id: String { rawValue }
 
@@ -19,6 +19,7 @@ enum CloudProviderKind: String, Codable, CaseIterable, Identifiable {
         case .aliyun: return "阿里云盘"
         case .baidu: return "百度网盘"
         case .quark: return "夸克网盘"
+        case .uc: return "UC 网盘"
         case .pan115: return "115 网盘"
         }
     }
@@ -27,7 +28,7 @@ enum CloudProviderKind: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .emby, .jellyfin: return "play.rectangle.on.rectangle"
         case .alist: return "list.bullet.rectangle"
-        case .aliyun, .baidu, .quark, .pan115: return "cloud"
+        case .aliyun, .baidu, .quark, .uc, .pan115: return "cloud"
         }
     }
 
@@ -35,9 +36,13 @@ enum CloudProviderKind: String, Codable, CaseIterable, Identifiable {
     var isMediaServer: Bool {
         switch self {
         case .emby, .jellyfin, .alist: return true
-        case .aliyun, .baidu, .quark, .pan115: return false
+        case .aliyun, .baidu, .quark, .uc, .pan115: return false
         }
     }
+
+    /// 是否支持 App 内文件浏览。UC 只存 Cookie 供 CSP 源站复用，
+    /// 不做浏览/直链（入口明确标注，不做假功能）。
+    var supportsBrowse: Bool { self != .uc }
 
     /// 手动凭据粘贴的提示（扫码失败时的兜底入口）。
     var manualCredentialHint: String {
@@ -45,6 +50,7 @@ enum CloudProviderKind: String, Codable, CaseIterable, Identifiable {
         case .aliyun: return "粘贴 refresh_token"
         case .baidu: return "粘贴 BDUSS（或完整 Cookie）"
         case .quark: return "粘贴 pan.quark.cn 的 Cookie"
+        case .uc: return "粘贴 drive.uc.cn 的 Cookie"
         case .pan115: return "粘贴 115 Cookie（UID/CID/SEID）"
         case .emby, .jellyfin, .alist: return ""
         }
@@ -228,12 +234,137 @@ enum QRLoginState: Equatable {
     case confirmed        // 已确认（凭据已拿到）
     case expired
     case cancelled
+
+    /// 夸克/UC CAS 状态码映射（与安卓版 NetdiskAuthService 对齐）：
+    /// 50004001 等待扫码、50004002 二维码已过期、2000000 已确认
+    /// （调用方取 service_ticket 换 Cookie），其余一律等待确认。
+    /// 注意 50004002 不是"已扫码"——旧实现误映射为 scanned，
+    /// 过期后界面一直显示"已扫码请确认"、永不出现刷新入口。
+    static func fromCasStatus(_ status: Int) -> QRLoginState {
+        switch status {
+        case 50004002: return .expired
+        case 2000000: return .confirmed
+        default: return .waiting
+        }
+    }
+}
+
+/// 扫码会话 Cookie 罐（安卓版 QrSession.cookies 的对应物）：
+/// start/poll/exchange 全程收集 Set-Cookie 并在后续请求回送，
+/// 否则服务端下发的会话 Cookie 丢失，确认后换不到登录 Cookie。
+/// 同时缓存已拿到的 service ticket：换 Cookie 失败后复用 ticket
+/// 重试交换，不再回头轮询已被消费的二维码 token。
+final class QRLoginCookieJar {
+    private let lock = NSLock()
+    private var cookieHeaderValue = ""
+    private var ticketValue: String?
+
+    var cookieHeader: String {
+        lock.lock(); defer { lock.unlock() }
+        return cookieHeaderValue
+    }
+
+    var cachedTicket: String? {
+        get { lock.lock(); defer { lock.unlock() }; return ticketValue }
+        set { lock.lock(); ticketValue = newValue; lock.unlock() }
+    }
+
+    func absorb(cookieHeader new: String) {
+        guard !new.isEmpty else { return }
+        lock.lock()
+        cookieHeaderValue = CloudHTTP.mergeCookies(old: cookieHeaderValue, new: new)
+        lock.unlock()
+    }
+
+    /// 直接写入/覆盖单个 Cookie（百度 session JSON 里的 BDUSS 等）。
+    func put(name: String, value: String) {
+        guard !value.isEmpty else { return }
+        absorb(cookieHeader: "\(name)=\(value)")
+    }
+
+    func value(for name: String) -> String? {
+        for part in cookieHeader.split(separator: ";") {
+            let pair = part.trimmingCharacters(in: .whitespaces)
+            if pair.hasPrefix("\(name)=") {
+                return String(pair.dropFirst(name.count + 1))
+            }
+        }
+        return nil
+    }
 }
 
 struct QRLoginSession {
-    /// 二维码内容（URL 或字符串）；百度直接给图片 URL。
+    /// 二维码内容（URL 或字符串）。
     var qrContent: String
     var qrImageURL: String?
     /// 轮询所需上下文（sign/token/uid/time…）。
     var context: [String: String]
+    /// 会话创建时间，本地 5 分钟过期判定用（安卓 createdAtMs）。
+    var createdAt: Date = Date()
+    /// 会话 Cookie 罐 + ticket 缓存（引用类型，跨轮询共享）。
+    var cookieJar = QRLoginCookieJar()
+
+    /// 本地是否已过期（安卓：会话超过 300000ms 直接 expired）。
+    func isLocallyExpired(now: Date = Date()) -> Bool {
+        now.timeIntervalSince(createdAt) > QRLoginPolling.sessionTTL
+    }
+}
+
+/// 扫码轮询节奏（与安卓版 PersonalNetdiskBrowser 对齐）：
+/// 新码首次轮询延迟 1.5s，后续 3s，回前台 80ms 立即轮询，
+/// 会话本地有效期 5 分钟。
+enum QRLoginPolling {
+    static let firstDelay: TimeInterval = 1.5
+    static let interval: TimeInterval = 3
+    static let foregroundDelay: TimeInterval = 0.08
+    static let sessionTTL: TimeInterval = 300
+    /// 连续轮询失败上限：超过则进入可点击刷新态，不再静默吞错。
+    static let maxConsecutiveErrors = 5
+
+    static func delay(isFirstPoll: Bool) -> TimeInterval {
+        isFirstPoll ? firstDelay : interval
+    }
+}
+
+/// 扫码成功保存后的退出方式。sheet 入口用系统 dismiss；直达页
+/// （截图模式根视图）不在任何 sheet 里，dismiss 是空操作，必须由
+/// 调用方提供自定义退出动作切回首页，否则会停在二维码页。
+enum QRLoginSuccessExit: Equatable {
+    case dismissSheet
+    case customExit
+
+    /// 成功态短暂展示时长：让用户确认登录成功再退出。
+    static let successDisplayDelay: TimeInterval = 0.8
+
+    static func decide(hasCustomExit: Bool) -> QRLoginSuccessExit {
+        hasCustomExit ? .customExit : .dismissSheet
+    }
+
+    /// 保存中/已成功后不再显示取消按钮，避免成功后还能点取消。
+    static func showsCancel(saving: Bool, succeeded: Bool) -> Bool {
+        !saving && !succeeded
+    }
+}
+
+/// 轮询一轮结果 → UI 动作的纯决策（单测覆盖状态机）。
+enum QRLoginDecision: Equatable {
+    case keepPolling
+    case saveAndDismiss        // confirmed 且凭据非空：保存持久化后关弹窗
+    case failRefreshable       // confirmed 但凭据为空/交换失败：报错可点击刷新
+    case expiredRefreshable    // expired/cancelled：遮罩 + 点击刷新
+
+    static func decide(state: QRLoginState,
+                       secrets: [String: String]?) -> QRLoginDecision {
+        switch state {
+        case .waiting, .scanned:
+            return .keepPolling
+        case .confirmed:
+            let usable = secrets?.values.contains {
+                !$0.trimmingCharacters(in: .whitespaces).isEmpty
+            } ?? false
+            return usable ? .saveAndDismiss : .failRefreshable
+        case .expired, .cancelled:
+            return .expiredRefreshable
+        }
+    }
 }
