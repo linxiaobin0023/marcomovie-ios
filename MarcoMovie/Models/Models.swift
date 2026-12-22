@@ -419,6 +419,8 @@ struct AppSettings: Codable, Equatable {
     var preferFSPlayer: Bool = false
     /// mpv / FSPlayer 启用 VideoToolbox 硬件解码（默认开启；个别片源绿屏/花屏时可关闭回退软解）。
     var mpvHardwareDecode: Bool = true
+    /// HLS (M3U8) 本地 3–4 路并发分片预拉（默认开启；关闭即无损回退直连，AirPlay 投屏异常时可关）。
+    var hlsPrefetchEnabled: Bool = true
     /// WebDAV 同步（坚果云等）：地址/账号/应用密码，空 = 未配置。
     var webdavURL: String = ""
     var webdavUsername: String = ""
@@ -481,12 +483,14 @@ struct AppSettings: Codable, Equatable {
          updateFeedURL: String = "",
          preferMPVPlayer: Bool = false,
          preferFSPlayer: Bool = false,
-         mpvHardwareDecode: Bool = true) {
+         mpvHardwareDecode: Bool = true,
+         hlsPrefetchEnabled: Bool = true) {
         self.keepAliveEnabled = keepAliveEnabled
         self.updateFeedURL = updateFeedURL
         self.preferMPVPlayer = preferMPVPlayer
         self.preferFSPlayer = preferFSPlayer
         self.mpvHardwareDecode = mpvHardwareDecode
+        self.hlsPrefetchEnabled = hlsPrefetchEnabled
     }
 
     private static func secretEquals(_ lhs: String, _ rhs: String) -> Bool {
@@ -500,6 +504,7 @@ struct AppSettings: Codable, Equatable {
             && lhs.preferMPVPlayer == rhs.preferMPVPlayer
             && lhs.preferFSPlayer == rhs.preferFSPlayer
             && lhs.mpvHardwareDecode == rhs.mpvHardwareDecode
+            && lhs.hlsPrefetchEnabled == rhs.hlsPrefetchEnabled
             && lhs.webdavURL == rhs.webdavURL
             && lhs.webdavUsername == rhs.webdavUsername
             && lhs.hasCompletedOnboarding == rhs.hasCompletedOnboarding
@@ -518,7 +523,7 @@ struct AppSettings: Codable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case keepAliveEnabled, updateFeedURL, preferMPVPlayer, preferFSPlayer, mpvHardwareDecode, webdavURL, webdavUsername, webdavPassword, tmdbAPIKey, hasCompletedOnboarding, dandanplayAppId, dandanplayAppSecret, assrtToken, openSubtitlesApiKey, openSubtitlesUsername, openSubtitlesPassword, aiBaseURL, aiAPIKey, aiModel, appearanceMode
+        case keepAliveEnabled, updateFeedURL, preferMPVPlayer, preferFSPlayer, mpvHardwareDecode, hlsPrefetchEnabled, webdavURL, webdavUsername, webdavPassword, tmdbAPIKey, hasCompletedOnboarding, dandanplayAppId, dandanplayAppSecret, assrtToken, openSubtitlesApiKey, openSubtitlesUsername, openSubtitlesPassword, aiBaseURL, aiAPIKey, aiModel, appearanceMode
     }
 
     init(from decoder: Decoder) throws {
@@ -528,6 +533,7 @@ struct AppSettings: Codable, Equatable {
         preferMPVPlayer = try container.decodeIfPresent(Bool.self, forKey: .preferMPVPlayer) ?? false
         preferFSPlayer = try container.decodeIfPresent(Bool.self, forKey: .preferFSPlayer) ?? false
         mpvHardwareDecode = try container.decodeIfPresent(Bool.self, forKey: .mpvHardwareDecode) ?? true
+        hlsPrefetchEnabled = try container.decodeIfPresent(Bool.self, forKey: .hlsPrefetchEnabled) ?? true
         webdavURL = try container.decodeIfPresent(String.self, forKey: .webdavURL) ?? ""
         webdavUsername = try container.decodeIfPresent(String.self, forKey: .webdavUsername) ?? ""
         // 延迟解密：原样暂存密文（或旧明文），冷启动主线程零 Keychain XPC。
@@ -554,6 +560,7 @@ struct AppSettings: Codable, Equatable {
         try container.encode(preferMPVPlayer, forKey: .preferMPVPlayer)
         try container.encode(preferFSPlayer, forKey: .preferFSPlayer)
         try container.encode(mpvHardwareDecode, forKey: .mpvHardwareDecode)
+        try container.encode(hlsPrefetchEnabled, forKey: .hlsPrefetchEnabled)
         try container.encode(webdavURL, forKey: .webdavURL)
         try container.encode(webdavUsername, forKey: .webdavUsername)
         try container.encode(SecretVault.encryptCached(_webdavPassword), forKey: .webdavPassword)

@@ -123,6 +123,7 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
     private var pendingStartAt: Double = 0
     private var lastResult: PlayResult?
     private var permissionRetryCount = 0
+    private var hlsProxySessionId: String?
 
     // MARK: - 计时 / 代际（防旧 item 回调串扰新 load）
 
@@ -249,6 +250,8 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
         seekWatchdog?.cancel()
         bufferRestoreWork?.cancel()
         clearQueuedNext()
+        HLSPrefetchProxy.shared.cancelSession(hlsProxySessionId)
+        hlsProxySessionId = nil
         player.pause()
     }
 
@@ -463,7 +466,18 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
         }
 
         clearQueuedNext()
-        let asset = Self.cachedAsset(for: result, url: url, forceFresh: forceFreshAsset)
+        HLSPrefetchProxy.shared.cancelSession(hlsProxySessionId)
+        hlsProxySessionId = nil
+        let proxied = HLSPrefetchProxy.shared.preparePlaybackURL(for: result, startAt: pendingStartAt)
+        hlsProxySessionId = proxied.sessionId
+        let asset: AVURLAsset
+        if let sid = proxied.sessionId, let localURL = URL(string: proxied.urlString) {
+            _ = sid
+            // 本机 HLS 预拉会话不进全局 assetCache，避免 stop() 注销会话后复用失效回环地址。
+            asset = AVURLAsset(url: localURL)
+        } else {
+            asset = Self.cachedAsset(for: result, url: url, forceFresh: forceFreshAsset)
+        }
         if let previousItem, previousItem.asset !== asset {
             // 切集/切线路/切预缓冲时立刻中止旧 AVURLAsset 底层网络任务，防止旧预缓冲流与新点播流抢占同一限速代理。
             previousItem.cancelPendingSeeks()
@@ -551,6 +565,8 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
         let stoppedItem = player.currentItem
         let stoppedResult = lastResult
         clearQueuedNext()
+        HLSPrefetchProxy.shared.cancelSession(hlsProxySessionId)
+        hlsProxySessionId = nil
         player.pause()
         player.removeAllItems()
         // 关键：仅 replaceCurrentItem(nil) 时若 assetCache 仍强持有 AVURLAsset，

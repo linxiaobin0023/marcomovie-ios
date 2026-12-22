@@ -39,7 +39,7 @@ struct SettingsView: View {
                 MMToggleRow(title: "下载时后台保活", isOn: keepAliveBinding)
             }
             MMFormSection(title: "播放",
-                          footer: "关闭优先 MPV 时，MP4/HLS 走系统 AVPlayer 硬解秒播（不兼容格式自动切 MPV）。mpv/FSPlayer 默认开启 VideoToolbox 硬解以降低 4K/60fps 发热，如个别片源花屏或绿屏可关闭回退软解。") {
+                          footer: "关闭优先 MPV 时，MP4/HLS 走系统 AVPlayer 硬解秒播（不兼容格式自动切 MPV）。mpv/FSPlayer 默认开启 VideoToolbox 硬解。开启 HLS 并发分片预拉会在播放 M3U8 时后台 3–4 路预拉后续分片以减少海外/慢速线路卡顿，关闭即无损回退直连（AirPlay 投屏需要时可关）。") {
                 MMToggleRow(title: "优先 MPV 播放器", isOn: binding(\.preferMPVPlayer))
                 #if MM_FS_ENGINE
                 MMFormDivider()
@@ -47,6 +47,8 @@ struct SettingsView: View {
                 #endif
                 MMFormDivider()
                 MMToggleRow(title: "硬件解码 (VideoToolbox)", isOn: binding(\.mpvHardwareDecode))
+                MMFormDivider()
+                MMToggleRow(title: "HLS 并发分片预拉", isOn: binding(\.hlsPrefetchEnabled))
             }
             MMFormSection(title: "更新",
                           footer: "feed 为 https JSON，如 {\"version\":\"1.2.0\",\"url\":\"https://…/BingTV.ipa\"}（也兼容 GitHub Release 的 tag_name/assets）。仅在点「检查更新」时请求，不会自动检查；留空不检查。") {

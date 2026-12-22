@@ -354,6 +354,7 @@ final class FSPlayerEngine: ObservableObject, PlayerEngine {
     private var loadStartedAt: Date?
     private var seekHoldTarget: Double?
     private var seekHoldDeadline: Date?
+    private var hlsProxySessionId: String?
 
     var secondsSinceLoad: TimeInterval {
         loadStartedAt.map { Date().timeIntervalSince($0) } ?? 0
@@ -389,6 +390,8 @@ final class FSPlayerEngine: ObservableObject, PlayerEngine {
     }
 
     deinit {
+        HLSPrefetchProxy.shared.cancelSession(hlsProxySessionId)
+        hlsProxySessionId = nil
         if let api, handleId != 0 {
             api.destroy(handleId)
         }
@@ -437,14 +440,19 @@ final class FSPlayerEngine: ObservableObject, PlayerEngine {
         let userdata = Unmanaged.passUnretained(box).toOpaque()
         let containerPtr = Unmanaged.passUnretained(containerView).toOpaque()
         let hwEnabled: Int32 = AppStore.shared.settings.mpvHardwareDecode ? 1 : 0
+        HLSPrefetchProxy.shared.cancelSession(hlsProxySessionId)
+        let proxied = HLSPrefetchProxy.shared.preparePlaybackURL(for: result, startAt: startAt)
+        hlsProxySessionId = proxied.sessionId
+        let effectiveURL = proxied.urlString
+        let effectiveHeaders = proxied.sessionId != nil ? [:] : result.headers
         let headersJson: String? = {
-            guard !result.headers.isEmpty,
-                  let data = try? JSONSerialization.data(withJSONObject: result.headers),
+            guard !effectiveHeaders.isEmpty,
+                  let data = try? JSONSerialization.data(withJSONObject: effectiveHeaders),
                   let text = String(data: data, encoding: .utf8) else { return nil }
             return text
         }()
 
-        let newId: Int64 = result.url.withCString { urlC in
+        let newId: Int64 = effectiveURL.withCString { urlC in
             if let headersJson {
                 return headersJson.withCString { hdrC in
                     runtime.createAndLoad(
@@ -483,7 +491,7 @@ final class FSPlayerEngine: ObservableObject, PlayerEngine {
             return
         }
         handleId = newId
-        AppLogger.shared.log("PLAYER", "FSPlayer load startAt=\(Int(startAt))s hw=\(hwEnabled) url=\(result.url)")
+        AppLogger.shared.log("PLAYER", "FSPlayer load startAt=\(Int(startAt))s hw=\(hwEnabled) hlsProxy=\(proxied.sessionId != nil) url=\(result.url)")
     }
 
     func play() {
@@ -504,6 +512,8 @@ final class FSPlayerEngine: ObservableObject, PlayerEngine {
 
     func stop() {
         wantsToPlay = false
+        HLSPrefetchProxy.shared.cancelSession(hlsProxySessionId)
+        hlsProxySessionId = nil
         teardownCurrentHandle()
         loadedURL = nil
         loadStartedAt = nil

@@ -342,6 +342,7 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
     private var pendingVideoHeight: Int64 = 0
     /// mpvQueue 记录最近一次写入 libmpv 的硬解偏好，便于在设置变更后下次 load 立即同步。
     private var appliedHardwareDecode: Bool?
+    private var hlsProxySessionId: String?
 
     init() {
         // 表面挂载/尺寸变化（小窗↔全屏移交、让层、返回重挂）驱动
@@ -367,6 +368,8 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
         // 立刻断开弱引用盒子防止回调访问已释放 self，再在后台队列异步销毁 mpv，
         // 绝不在主线程 mpvQueue.sync 阻塞 UI 200~800ms。
         wakeupBox?.detach()
+        HLSPrefetchProxy.shared.cancelSession(hlsProxySessionId)
+        hlsProxySessionId = nil
         let handle = mpv
         let runtime = api
         let box = wakeupBox
@@ -436,7 +439,10 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
             // 停旧集：此前非法地址只报错，mpv 里旧文件继续出声，
             // 标题已是新集、声音还是旧集。stop 后旧集彻底卸载。
             let generation = loadGeneration
+            let previousProxySessionId = hlsProxySessionId
+            hlsProxySessionId = nil
             mpvQueue.async { [weak self] in
+                defer { HLSPrefetchProxy.shared.cancelSession(previousProxySessionId) }
                 guard let self else { return }
                 self.eventGeneration = generation
                 _ = self.command(["stop"])
@@ -446,7 +452,12 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
         loadedURL = result.url
         isBuffering = true
         state = .loading
-        AppLogger.shared.log("PLAYER", "mpv load host=\(url.host ?? "local") format=\(result.format ?? "未知") headers=\(result.headers.count)个 startAt=\(Int(clampedStart))s")
+        HLSPrefetchProxy.shared.cancelSession(hlsProxySessionId)
+        let proxied = HLSPrefetchProxy.shared.preparePlaybackURL(for: result, startAt: clampedStart)
+        hlsProxySessionId = proxied.sessionId
+        let effectiveURL = proxied.urlString
+        let effectiveHeaders = proxied.sessionId != nil ? [:] : result.headers
+        AppLogger.shared.log("PLAYER", "mpv load host=\(url.host ?? "local") format=\(result.format ?? "未知") headers=\(result.headers.count)个 startAt=\(Int(clampedStart))s hlsProxy=\(proxied.sessionId != nil)")
         let layerPointer = Int64(Int(bitPattern: Unmanaged.passUnretained(metalView.metalLayer).toOpaque()))
         let preferHardwareDecode = AppStore.shared.settings.mpvHardwareDecode
         // 捕获 load 时刻的播放意图：调用方随后 play()/pause() 的
@@ -465,7 +476,7 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
             }
             self.lastDispatchedTime = -1
             self.lastDispatchedCache = -1
-            self.applyHeaders(result.headers)
+            self.applyHeaders(effectiveHeaders)
             if let mpv = self.mpv, let api = self.api {
                 _ = api.setPropertyString(mpv, "demuxer-readahead-secs", "5")
                 let startSpec = clampedStart > 0 ? String(format: "+%.2f", clampedStart) : "none"
@@ -475,7 +486,7 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
             }
             // 此后排空的事件属本代；此前旧代事件回主线程时被代次校验丢弃。
             self.eventGeneration = generation
-            let rc = self.command(["loadfile", result.url, "replace"])
+            let rc = self.command(["loadfile", effectiveURL, "replace"])
             if rc < 0 {
                 self.failOnMain("mpv 加载失败：\(Self.errorString(rc))",
                                 generation: generation)
@@ -524,7 +535,10 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
         seekHoldDeadline = nil
         state = .idle
         metalView.setPlaybackActive(false)
+        let previousProxySessionId = hlsProxySessionId
+        hlsProxySessionId = nil
         mpvQueue.async { [weak self] in
+            defer { HLSPrefetchProxy.shared.cancelSession(previousProxySessionId) }
             guard let self else { return }
             self.eventGeneration = generation
             guard self.mpv != nil else { return }
