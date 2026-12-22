@@ -365,22 +365,38 @@ public func mm_fs_create_and_load(
         // 解锁 60/120fps（optionsByDefault 默认 max-fps=30 且 framedrop=0）
         options.setPlayerOptionIntValue(120, forKey: "max-fps")
         options.setPlayerOptionIntValue(1, forKey: "framedrop")
-        options.setPlayerOptionIntValue(hardwareDecode != 0 ? 1 : 0, forKey: "videotoolbox_hwaccel")
+        #if targetEnvironment(simulator)
+        let effectiveHW: Int64 = 0
+        #else
+        let effectiveHW: Int64 = hardwareDecode != 0 ? 1 : 0
+        #endif
+        options.setPlayerOptionIntValue(effectiveHW, forKey: "videotoolbox_hwaccel")
         options.setPlayerOptionIntValue(1, forKey: "soundtouch")
-        options.setPlayerOptionIntValue(1, forKey: "enable-accurate-seek")
+        // 对齐 mpv 的 hr-seek=no：按关键帧快跳，避免长 GOP 视频 seek 后逐帧解码丢弃拖慢 1~2s
+        options.setPlayerOptionIntValue(0, forKey: "enable-accurate-seek")
         options.setPlayerOptionIntValue(1, forKey: "packet-buffering")
+        options.setPlayerOptionIntValue(100, forKey: "first-high-water-mark-ms")
         options.setPlayerOptionIntValue(1, forKey: "start-on-prepared")
         if startAtSeconds > 1 {
             options.setPlayerOptionIntValue(Int64(startAtSeconds * 1000.0), forKey: "seek-at-start")
         }
 
-        // 网络与 TLS 兼容（聚合源常有自签/过期证书与短连接）
+        // 对齐 mpv 探测与网络策略：
+        // - allowed_extensions/allowed_segment_extensions=ALL 放行国内/海外 CDN 伪装成 .png/.jpg 的 HLS 分片；
+        // - http_persistent=0 消除 HTTPS HLS 分片复用半关连接报 Invalid argument 重试；
+        // - probesize=128KB / analyzeduration=0.5s 缩短首帧探测耗时。
+        options.setFormatOptionValue("ALL", forKey: "allowed_extensions")
+        options.setFormatOptionValue("ALL", forKey: "allowed_segment_extensions")
+        options.setFormatOptionIntValue(0, forKey: "extension_picky")
+        options.setFormatOptionIntValue(131072, forKey: "probesize")
+        options.setFormatOptionIntValue(500_000, forKey: "analyzeduration")
         options.setFormatOptionIntValue(1, forKey: "reconnect")
-        options.setFormatOptionIntValue(1, forKey: "reconnect_streamed")
-        options.setFormatOptionIntValue(3, forKey: "reconnect_delay_max")
-        options.setFormatOptionIntValue(15 * 1000 * 1000, forKey: "timeout")
+        options.setFormatOptionIntValue(1, forKey: "reconnect_on_network_error")
+        options.setFormatOptionIntValue(1, forKey: "reconnect_delay_max")
+        options.setFormatOptionIntValue(2, forKey: "reconnect_max_retries")
+        options.setFormatOptionIntValue(10 * 1000 * 1000, forKey: "timeout")
         options.setFormatOptionIntValue(0, forKey: "tls_verify")
-        options.setFormatOptionIntValue(1, forKey: "http_persistent")
+        options.setFormatOptionIntValue(0, forKey: "http_persistent")
 
         var customUA: String?
         var headerLines: [String] = []
@@ -393,9 +409,8 @@ public func mm_fs_create_and_load(
                 headerLines.append("\(trimmedKey): \(v)")
             }
         }
-        if let customUA, !customUA.isEmpty {
-            options.setFormatOptionValue(customUA, forKey: "user_agent")
-        }
+        let defaultBrowserUA = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+        options.setFormatOptionValue((customUA?.isEmpty == false) ? customUA! : defaultBrowserUA, forKey: "user_agent")
         if !headerLines.isEmpty {
             options.setFormatOptionValue(headerLines.joined(separator: "\r\n") + "\r\n", forKey: "headers")
         }
@@ -403,7 +418,7 @@ public func mm_fs_create_and_load(
         let player = FSPlayer(content: urlString, options: options)
         player.shouldAutoplay = (shouldAutoplay != 0)
         player.playbackRate = max(0.25, min(playbackRate, 3.0))
-        player.enableAccurateSeek(true)
+        player.enableAccurateSeek(false)
 
         if #available(iOS 16.0, *), let renderer = player.view as? any FSVideoRenderingProtocol {
             renderer.allowHDRDirectDisplay = true

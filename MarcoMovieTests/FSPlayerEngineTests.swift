@@ -72,4 +72,297 @@ final class FSPlayerEngineTests: XCTestCase {
             duration: 120, videoWidth: 1920, videoHeight: 1080
         ))
     }
+
+    /// 真实片源同线 A/B 对比（仅当环境变量 MM_LIVE_FS_BENCH=1 时执行，日常离线单测自动跳过）：
+    /// 解析《云初令》全部线路真实直链，挂载真实 UIWindow 表面，逐线交替实测
+    /// FSPlayer 与 MPV 的首帧耗时、分辨率、播控推进、Seek 落点与暂停/倍速恢复。
+    @MainActor
+    func testLiveYunChuLingFSPlayerVsMPV() async throws {
+        guard ProcessInfo.processInfo.environment["MM_LIVE_FS_BENCH"] == "1" else {
+            return
+        }
+        guard PlayerEngineSelection.isFSAvailable, PlayerEngineSelection.isMPVAvailable else {
+            XCTFail("需要同时启用 MM_FS_ENGINE 与 MM_MPV_ENGINE")
+            return
+        }
+
+        // 1. 定位《云初令》所属 httpCms 源（优先模拟器现有「私人定制」）
+        let store = AppStore.shared
+        guard let source = store.sources.first(where: { $0.name.contains("私人定制") })
+            ?? store.sources.first(where: { $0.kind == .httpCms }) else {
+            XCTFail("未找到可用 httpCms 源")
+            return
+        }
+        let sourceEngine = EngineRegistry.shared.engine(for: source)
+        let searchItems = (try? await sourceEngine.search(config: source, keyword: "云初令", page: 1)) ?? []
+        let targetItem: MediaItem
+        if let hit = searchItems.first(where: { $0.title.contains("云初令") }) ?? searchItems.first {
+            targetItem = hit
+        } else {
+            let home = try await sourceEngine.home(config: source)
+            guard let hit = home.items.first(where: { $0.title.contains("云初令") }) ?? home.items.first else {
+                XCTFail("源 \(source.name) 未返回片源")
+                return
+            }
+            targetItem = hit
+        }
+
+        let detail = try await sourceEngine.detail(config: source, itemId: targetItem.id)
+        XCTAssertFalse(detail.lines.isEmpty, "详情未返回线路")
+        print("LIVEBENCH_HEADER source=\(source.name) title=\(targetItem.title) lines=\(detail.lines.count)")
+
+        // 2. 挂载真实可见 UIWindow 渲染宿主（保证 isSurfaceReady == true）
+        guard let windowScene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first,
+              let keyWindow = windowScene.windows.first(where: { $0.isKeyWindow }) ?? windowScene.windows.first else {
+            XCTFail("未找到模拟器 UIWindow")
+            return
+        }
+        let hostView = UIView(frame: CGRect(x: 0, y: 80, width: 390, height: 220))
+        hostView.backgroundColor = .black
+        keyWindow.addSubview(hostView)
+        keyWindow.bringSubviewToFront(hostView)
+        defer { hostView.removeFromSuperview() }
+
+        struct RunMetrics {
+            let engine: String
+            let ok: Bool
+            let ttffMs: Int
+            let size: String
+            let duration: Double
+            let decodeMode: String
+            let posAdvance: Double
+            let seekOk: Bool
+            let seekMs: Int
+            let seekTarget: Double
+            let seekLanded: Double
+            let pauseResumeOk: Bool
+            let error: String
+        }
+
+        func runFS(result: PlayResult) async -> RunMetrics {
+            let eng = FSPlayerEngine()
+            eng.containerView.frame = hostView.bounds
+            eng.containerView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            hostView.addSubview(eng.containerView)
+            hostView.layoutIfNeeded()
+            eng.containerView.refreshSurfaceReady()
+            defer {
+                eng.stop()
+                eng.containerView.removeFromSuperview()
+            }
+
+            let t0 = CFAbsoluteTimeGetCurrent()
+            eng.play()
+            eng.load(result: result, startAt: 0)
+            eng.play()
+
+            var ttffMs = -1
+            while CFAbsoluteTimeGetCurrent() - t0 < 15.0 {
+                if eng.hasFirstFrame {
+                    ttffMs = Int((CFAbsoluteTimeGetCurrent() - t0) * 1000)
+                    break
+                }
+                if eng.errorMessage != nil { break }
+                try? await Task.sleep(nanoseconds: 50_000_000)
+            }
+            guard ttffMs >= 0 else {
+                return RunMetrics(
+                    engine: "FSPlayer", ok: false, ttffMs: -1, size: "0x0", duration: eng.duration,
+                    decodeMode: eng.activeDecodeMode, posAdvance: 0, seekOk: false, seekMs: -1,
+                    seekTarget: 0, seekLanded: 0, pauseResumeOk: false,
+                    error: eng.errorMessage ?? "timeout(>15s)"
+                )
+            }
+
+            let pos0 = eng.currentTime
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            let posAfter = eng.currentTime
+            let advance = max(0, posAfter - pos0)
+            let dur = eng.duration
+            let sizeStr = "\(Int(eng.videoSize.width))x\(Int(eng.videoSize.height))"
+            let dec = eng.activeDecodeMode
+
+            // Seek 实测
+            var seekOk = false
+            var seekMs = -1
+            var seekLanded = 0.0
+            let seekTarget = dur > 90 ? 60.0 : (dur > 30 ? dur * 0.3 : 15.0)
+            if dur > 20 {
+                let s0 = CFAbsoluteTimeGetCurrent()
+                eng.seek(to: seekTarget)
+                while CFAbsoluteTimeGetCurrent() - s0 < 8.0 {
+                    let cur = eng.currentTime
+                    // 避开乐观 seekHold（currentTime == seekTarget），必须等真实播放时间推进离开目标点才算真落点
+                    if abs(cur - seekTarget) > 0.25, abs(cur - seekTarget) <= 15.0, eng.isPlaying, !eng.isBuffering {
+                        seekMs = Int((CFAbsoluteTimeGetCurrent() - s0) * 1000)
+                        seekLanded = cur
+                        break
+                    }
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                }
+                if seekMs >= 0 {
+                    let p1 = eng.currentTime
+                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                    let p2 = eng.currentTime
+                    seekLanded = p2
+                    seekOk = (p2 - p1) >= 0.4
+                }
+            }
+
+            // 暂停 / 1.5x 恢复实测
+            eng.pause()
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            let pausedOk = !eng.isPlaying
+            let pPause = eng.currentTime
+            eng.setRate(1.5)
+            eng.play()
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            let resumedOk = eng.isPlaying && (eng.currentTime - pPause) >= 0.6
+
+            return RunMetrics(
+                engine: "FSPlayer", ok: true, ttffMs: ttffMs, size: sizeStr, duration: dur,
+                decodeMode: dec, posAdvance: advance, seekOk: seekOk, seekMs: seekMs,
+                seekTarget: seekTarget, seekLanded: seekLanded,
+                pauseResumeOk: pausedOk && resumedOk, error: ""
+            )
+        }
+
+        func runMPV(result: PlayResult) async -> RunMetrics {
+            let eng = MPVPlayerEngine()
+            eng.metalView.frame = hostView.bounds
+            eng.metalView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            hostView.addSubview(eng.metalView)
+            hostView.layoutIfNeeded()
+            eng.metalView.refreshSurfaceReady()
+            defer {
+                eng.stop()
+                eng.metalView.removeFromSuperview()
+            }
+
+            let t0 = CFAbsoluteTimeGetCurrent()
+            eng.play()
+            eng.load(result: result, startAt: 0)
+            eng.play()
+
+            var ttffMs = -1
+            while CFAbsoluteTimeGetCurrent() - t0 < 15.0 {
+                if eng.hasFirstFrame {
+                    ttffMs = Int((CFAbsoluteTimeGetCurrent() - t0) * 1000)
+                    break
+                }
+                if eng.errorMessage != nil { break }
+                try? await Task.sleep(nanoseconds: 50_000_000)
+            }
+            guard ttffMs >= 0 else {
+                return RunMetrics(
+                    engine: "mpv", ok: false, ttffMs: -1, size: "0x0", duration: eng.duration,
+                    decodeMode: eng.activeDecodeMode, posAdvance: 0, seekOk: false, seekMs: -1,
+                    seekTarget: 0, seekLanded: 0, pauseResumeOk: false,
+                    error: eng.errorMessage ?? "timeout(>15s)"
+                )
+            }
+
+            let pos0 = eng.currentTime
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            let posAfter = eng.currentTime
+            let advance = max(0, posAfter - pos0)
+            let dur = eng.duration
+            let sizeStr = "\(Int(eng.videoSize.width))x\(Int(eng.videoSize.height))"
+            let dec = eng.activeDecodeMode
+
+            var seekOk = false
+            var seekMs = -1
+            var seekLanded = 0.0
+            let seekTarget = dur > 90 ? 60.0 : (dur > 30 ? dur * 0.3 : 15.0)
+            if dur > 20 {
+                let s0 = CFAbsoluteTimeGetCurrent()
+                eng.seek(to: seekTarget)
+                while CFAbsoluteTimeGetCurrent() - s0 < 8.0 {
+                    let cur = eng.currentTime
+                    // 避开乐观 seekHold（currentTime == seekTarget），必须等真实播放时间推进离开目标点才算真落点
+                    if abs(cur - seekTarget) > 0.25, abs(cur - seekTarget) <= 15.0, eng.isPlaying, !eng.isBuffering {
+                        seekMs = Int((CFAbsoluteTimeGetCurrent() - s0) * 1000)
+                        seekLanded = cur
+                        break
+                    }
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                }
+                if seekMs >= 0 {
+                    let p1 = eng.currentTime
+                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                    let p2 = eng.currentTime
+                    seekLanded = p2
+                    seekOk = (p2 - p1) >= 0.4
+                }
+            }
+
+            eng.pause()
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            let pausedOk = !eng.isPlaying
+            let pPause = eng.currentTime
+            eng.setRate(1.5)
+            eng.play()
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            let resumedOk = eng.isPlaying && (eng.currentTime - pPause) >= 0.6
+
+            return RunMetrics(
+                engine: "mpv", ok: true, ttffMs: ttffMs, size: sizeStr, duration: dur,
+                decodeMode: dec, posAdvance: advance, seekOk: seekOk, seekMs: seekMs,
+                seekTarget: seekTarget, seekLanded: seekLanded,
+                pauseResumeOk: pausedOk && resumedOk, error: ""
+            )
+        }
+
+        // 3. 逐线解析 + 交替顺序实测（偶数先 FS 后 MPV，奇数先 MPV 后 FS，抵消 CDN 预热偏差）
+        var fsSuccess = 0
+        var mpvSuccess = 0
+        var reportLines: [String] = []
+        for (idx, line) in detail.lines.enumerated() {
+            guard let ep = line.episodes.first else { continue }
+            do {
+                let raw = try await sourceEngine.play(config: source, episode: ep)
+                let resolved = await PlayURLPreResolver.resolveIfNeeded(raw, timeout: 2.0)
+                let fmt = resolved.format ?? URL(string: resolved.url)?.pathExtension ?? "?"
+                let host = URL(string: resolved.url)?.host ?? "?"
+                let fsFirst = (idx % 2 == 0)
+                let fsM: RunMetrics
+                let mpvM: RunMetrics
+                if fsFirst {
+                    fsM = await runFS(result: resolved)
+                    try? await Task.sleep(nanoseconds: 400_000_000)
+                    mpvM = await runMPV(result: resolved)
+                } else {
+                    mpvM = await runMPV(result: resolved)
+                    try? await Task.sleep(nanoseconds: 400_000_000)
+                    fsM = await runFS(result: resolved)
+                }
+                if fsM.ok { fsSuccess += 1 }
+                if mpvM.ok { mpvSuccess += 1 }
+                let row = String(
+                    format: "LIVEBENCH_ROW idx=%d line=%@ order=%@ fmt=%@ host=%@ | FS: ok=%@ ttff=%dms size=%@ dur=%.0fs adv=%.2fs seek=%@(%dms->%.1fs) pr=%@ err=%@ | MPV: ok=%@ ttff=%dms size=%@ dur=%.0fs adv=%.2fs seek=%@(%dms->%.1fs) pr=%@ err=%@",
+                    idx, line.name, fsFirst ? "FS->MPV" : "MPV->FS", fmt, host,
+                    fsM.ok ? "Y" : "N", fsM.ttffMs, fsM.size, fsM.duration, fsM.posAdvance,
+                    fsM.seekOk ? "Y" : "N", fsM.seekMs, fsM.seekLanded, fsM.pauseResumeOk ? "Y" : "N", fsM.error,
+                    mpvM.ok ? "Y" : "N", mpvM.ttffMs, mpvM.size, mpvM.duration, mpvM.posAdvance,
+                    mpvM.seekOk ? "Y" : "N", mpvM.seekMs, mpvM.seekLanded, mpvM.pauseResumeOk ? "Y" : "N", mpvM.error
+                )
+                print(row)
+                reportLines.append(row)
+                try? await Task.sleep(nanoseconds: 300_000_000)
+            } catch {
+                let row = "LIVEBENCH_ROW idx=\(idx) line=\(line.name) RESOLVE_ERR=\(error.localizedDescription)"
+                print(row)
+                reportLines.append(row)
+            }
+        }
+        let summary = "LIVEBENCH_SUMMARY total=\(detail.lines.count) fs_ok=\(fsSuccess) mpv_ok=\(mpvSuccess)"
+        print(summary)
+        reportLines.append(summary)
+
+        if let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
+            let outURL = docs.appendingPathComponent("fs-vs-mpv-bench.txt")
+            try? reportLines.joined(separator: "\n").write(to: outURL, atomically: true, encoding: .utf8)
+        }
+        XCTAssertGreaterThan(fsSuccess, 0, "FSPlayer 至少应成功播放 1 条真实线路")
+    }
 }
