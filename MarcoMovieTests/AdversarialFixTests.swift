@@ -634,7 +634,7 @@ final class AdversarialFixTests: XCTestCase {
         XCTAssertNotEqual(disabled, AppSettings())
 
         // 2. 选项构造与 hwdec-current 状态标签映射。
-        XCTAssertEqual(MPVPlayerEngine.hardwareDecodeOption(enabled: true, isSimulator: false), "videotoolbox")
+        XCTAssertEqual(MPVPlayerEngine.hardwareDecodeOption(enabled: true, isSimulator: false), "videotoolbox,videotoolbox-copy")
         XCTAssertEqual(MPVPlayerEngine.hardwareDecodeOption(enabled: false, isSimulator: false), "no")
         XCTAssertEqual(MPVPlayerEngine.hardwareDecodeOption(enabled: true, isSimulator: true), "no")
         XCTAssertEqual(MPVPlayerEngine.decodeModeLabel(hwdecCurrent: "videotoolbox"), "VT硬解")
@@ -644,7 +644,7 @@ final class AdversarialFixTests: XCTestCase {
         XCTAssertEqual(MPVPlayerEngine.decodeModeLabel(hwdecCurrent: nil), "软解")
 
         let deviceOpts = Dictionary(uniqueKeysWithValues: MPVPlayerEngine.playbackTuningOptions(hardwareDecodeEnabled: true, isSimulator: false))
-        XCTAssertEqual(deviceOpts["hwdec"], "videotoolbox")
+        XCTAssertEqual(deviceOpts["hwdec"], "videotoolbox,videotoolbox-copy")
         XCTAssertEqual(deviceOpts["hwdec-codecs"], "all")
         XCTAssertEqual(deviceOpts["scale"], "bilinear")
         XCTAssertEqual(deviceOpts["cscale"], "bilinear")

@@ -223,11 +223,21 @@ final class AppStore: ObservableObject {
             history = file.history
             downloads = file.downloads
             settings = file.settings
+            var migratedHWDec = false
+            let hwDecMigrationKey = "mm.migratedDefaultHWDecV1"
+            if !UserDefaults.standard.bool(forKey: hwDecMigrationKey) {
+                UserDefaults.standard.set(true, forKey: hwDecMigrationKey)
+                if !settings.mpvHardwareDecode {
+                    settings.mpvHardwareDecode = true
+                    migratedHWDec = true
+                    AppLogger.shared.log("STORE", "一次性迁移恢复全引擎默认硬解 (mpvHardwareDecode=true)")
+                }
+            }
             cloudAccounts = file.cloudAccounts
             currentSourceId = file.currentSourceId
             let beforeReconcile = currentSourceId
             reconcileCurrentSource()
-            let reconciledChanged = (beforeReconcile != currentSourceId)
+            let reconciledChanged = (beforeReconcile != currentSourceId) || migratedHWDec
             AppLogger.shared.log("STORE", "已加载 store.json v\(file.version)：源 \(sources.count) / 收藏 \(favorites.count) / 历史 \(history.count)")
 
             // 仅对旧版本迁移或回落修正了失效源 ID 时才异步写盘；正常冷启动零磁盘写回。

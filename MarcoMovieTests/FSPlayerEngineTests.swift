@@ -82,6 +82,49 @@ final class FSPlayerEngineTests: XCTestCase {
         ))
     }
 
+    func testFSDecodeLabelAndDisplayLinkFrameRateUnlock() {
+        // FSPlayer 1.1.5 真硬解返回 "avcodec-hw x.y.z"，软解返回 "avcodec x.y.z"
+        XCTAssertEqual(
+            FSPlayerEngine.decodeModeLabel(vdecoder: "avcodec-hw 62.28.102", isSimulator: false, hardwareDecodePreferred: true),
+            "VT硬解"
+        )
+        XCTAssertEqual(
+            FSPlayerEngine.decodeModeLabel(vdecoder: "VideoToolbox", isSimulator: false, hardwareDecodePreferred: true),
+            "VT硬解"
+        )
+        XCTAssertEqual(
+            FSPlayerEngine.decodeModeLabel(vdecoder: "avcodec 62.28.102", isSimulator: false, hardwareDecodePreferred: true),
+            "软解"
+        )
+        XCTAssertEqual(
+            FSPlayerEngine.decodeModeLabel(vdecoder: "N/A", isSimulator: false, hardwareDecodePreferred: true),
+            "VT硬解"
+        )
+        XCTAssertEqual(
+            FSPlayerEngine.decodeModeLabel(vdecoder: "avcodec-hw 62.28.102", isSimulator: true, hardwareDecodePreferred: true),
+            "软解"
+        )
+
+        // 真运行时校验：FSMetalView 内部 FSDisplayLinkWrapper 的 CADisplayLink 不再锁在 30fps，已解锁至 >= 60fps
+        guard PlayerEngineSelection.isFSAvailable else { return }
+        let engine = FSPlayerEngine()
+        engine.load(result: PlayResult(url: "http://127.0.0.1:1/nonexistent.mp4", format: "mp4"), startAt: 0)
+        defer { engine.stop() }
+        guard let playerView = engine.containerView.subviews.first else {
+            XCTFail("FSPlayer player.view 未挂载到 containerView")
+            return
+        }
+        let wrapperSel = Selector(("displayLinkWrapper"))
+        XCTAssertTrue(playerView.responds(to: wrapperSel), "FSMetalView 应暴露 displayLinkWrapper")
+        let wrapper = playerView.value(forKey: "displayLinkWrapper") as? NSObject
+        let link = wrapper?.value(forKey: "displayLink") as? CADisplayLink
+        XCTAssertNotNil(link, "FSDisplayLinkWrapper 应持有 CADisplayLink")
+        if #available(iOS 15.0, *), let link {
+            XCTAssertGreaterThanOrEqual(link.preferredFrameRateRange.preferred ?? 0, Float(60), "CADisplayLink preferred 刷新率应已从 30fps 解锁至 >=60fps")
+            XCTAssertGreaterThanOrEqual(link.preferredFrameRateRange.maximum, Float(60), "CADisplayLink maximum 刷新率应 >=60fps")
+        }
+    }
+
     /// 真实片源同线 A/B 对比（仅当环境变量 MM_LIVE_FS_BENCH=1 时执行，日常离线单测自动跳过）：
     /// 解析《云初令》全部线路真实直链，挂载真实 UIWindow 表面，逐线交替实测
     /// FSPlayer 与 MPV 的首帧耗时、分辨率、播控推进、Seek 落点与暂停/倍速恢复。

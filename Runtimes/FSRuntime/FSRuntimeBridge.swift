@@ -74,6 +74,11 @@ private final class FSInstanceBox: NSObject {
         return ""
     }
 
+    private func isHardwareDecoderLabel(_ vdecoder: String) -> Bool {
+        let lower = vdecoder.lowercased()
+        return lower.contains("-hw") || lower.contains("videotoolbox")
+    }
+
     private func installObservers() {
         let nc = NotificationCenter.default
         let obj = player
@@ -86,7 +91,8 @@ private final class FSInstanceBox: NSObject {
             guard let self, !self.destroyed else { return }
             let dur = self.player.duration
             let vdec = self.activeDecoderLabel()
-            let isHW: Int64 = vdec.lowercased().contains("videotoolbox") ? 1 : 0
+            let isHW: Int64 = self.isHardwareDecoderLabel(vdec) ? 1 : 0
+            unlockDisplayLinkFrameRate(for: self.player.view)
             self.emit(1, intVal: isHW, d1: dur.isFinite ? max(dur, 0) : 0, text: vdec)
             let size = self.player.naturalSize
             if size.width > 0 && size.height > 0 {
@@ -111,7 +117,9 @@ private final class FSInstanceBox: NSObject {
             let latencyMs = Double(self.player.monitor.firstVideoFrameLatency)
             let dur = self.player.duration
             let vdec = self.activeDecoderLabel()
-            self.emit(2, d1: latencyMs, d2: dur.isFinite ? max(dur, 0) : 0, text: vdec)
+            let fpsX100 = Int64((max(Double(self.player.fpsInMeta), 0) * 100.0).rounded())
+            unlockDisplayLinkFrameRate(for: self.player.view)
+            self.emit(2, intVal: fpsX100, d1: latencyMs, d2: dur.isFinite ? max(dur, 0) : 0, text: vdec)
             let size = self.player.naturalSize
             if size.width > 0 && size.height > 0 {
                 self.emit(6, d1: Double(size.width), d2: Double(size.height))
@@ -312,6 +320,30 @@ private func applyAspectMode(_ mode: Int32, to player: FSPlayer) {
     renderer?.setNeedsRefreshCurrentPic()
 }
 
+/// 解锁 FSPlayer 1.1.5 内部 FSDisplayLinkWrapper 硬编码的 `CAFrameRateRange(1, 60, preferred: 30)` 30fps 节拍锁：
+/// FSMetalView 内部在无新帧时会直接命中 `currentFrame === lastDrawnFrame` 零绘制返回，
+/// 抬升 DisplayLink 刷新上限到屏幕真实最大刷新率（ProMotion 120Hz / 普通屏 60Hz）既几乎零 GPU 额外开销，
+/// 又能彻底释放真 60/120fps 片源，并将 24/25fps 片源的显示量化抖动从 33.3ms 降到 8.3ms。
+private func unlockDisplayLinkFrameRate(for playerView: UIView) {
+    let wrapperSel = Selector(("displayLinkWrapper"))
+    guard playerView.responds(to: wrapperSel),
+          let wrapper = playerView.value(forKey: "displayLinkWrapper") as? NSObject else { return }
+    let linkSel = Selector(("displayLink"))
+    guard wrapper.responds(to: linkSel),
+          let displayLink = wrapper.value(forKey: "displayLink") as? CADisplayLink else { return }
+    let screenMax = playerView.window?.screen.maximumFramesPerSecond ?? UIScreen.main.maximumFramesPerSecond
+    let maxFps = max(60, screenMax)
+    if #available(iOS 15.0, *) {
+        let minFps: Float = maxFps >= 120 ? 60 : 30
+        let target = CAFrameRateRange(minimum: minFps, maximum: Float(maxFps), preferred: Float(maxFps))
+        if displayLink.preferredFrameRateRange != target {
+            displayLink.preferredFrameRateRange = target
+        }
+    } else {
+        displayLink.preferredFramesPerSecond = maxFps
+    }
+}
+
 private func attachPlayerView(_ playerView: UIView, to container: UIView) {
     for sub in container.subviews where sub !== playerView {
         sub.removeFromSuperview()
@@ -324,6 +356,7 @@ private func attachPlayerView(_ playerView: UIView, to container: UIView) {
     } else if playerView.frame != container.bounds {
         playerView.frame = container.bounds
     }
+    unlockDisplayLinkFrameRate(for: playerView)
 }
 
 @_cdecl("mm_fs_version")
@@ -373,9 +406,10 @@ public func mm_fs_create_and_load(
         options.pictureInPictureEnabled = true
         options.currentPlaybackTimeNotificationInterval = 0.25
 
-        // 解锁 60/120fps（optionsByDefault 默认 max-fps=30 且 framedrop=0）
+        // 解锁 60/120fps（optionsByDefault 默认 max-fps=30、framedrop=0、video-pictq-size=3）
         options.setPlayerOptionIntValue(120, forKey: "max-fps")
         options.setPlayerOptionIntValue(1, forKey: "framedrop")
+        options.setPlayerOptionIntValue(6, forKey: "video-pictq-size")
         #if targetEnvironment(simulator)
         let effectiveHW: Int64 = 0
         #else
@@ -439,6 +473,8 @@ public func mm_fs_create_and_load(
         if let containerViewPtr {
             let container = Unmanaged<UIView>.fromOpaque(containerViewPtr).takeUnretainedValue()
             attachPlayerView(player.view, to: container)
+        } else {
+            unlockDisplayLinkFrameRate(for: player.view)
         }
 
         let handleId = FSRuntimeRegistry.shared.allocateId()

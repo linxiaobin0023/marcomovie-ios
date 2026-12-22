@@ -523,6 +523,7 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
         seekHoldTarget = nil
         seekHoldDeadline = nil
         state = .idle
+        metalView.setPlaybackActive(false)
         mpvQueue.async { [weak self] in
             guard let self else { return }
             self.eventGeneration = generation
@@ -961,8 +962,9 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
                         guard let self, let mpv = self.mpv, let api = self.api else { return }
                         _ = api.setPropertyString(mpv, "demuxer-readahead-secs", "20")
                         let hwdecRaw = self.readPropertyStringOnQueue(mpv: mpv, api: api, name: "hwdec-current") ?? "no"
+                        let fpsRaw = self.readPropertyStringOnQueue(mpv: mpv, api: api, name: "container-fps") ?? "?"
                         let label = Self.decodeModeLabel(hwdecCurrent: hwdecRaw)
-                        AppLogger.shared.log("PLAYER", "mpv 首帧(playback-restart) load→首帧=\(ms)ms decode=\(label)(hwdec-current=\(hwdecRaw))")
+                        AppLogger.shared.log("PLAYER", "mpv 首帧(playback-restart) load→首帧=\(ms)ms fps=\(fpsRaw) decode=\(label)(hwdec-current=\(hwdecRaw))")
                     }
                 }
                 self.refreshState()
@@ -1047,6 +1049,7 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
         if isBuffering != nextBuffering { isBuffering = nextBuffering }
         let nextPlaying = fileLoaded && !isPaused && !pausedForCache
         if isPlaying != nextPlaying { isPlaying = nextPlaying }
+        metalView.setPlaybackActive(nextPlaying)
         // hasFirstFrame 只由 PLAYBACK_RESTART + 表面 ready 决定（见上），
         // isPlaying 为真但表面未挂载时画面仍是黑的，不能假报出画。
         guard fileLoaded, errorMessage == nil else { return }
@@ -1143,7 +1146,55 @@ final class MPVMetalView: UIView {
     /// 只按表面宽缩放画面仍是小窗大小的一条。
     var videoSize: CGSize = .zero
 
+    private var playbackActive = false
+    private var refreshKeepAliveLink: CADisplayLink?
+    private final class DisplayLinkProxy {
+        @objc func tick(_ link: CADisplayLink) {}
+    }
+    private let displayLinkProxy = DisplayLinkProxy()
+
+    deinit {
+        refreshKeepAliveLink?.invalidate()
+        refreshKeepAliveLink = nil
+    }
+
+    /// 播放期间向 ProMotion 声明屏幕最高刷新率（暂停/离窗即停，零额外绘制开销），
+    /// 避免裸 CAMetalLayer 播 24/25fps 时被系统 VRR 降档到 30/48Hz 或频繁跳档造成拖影抖动。
+    func setPlaybackActive(_ active: Bool) {
+        playbackActive = active
+        updateRefreshKeepAlive()
+    }
+
+    private func updateRefreshKeepAlive() {
+        let shouldRun = playbackActive && window != nil
+        if shouldRun {
+            let link: CADisplayLink
+            if let existing = refreshKeepAliveLink {
+                link = existing
+            } else {
+                let created = CADisplayLink(target: displayLinkProxy, selector: #selector(DisplayLinkProxy.tick(_:)))
+                created.add(to: .main, forMode: .common)
+                refreshKeepAliveLink = created
+                link = created
+            }
+            let maxFps = max(60, window?.screen.maximumFramesPerSecond ?? UIScreen.main.maximumFramesPerSecond)
+            if #available(iOS 15.0, *) {
+                let minFps: Float = maxFps >= 120 ? 60 : 30
+                let range = CAFrameRateRange(minimum: minFps, maximum: Float(maxFps), preferred: Float(maxFps))
+                if link.preferredFrameRateRange != range {
+                    link.preferredFrameRateRange = range
+                }
+            } else {
+                link.preferredFramesPerSecond = maxFps
+            }
+            if link.isPaused { link.isPaused = false }
+        } else if let link = refreshKeepAliveLink, !link.isPaused {
+            link.isPaused = true
+        }
+    }
+
     private func reportSurfaceReady() {
+        updateRefreshKeepAlive()
         onSurfaceReadyChange?(window != nil && bounds.width > 1 && bounds.height > 1)
     }
 
@@ -1334,9 +1385,10 @@ extension MPVPlayerEngine {
         #endif
     }
 
-    /// 按用户偏好与运行环境生成 mpv `hwdec` 选项值（模拟器无 VideoToolbox 固定 `no`）。
+    /// 按用户偏好与运行环境生成 mpv `hwdec` 选项值（模拟器无 VideoToolbox 固定 `no`；
+    /// 真机优先零拷贝 `videotoolbox`，不兼容格式自动兜底 `videotoolbox-copy` 硬解，尽量不回退 CPU 软解）。
     static func hardwareDecodeOption(enabled: Bool, isSimulator: Bool) -> String {
-        (isSimulator || !enabled) ? "no" : "videotoolbox"
+        (isSimulator || !enabled) ? "no" : "videotoolbox,videotoolbox-copy"
     }
 
     /// 将 libmpv `hwdec-current` 真实属性值映射为面向用户的解码标签。

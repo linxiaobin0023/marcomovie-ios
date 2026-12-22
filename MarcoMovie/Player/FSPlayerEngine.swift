@@ -644,7 +644,7 @@ final class FSPlayerEngine: ObservableObject, PlayerEngine {
             if d1 > 0 { duration = d1 }
             updateDecodeLabel(raw: text)
             let prepMs = loadStartedAt.map { Int(Date().timeIntervalSince($0) * 1000) } ?? 0
-            AppLogger.shared.log("PLAYER", "FSPlayer PREPARED 耗时=\(prepMs)ms dur=\(Int(duration))s dec=\(activeDecodeMode) wantsPlay=\(wantsToPlay)")
+            AppLogger.shared.log("PLAYER", "FSPlayer PREPARED 耗时=\(prepMs)ms dur=\(Int(duration))s dec=\(activeDecodeMode)(raw=\(text ?? "")) wantsPlay=\(wantsToPlay)")
             if state == .loading {
                 state = wantsToPlay ? .playing : .ready
             }
@@ -660,7 +660,8 @@ final class FSPlayerEngine: ObservableObject, PlayerEngine {
             containerView.refreshSurfaceReady()
             hasFirstFrame = isSurfaceReady
             let wallMs = loadStartedAt.map { Int(Date().timeIntervalSince($0) * 1000) } ?? 0
-            AppLogger.shared.log("PLAYER", "FSPlayer 首帧出画 wall=\(wallMs)ms ffLatency=\(Int(d1))ms dec=\(activeDecodeMode)")
+            let fpsStr = intVal > 0 ? String(format: "%.2f", Double(intVal) / 100.0) : "?"
+            AppLogger.shared.log("PLAYER", "FSPlayer 首帧出画 wall=\(wallMs)ms ffLatency=\(Int(d1))ms fps=\(fpsStr) dec=\(activeDecodeMode)(raw=\(text ?? ""))")
             // 首帧就绪后按官方建议预备 PiP 控制器（支持后台自动画中画）
             if let api {
                 _ = api.pipPrepare(handleId)
@@ -740,18 +741,16 @@ final class FSPlayerEngine: ObservableObject, PlayerEngine {
     }
 
     private func updateDecodeLabel(raw: String?) {
-        let lower = (raw ?? "").lowercased()
-        if lower.contains("videotoolbox") {
-            activeDecodeMode = "VT硬解"
-        } else if !lower.isEmpty {
-            activeDecodeMode = "软解"
-        } else {
-            #if targetEnvironment(simulator)
-            activeDecodeMode = "软解"
-            #else
-            activeDecodeMode = AppStore.shared.settings.mpvHardwareDecode ? "VT硬解" : "软解"
-            #endif
-        }
+        #if targetEnvironment(simulator)
+        let isSim = true
+        #else
+        let isSim = false
+        #endif
+        activeDecodeMode = Self.decodeModeLabel(
+            vdecoder: raw,
+            isSimulator: isSim,
+            hardwareDecodePreferred: AppStore.shared.settings.mpvHardwareDecode
+        )
     }
 
     private func aspectCode(_ mode: PlayerAspectMode) -> Int32 {
@@ -825,3 +824,22 @@ final class FSPlayerEngine: ObservableObject, PlayerEngine {
 }
 
 #endif
+
+extension FSPlayerEngine {
+    /// 将 FSPlayer `monitor.vdecoder` 真实值（硬解为 `avcodec-hw x.y.z`，软解为 `avcodec x.y.z`）映射为解码模式标签。
+    static func decodeModeLabel(vdecoder: String?,
+                                isSimulator: Bool,
+                                hardwareDecodePreferred: Bool) -> String {
+        if isSimulator { return "软解" }
+        let lower = (vdecoder ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        if lower.contains("-hw") || lower.contains("videotoolbox") {
+            return "VT硬解"
+        }
+        if !lower.isEmpty && lower != "n/a" {
+            return "软解"
+        }
+        return hardwareDecodePreferred ? "VT硬解" : "软解"
+    }
+}
