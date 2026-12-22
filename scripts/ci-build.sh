@@ -94,13 +94,21 @@ fetch_bt() {
   echo "BTFETCH ok"
   return 0
 }
+# FS 播放引擎（实验验证）：拉取预编译 FSPlayer.xcframework（1.1.5，LGPL-2.1）。
+fetch_fs() {
+  bash scripts/fetch-fsplayer.sh || return 1
+  test -d Vendor/FSPlayer.xcframework/ios-arm64/FSPlayer.framework || return 1
+  echo "FSFETCH ok"
+  return 0
+}
 MM_SERIAL="${MM_SERIAL:-0}"
 set +e
 if [ "$MM_SERIAL" = "1" ]; then
   fetch_python > fetch-python.log 2>&1; FETCH_STATUS=$?
   fetch_csp > fetch-csp.log 2>&1; FETCH_CSP_STATUS=$?
   fetch_bt > fetch-bt.log 2>&1; FETCH_BT_STATUS=$?
-  FETCH_PID=""; FETCH_CSP_PID=""; FETCH_BT_PID=""
+  fetch_fs > fetch-fs.log 2>&1; FETCH_FS_STATUS=$?
+  FETCH_PID=""; FETCH_CSP_PID=""; FETCH_BT_PID=""; FETCH_FS_PID=""
 else
 fetch_python > fetch-python.log 2>&1 &
 FETCH_PID=$!
@@ -108,6 +116,8 @@ fetch_csp > fetch-csp.log 2>&1 &
 FETCH_CSP_PID=$!
 fetch_bt > fetch-bt.log 2>&1 &
 FETCH_BT_PID=$!
+fetch_fs > fetch-fs.log 2>&1 &
+FETCH_FS_PID=$!
 fi
 if command -v xcodegen >/dev/null 2>&1; then
   echo "XcodeGen already installed: $(xcodegen --version)"
@@ -121,6 +131,8 @@ FETCH_CSP_STATUS=0
 wait $FETCH_CSP_PID || FETCH_CSP_STATUS=$?
 FETCH_BT_STATUS=0
 wait $FETCH_BT_PID || FETCH_BT_STATUS=$?
+FETCH_FS_STATUS=0
+wait $FETCH_FS_PID || FETCH_FS_STATUS=$?
 fi
 set -e
 # 拉取失败不阻塞主构建：剥离 project.yml 的 PYTHON ENGINE 块
@@ -176,6 +188,22 @@ print('project.yml BT ENGINE 块已剥离')
 PYEOF
 else
   grep -E "BTFETCH" fetch-bt.log || true
+fi
+
+# FSPlayer 拉取失败不阻塞主构建：剥离 FS ENGINE 块降级为占位引擎。
+if [ "$FETCH_FS_STATUS" -ne 0 ]; then
+  tail -n 30 fetch-fs.log || true
+  FS_ERR=$(tail -n 15 fetch-fs.log | sed 's/%/%25/g' | tr '\n' '|' | cut -c1-2000)
+  echo "::warning title=FSFETCH::fetch-fsplayer 失败，降级为无 FSPlayer 构建。日志尾部: $FS_ERR"
+  python3 - <<'PYEOF'
+import re
+src = open('project.yml', encoding='utf-8').read()
+src = re.sub(r'[^\n]*# BEGIN FS ENGINE.*?[^\n]*# END FS ENGINE\n', '', src, flags=re.S)
+open('project.yml', 'w', encoding='utf-8').write(src)
+print('project.yml FS ENGINE 块已剥离')
+PYEOF
+else
+  grep -E "FSFETCH" fetch-fs.log || true
 fi
 
 step "Generate Xcode project"

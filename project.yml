@@ -9,6 +9,11 @@ options:
   bundleIdPrefix: app.marcomovie
   deploymentTarget:
     iOS: "16.0"
+# BEGIN FS ENGINE（scripts/fetch-fsplayer.sh 失败时整块剥离降级为占位引擎）
+settings:
+  base:
+    OTHER_SWIFT_FLAGS: "$(inherited) -D MM_FS_ENGINE"
+# END FS ENGINE
 # BEGIN MPV ENGINE（scripts/fetch-mpv.sh 失败时整块剥离降级为占位引擎）
 packages:
   MPVKit:
@@ -66,6 +71,16 @@ targets:
         embed: true
         link: false
       # END CSP JVM
+      # BEGIN FS ENGINE（scripts/fetch-fsplayer.sh 失败时整块剥离降级）
+      # FSPlayer（~21.5MB arm64 动态框架，FFmpeg 8.1.2 + Metal + VT 硬解）经 FSRuntime.framework 按需 dlopen：
+      # 宿主仅 embed 不 link，冷启动彻底保持零第三方动态库依赖。
+      - target: FSRuntime
+        embed: true
+        link: false
+      - framework: Vendor/FSPlayer.xcframework
+        embed: true
+        link: false
+      # END FS ENGINE
     postBuildScripts:
       # BEGIN PYTHON ENGINE
       - name: Install Python stdlib
@@ -82,7 +97,7 @@ targets:
             if [ -f "$BIN" ]; then
               strip -x "$BIN" 2>/dev/null || true
             fi
-            for fw in Python LibTorrent OpenSSL MPVRuntime BTRuntime CSPRuntime; do
+            for fw in Python LibTorrent OpenSSL MPVRuntime BTRuntime CSPRuntime FSPlayer FSRuntime; do
               FW_DIR="$CODESIGNING_FOLDER_PATH/Frameworks/${fw}.framework"
               FW_BIN="$FW_DIR/${fw}"
               if [ -f "$FW_BIN" ]; then
@@ -316,6 +331,67 @@ targets:
           GCC_OPTIMIZATION_LEVEL: "z"
           DEBUG_INFORMATION_FORMAT: dwarf-with-dsym
 # END CSP JVM
+# BEGIN FS ENGINE
+  # 独立动态框架：封装 FSPlayer.xcframework（FFmpeg 8.1.2 + Metal + VT 硬解），由宿主按需 dlopen 加载。
+  FSRuntime:
+    type: framework
+    platform: iOS
+    sources:
+      - path: Runtimes/FSRuntime
+    dependencies:
+      - framework: Vendor/FSPlayer.xcframework
+        embed: false
+        link: true
+      - sdk: AVFoundation.framework
+      - sdk: AVKit.framework
+      - sdk: AudioToolbox.framework
+      - sdk: CoreMedia.framework
+      - sdk: CoreVideo.framework
+      - sdk: VideoToolbox.framework
+      - sdk: Metal.framework
+      - sdk: MetalKit.framework
+      - sdk: UIKit.framework
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: app.marcomovie.ios.fsruntime
+        PRODUCT_NAME: FSRuntime
+        ARCHS: arm64
+        VALID_ARCHS: arm64
+        SWIFT_VERSION: "5.0"
+        IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+        INSTALL_PATH: "@rpath"
+        SKIP_INSTALL: YES
+        DEAD_CODE_STRIPPING: YES
+        ENABLE_DEBUG_DYLIB: NO
+        OTHER_LDFLAGS:
+          - "$(inherited)"
+          - "-Wl,-exported_symbol,_mm_fs_*"
+        FRAMEWORK_SEARCH_PATHS:
+          - "$(inherited)"
+          - "$(SRCROOT)/Vendor"
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/Frameworks"
+          - "@loader_path/Frameworks"
+          - "@loader_path/.."
+      configs:
+        Debug:
+          ENABLE_TESTABILITY: NO
+        Release:
+          ENABLE_TESTABILITY: NO
+          ENABLE_CODE_COVERAGE: NO
+          CLANG_ENABLE_CODE_COVERAGE: NO
+          CLANG_COVERAGE_MAPPING: NO
+          DEPLOYMENT_POSTPROCESSING: YES
+          STRIP_INSTALLED_PRODUCT: YES
+          STRIP_STYLE: non-global
+          STRIP_SWIFT_SYMBOLS: YES
+          SWIFT_COMPILATION_MODE: wholemodule
+          SWIFT_OPTIMIZATION_LEVEL: "-Osize"
+          GCC_OPTIMIZATION_LEVEL: "z"
+          DEBUG_INFORMATION_FORMAT: dwarf-with-dsym
+# END FS ENGINE
   # 单元测试 target：仅供本地 Xcode 运行，CI 不跑测试。
   MarcoMovieTests:
     type: bundle.unit-test
