@@ -249,6 +249,8 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
     @Published private(set) var tracks: [PlayerTrack] = []
     /// 影片分辨率（dwidth/dheight）；未知为 .zero。全屏方向按宽高比决定。
     @Published private(set) var videoSize: CGSize = .zero
+    /// 真实解码流规格（分辨率/HDR/杜比视界/帧率/编码），供小窗与全屏统一展示。
+    @Published private(set) var streamInfo = VideoStreamInfo()
     /// 首帧是否已真正出画：本代 load 已收到 PLAYBACK_RESTART
     /// 且渲染表面已挂载到窗口。引擎 isPlaying 只是状态、不能冒充
     /// 出画——表面被移交/未挂载时画面是黑的，此值必须为 false。
@@ -412,6 +414,7 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
         // 本地重置（切集防旧分辨率/首帧状态残留驱动旋转与浮层）
         // 与 Gemini 重置（缓冲清零、进度锚定起播点）取并集。
         videoSize = .zero
+        streamInfo = VideoStreamInfo()
         metalView.videoSize = .zero
         hasFirstFrame = false
         activeDecodeMode = ""
@@ -526,6 +529,7 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
         duration = 0
         bufferedTime = 0
         videoSize = .zero
+        streamInfo = VideoStreamInfo()
         metalView.videoSize = .zero
         pendingVideoWidth = 0
         pendingVideoHeight = 0
@@ -928,6 +932,14 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
                             "mpv 分辨率 \(Int(size.width))x\(Int(size.height)) "
                                 + (size.width > size.height ? "横版→横屏" : "竖版→竖屏"))
                     }
+                    let w = Int(self.pendingVideoWidth)
+                    let h = Int(self.pendingVideoHeight)
+                    if self.streamInfo.width != w || self.streamInfo.height != h {
+                        var next = self.streamInfo
+                        next.width = w
+                        next.height = h
+                        self.streamInfo = next
+                    }
                 }
             default:
                 break
@@ -1022,16 +1034,61 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
             var height: Int64 = 0
             _ = api.getPropertyInt64(mpv, "dwidth", &width)
             _ = api.getPropertyInt64(mpv, "dheight", &height)
-            guard width > 0, height > 0 else { return }
+            let fpsStr = self.readPropertyStringOnQueue(mpv: mpv, api: api, name: "container-fps")
+                ?? self.readPropertyStringOnQueue(mpv: mpv, api: api, name: "estimated-vf-fps")
+            let fps = fpsStr.flatMap(Double.init) ?? 0
+            let vCodecRaw = self.readPropertyStringOnQueue(mpv: mpv, api: api, name: "video-format")
+                ?? self.readPropertyStringOnQueue(mpv: mpv, api: api, name: "video-codec")
+            let aCodecRaw = self.readPropertyStringOnQueue(mpv: mpv, api: api, name: "audio-codec-name")
+            let gamma = self.readPropertyStringOnQueue(mpv: mpv, api: api, name: "video-params/gamma")
+            let primaries = self.readPropertyStringOnQueue(mpv: mpv, api: api, name: "video-params/primaries")
+            let colormatrix = self.readPropertyStringOnQueue(mpv: mpv, api: api, name: "video-params/colormatrix")
+            let pixFmt = self.readPropertyStringOnQueue(mpv: mpv, api: api, name: "video-params/hw-pixelformat")
+                ?? self.readPropertyStringOnQueue(mpv: mpv, api: api, name: "video-params/pixelformat")
+            let sigPeakStr = self.readPropertyStringOnQueue(mpv: mpv, api: api, name: "video-params/sig-peak")
+            let sigPeak = sigPeakStr.flatMap(Double.init) ?? 0
+
+            let info = VideoStreamInfo(
+                width: width > 0 ? Int(width) : 0,
+                height: height > 0 ? Int(height) : 0,
+                fps: fps,
+                videoCodec: VideoStreamInfo.normalizeVideoCodec(vCodecRaw),
+                audioCodec: VideoStreamInfo.normalizeAudioCodec(aCodecRaw),
+                bitDepth: VideoStreamInfo.inferBitDepth(pixelFormat: pixFmt),
+                dynamicRange: VideoStreamInfo.classifyDynamicRange(
+                    transfer: gamma,
+                    primaries: primaries,
+                    colormatrix: colormatrix,
+                    codec: vCodecRaw,
+                    sigPeak: sigPeak
+                )
+            )
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.loadGeneration == generation else { return }
-                self.pendingVideoWidth = width
-                self.pendingVideoHeight = height
-                let size = CGSize(width: CGFloat(width), height: CGFloat(height))
-                if self.videoSize != size {
-                    self.videoSize = size
-                    self.metalView.videoSize = size
-                    self.metalView.setNeedsLayout()
+                if width > 0, height > 0 {
+                    self.pendingVideoWidth = width
+                    self.pendingVideoHeight = height
+                    let size = CGSize(width: CGFloat(width), height: CGFloat(height))
+                    if self.videoSize != size {
+                        self.videoSize = size
+                        self.metalView.videoSize = size
+                        self.metalView.setNeedsLayout()
+                    }
+                }
+                var merged = self.streamInfo
+                if info.width > 0, info.height > 0 {
+                    merged.width = info.width
+                    merged.height = info.height
+                }
+                if info.fps > 0 { merged.fps = info.fps }
+                if !info.videoCodec.isEmpty { merged.videoCodec = info.videoCodec }
+                if !info.audioCodec.isEmpty { merged.audioCodec = info.audioCodec }
+                if info.bitDepth > 0 { merged.bitDepth = info.bitDepth }
+                if info.dynamicRange != .sdr || merged.dynamicRange == .sdr {
+                    merged.dynamicRange = info.dynamicRange
+                }
+                if self.streamInfo != merged {
+                    self.streamInfo = merged
                 }
             }
         }
@@ -1311,6 +1368,7 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
     }
     @Published private(set) var tracks: [PlayerTrack] = []
     @Published private(set) var videoSize: CGSize = .zero
+    @Published private(set) var streamInfo = VideoStreamInfo()
     @Published private(set) var hasFirstFrame = false
     @Published private(set) var hasPlaybackRestarted = false
     @Published private(set) var isSurfaceReady = false

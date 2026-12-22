@@ -56,8 +56,12 @@ struct PlayerControlsOverlay: View {
     var hasError: Bool = false
     /// 外部选集抽屉打开时临时隐藏主控制层，避免顶/底栏露出在抽屉背后打架。
     var suppressChrome: Bool = false
-    /// 当前解码状态文案（AVPlayer: 硬解；mpv: 来自 hwdec-current 的 VT硬解/软解）。
+    /// 当前解码状态文案（AVPlayer: 硬解；mpv/FSPlayer: VT硬解/软解）。
     var decodeModeLabel: String = ""
+    /// 真实解码流规格（分辨率/HDR/杜比视界/帧率/编码），全屏顶栏与更多面板共用。
+    var streamInfo: VideoStreamInfo = VideoStreamInfo()
+    /// 当前线路名（仅用于已实测为 HDR/10bit 时识别「臻彩」细分标识）。
+    var lineName: String = ""
     /// mpv 硬解偏好状态（用于未出帧前在面板中展示预期状态）。
     var mpvHardwareDecodeEnabled: Bool = true
     var onToggleMPVHardwareDecode: (() -> Void)? = nil
@@ -203,6 +207,34 @@ struct PlayerControlsOverlay: View {
 
                 Spacer()
 
+                if let resLabel = streamInfo.resolutionLabel {
+                    HStack(spacing: 5) {
+                        Text(resLabel)
+                            .font(.system(size: 11, weight: .heavy))
+                            .foregroundColor(.black)
+                            .padding(.horizontal, 7).frame(height: 22)
+                            .background(
+                                streamInfo.isReal4KOrAbove
+                                    ? Color(red: 0.94, green: 0.76, blue: 0.30)
+                                    : (streamInfo.resolutionTier >= 2 ? Color.white : Color.white.opacity(0.82)),
+                                in: Capsule()
+                            )
+                        if let drBadge = streamInfo.dynamicRangeBadge(lineHint: lineName) {
+                            Text(drBadge)
+                                .font(.system(size: 10.5, weight: .heavy))
+                                .foregroundColor(Color(red: 1.0, green: 0.84, blue: 0.42))
+                                .padding(.horizontal, 7).frame(height: 22)
+                                .background(Color(red: 0.95, green: 0.70, blue: 0.20).opacity(0.24), in: Capsule())
+                        }
+                        if isLandscape, streamInfo.isHighFrameRate, let fpsLabel = streamInfo.fpsLabel {
+                            Text(fpsLabel)
+                                .font(.system(size: 10.5, weight: .bold))
+                                .foregroundColor(.white.opacity(0.92))
+                                .padding(.horizontal, 7).frame(height: 22)
+                                .mmPlayerGlass(radius: 11)
+                        }
+                    }
+                }
                 if isLandscape {
                     Text(decodeModeLabel.isEmpty ? engineName : "\(engineName) · \(decodeModeLabel)")
                         .font(.system(size: 11, weight: .bold)).foregroundColor(.white.opacity(0.9))
@@ -434,6 +466,25 @@ struct PlayerControlsOverlay: View {
                             }
                         }
                         panelSection("画面与播放") {
+                            if let summary = streamInfo.detailSummary(lineHint: lineName) {
+                                HStack(spacing: 10) {
+                                    Image(systemName: "sparkles.tv")
+                                        .font(.system(size: 15, weight: .medium))
+                                        .foregroundColor(.white.opacity(0.75))
+                                        .frame(width: 24)
+                                    Text("视频规格")
+                                        .font(.system(size: 14))
+                                        .foregroundColor(.white.opacity(0.75))
+                                        .fixedSize()
+                                    Spacer(minLength: 6)
+                                    Text(summary)
+                                        .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
+                                        .foregroundColor(.white.opacity(0.92))
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                }
+                                .frame(minHeight: 38)
+                            }
                             if (engineName.lowercased() == "mpv" || engineName.lowercased() == "fsplayer"),
                                let onToggleMPVHardwareDecode {
                                 let label = decodeModeLabel.isEmpty

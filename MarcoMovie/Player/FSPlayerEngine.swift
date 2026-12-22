@@ -332,6 +332,7 @@ final class FSPlayerEngine: ObservableObject, PlayerEngine {
     }
     @Published private(set) var tracks: [PlayerTrack] = []
     @Published private(set) var videoSize: CGSize = .zero
+    @Published private(set) var streamInfo = VideoStreamInfo()
     @Published private(set) var hasFirstFrame = false
     @Published private(set) var hasPlaybackRestarted = false
     @Published private(set) var isSurfaceReady = false
@@ -420,6 +421,7 @@ final class FSPlayerEngine: ObservableObject, PlayerEngine {
         downloadSpeed = 0
         tracks = []
         videoSize = .zero
+        streamInfo = VideoStreamInfo()
         activeDecodeMode = ""
         isPictureInPictureActive = false
         seekHoldTarget = nil
@@ -530,6 +532,7 @@ final class FSPlayerEngine: ObservableObject, PlayerEngine {
         downloadSpeed = 0
         tracks = []
         videoSize = .zero
+        streamInfo = VideoStreamInfo()
         activeDecodeMode = ""
         isPictureInPictureActive = false
         seekHoldTarget = nil
@@ -720,6 +723,13 @@ final class FSPlayerEngine: ObservableObject, PlayerEngine {
         case 6: // NATURAL_SIZE
             if d1 > 0 && d2 > 0 {
                 videoSize = CGSize(width: d1, height: d2)
+                let w = Int(d1.rounded()), h = Int(d2.rounded())
+                if streamInfo.width != w || streamInfo.height != h {
+                    var next = streamInfo
+                    next.width = w
+                    next.height = h
+                    streamInfo = next
+                }
             }
         case 7: // FINISHED
             isPlaying = false
@@ -744,6 +754,49 @@ final class FSPlayerEngine: ObservableObject, PlayerEngine {
             if intVal == 0 {
                 seekHoldTarget = nil
                 seekHoldDeadline = nil
+            }
+        case 10: // STREAM_INFO
+            if let text, let data = text.data(using: .utf8),
+               let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                let w = (dict["w"] as? NSNumber)?.intValue ?? 0
+                let h = (dict["h"] as? NSNumber)?.intValue ?? 0
+                let fps = (dict["fps"] as? NSNumber)?.doubleValue ?? 0
+                let vcodec = dict["vcodec"] as? String
+                let acodec = dict["acodec"] as? String
+                let profile = dict["profile"] as? String
+                let transfer = dict["transfer"] as? String
+                let primaries = dict["primaries"] as? String
+                let pixfmt = dict["pixfmt"] as? String
+                let bpc = (dict["bpc"] as? NSNumber)?.intValue ?? 0
+                let isHDR = (dict["isHDR"] as? NSNumber)?.boolValue ?? false
+                var next = streamInfo
+                if w > 0, h > 0 {
+                    next.width = w
+                    next.height = h
+                    if videoSize == .zero { videoSize = CGSize(width: w, height: h) }
+                }
+                if fps > 0 { next.fps = fps }
+                let normV = VideoStreamInfo.normalizeVideoCodec(vcodec)
+                if !normV.isEmpty { next.videoCodec = normV }
+                let normA = VideoStreamInfo.normalizeAudioCodec(acodec)
+                if !normA.isEmpty { next.audioCodec = normA }
+                let inferredBit = VideoStreamInfo.inferBitDepth(
+                    pixelFormat: pixfmt, profile: profile, bitsPerComponent: bpc
+                )
+                if inferredBit > 0 { next.bitDepth = inferredBit }
+                let dr = VideoStreamInfo.classifyDynamicRange(
+                    transfer: transfer,
+                    primaries: primaries,
+                    codec: vcodec,
+                    profile: profile,
+                    isHDRHint: isHDR
+                )
+                if dr != .sdr || next.dynamicRange == .sdr {
+                    next.dynamicRange = dr
+                }
+                if streamInfo != next {
+                    streamInfo = next
+                }
             }
         default:
             break
@@ -799,6 +852,7 @@ final class FSPlayerEngine: ObservableObject, PlayerEngine {
     var downloadSpeed: Double { timeline.downloadSpeed }
     @Published private(set) var tracks: [PlayerTrack] = []
     @Published private(set) var videoSize: CGSize = .zero
+    @Published private(set) var streamInfo = VideoStreamInfo()
     @Published private(set) var hasFirstFrame = false
     @Published private(set) var hasPlaybackRestarted = false
     @Published private(set) var isSurfaceReady = false

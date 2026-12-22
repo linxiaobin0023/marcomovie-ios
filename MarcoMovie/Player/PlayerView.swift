@@ -97,6 +97,8 @@ struct PlayerView: View {
     var onEpisodeCommitted: ((PlayLine, PlayEpisode, PlayResult) -> Void)? = nil
     /// 首帧确认出画回调（供详情页记录本源偏好线路）。
     var onFirstFrameConfirmed: ((String) -> Void)? = nil
+    /// 真实解码流规格回调（供详情页回标各线路真实画质）。
+    var onStreamInfoDetected: ((String, VideoStreamInfo) -> Void)? = nil
     /// 当前源 id（缺网盘 Cookie 弹窗冷却键；无选集上下文时为空）。
     var sourceId: String = ""
 
@@ -231,6 +233,7 @@ struct PlayerView: View {
          initialDidAutoFallback: Bool = false,
          onEpisodeCommitted: ((PlayLine, PlayEpisode, PlayResult) -> Void)? = nil,
          onFirstFrameConfirmed: ((String) -> Void)? = nil,
+         onStreamInfoDetected: ((String, VideoStreamInfo) -> Void)? = nil,
          onPreloadNextEpisode: ((PlayLine, PlayEpisode) -> Void)? = nil,
          sourceId: String = "") {
         self.mediaTitle = mediaTitle ?? title
@@ -251,6 +254,7 @@ struct PlayerView: View {
         self.returnsToInline = returnsToInline
         self.onEpisodeCommitted = onEpisodeCommitted
         self.onFirstFrameConfirmed = onFirstFrameConfirmed
+        self.onStreamInfoDetected = onStreamInfoDetected
         let resolvedSession = session ?? PlayerSession()
         _ownedSession = StateObject(wrappedValue: resolvedSession)
         // 本地共享引擎优先：详情小窗实际在播的是 sharedAVEngine，
@@ -383,6 +387,16 @@ struct PlayerView: View {
         case .fsPlayer: return fsEngine.activeDecodeMode
         }
     }
+    private var activeStreamInfo: VideoStreamInfo {
+        switch kind {
+        case .avPlayer: return avEngine.streamInfo
+        case .mpv: return mpvEngine.streamInfo
+        case .fsPlayer: return fsEngine.streamInfo
+        }
+    }
+    private var currentLineName: String {
+        lines.indices.contains(currentLineIndex) ? lines[currentLineIndex].name : ""
+    }
 
     /// 按影片宽高比定向：宽>高横屏，否则竖屏。类别未变不重复请求。
     private func orientToVideoAspect(_ size: CGSize) {
@@ -483,6 +497,8 @@ struct PlayerView: View {
                 hasError: errorMessage != nil,
                 suppressChrome: showEpisodes,
                 decodeModeLabel: activeDecodeModeLabel,
+                streamInfo: activeStreamInfo,
+                lineName: currentLineName,
                 mpvHardwareDecodeEnabled: mpvHardwareDecodeEnabled,
                 onToggleMPVHardwareDecode: { toggleMPVHardwareDecode() }
             )
@@ -626,6 +642,11 @@ struct PlayerView: View {
             // 分辨率一到就按宽高比定向，不再固定延迟后无条件横屏。
             if isViewVisible { orientToVideoAspect(size) }
         }
+        .onChange(of: activeStreamInfo) { info in
+            if info.hasResolution, !currentLineName.isEmpty {
+                onStreamInfoDetected?(currentLineName, info)
+            }
+        }
         .onAppear {
             // 呈现时序（旋转残影根因修复）：详情页先把不透明 cover
             // 无动画呈现上屏，这里 onAppear 立即按小窗分辨率发单次
@@ -646,6 +667,9 @@ struct PlayerView: View {
             }
             if ProcessInfo.processInfo.arguments.contains("player-drawer") { openEpisodes() }
             isViewVisible = true
+            if activeStreamInfo.hasResolution, !currentLineName.isEmpty {
+                onStreamInfoDetected?(currentLineName, activeStreamInfo)
+            }
             mpvHardwareDecodeEnabled = AppStore.shared.settings.mpvHardwareDecode
             fsEngine.onPictureInPictureStateChange = { active in
                 isPictureInPictureActive = active

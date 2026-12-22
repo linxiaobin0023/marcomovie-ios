@@ -68,6 +68,8 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
     /// 影片分辨率（presentationSize，已含旋转变换）；未知为 .zero。
     /// 全屏方向按宽高比决定：宽>高横屏，否则竖屏。
     @Published private(set) var videoSize: CGSize = .zero
+    /// 真实解码流规格（分辨率/HDR/杜比视界/帧率/编码），供小窗与全屏统一展示。
+    @Published private(set) var streamInfo = VideoStreamInfo()
     /// 首帧是否已出画（timeControlStatus 首次 playing）。
     /// 小窗放大按钮首帧前禁用，避免无分辨率时猜方向。
     @Published private(set) var hasFirstFrame = false
@@ -138,6 +140,7 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
     /// 当前 item 是否被首帧低码率封顶（首帧后需放开）。
     private var peakBitRateCapped = false
     private var bufferRestoreWork: DispatchWorkItem?
+    private var streamInfoTask: Task<Void, Never>?
 
     // MARK: - seek 状态机
 
@@ -249,6 +252,7 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
         }
         seekWatchdog?.cancel()
         bufferRestoreWork?.cancel()
+        streamInfoTask?.cancel()
         clearQueuedNext()
         HLSPrefetchProxy.shared.cancelSession(hlsProxySessionId)
         hlsProxySessionId = nil
@@ -383,6 +387,9 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
         bufferedTime = 0
         tracks = []
         videoSize = .zero
+        streamInfo = VideoStreamInfo()
+        streamInfoTask?.cancel()
+        streamInfoTask = nil
         hasFirstFrame = false
         downloadSpeed = 0
         lastBytesTransferred = 0
@@ -445,7 +452,11 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
                 state = .ready
                 if qItem.duration.seconds.isFinite { duration = qItem.duration.seconds }
                 let size = qItem.presentationSize
-                if size.width > 0, size.height > 0 { videoSize = size }
+                if size.width > 0, size.height > 0 {
+                    videoSize = size
+                    updateStreamResolution(size)
+                }
+                refreshStreamInfo(for: qItem, generation: loadGeneration)
                 if let r = qItem.loadedTimeRanges.last?.timeRangeValue {
                     let end = (r.start + r.duration).seconds
                     if end.isFinite, end >= 0 { bufferedTime = end }
@@ -594,6 +605,9 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
         lastBytesTransferred = 0
         lastBytesAt = nil
         videoSize = .zero
+        streamInfo = VideoStreamInfo()
+        streamInfoTask?.cancel()
+        streamInfoTask = nil
         tracks = []
         errorMessage = nil
         state = .idle
@@ -844,7 +858,9 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
                         if size.width > 0, size.height > 0,
                            self.videoSize != size {
                             self.videoSize = size
+                            self.updateStreamResolution(size)
                         }
+                        self.refreshStreamInfo(for: item, generation: self.loadGeneration)
                         if self.pendingStartAt > 0 {
                             let target = self.pendingStartAt
                             self.pendingStartAt = 0
@@ -922,10 +938,14 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
                           size.width > 0, size.height > 0 else { return }
                     if self.videoSize != size {
                         self.videoSize = size
+                        self.updateStreamResolution(size)
                         AppLogger.shared.log(
                             "PLAYER",
                             "分辨率 \(Int(size.width))x\(Int(size.height)) "
                                 + (size.width > size.height ? "横版→横屏" : "竖版→竖屏"))
+                    }
+                    if self.streamInfo.videoCodec.isEmpty || self.streamInfo.fps <= 0 {
+                        self.refreshStreamInfo(for: item, generation: self.loadGeneration)
                     }
                     // 分辨率晚于 readyToPlay 到达时立即确认首帧，避免额外等待。
                     if !self.firstFrameLogged, self.wantsToPlay,
@@ -1052,6 +1072,135 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
 
     private func canConfirmVideoFrame(for item: AVPlayerItem) -> Bool {
         item.presentationSize.width > 0 || Self.isAudioOnlyFormat(lastResult)
+    }
+
+    private func updateStreamResolution(_ size: CGSize) {
+        let w = Int(size.width.rounded())
+        let h = Int(size.height.rounded())
+        guard w > 0, h > 0 else { return }
+        if streamInfo.width != w || streamInfo.height != h {
+            var next = streamInfo
+            next.width = w
+            next.height = h
+            streamInfo = next
+        }
+    }
+
+    /// 异步提取 AVPlayerItem 真实轨道元数据（分辨率/帧率/编码/10bit/HDR/杜比视界），兼容 MP4 与 HLS。
+    private func refreshStreamInfo(for item: AVPlayerItem, generation: Int) {
+        streamInfoTask?.cancel()
+        streamInfoTask = Task { [weak self] in
+            guard let self else { return }
+            let itemTracks = await MainActor.run { item.tracks.compactMap(\.assetTrack) }
+            let videoTrack: AVAssetTrack?
+            if let t = itemTracks.first(where: { $0.mediaType == .video }) {
+                videoTrack = t
+            } else {
+                videoTrack = try? await item.asset.loadTracks(withMediaType: .video).first
+            }
+            let audioTrack: AVAssetTrack?
+            if let t = itemTracks.first(where: { $0.mediaType == .audio }) {
+                audioTrack = t
+            } else {
+                audioTrack = try? await item.asset.loadTracks(withMediaType: .audio).first
+            }
+
+            var width = 0
+            var height = 0
+            var fps: Double = 0
+            var videoCodec = ""
+            var audioCodec = ""
+            var bitDepth = 0
+            var dynamicRange: VideoDynamicRange = .sdr
+
+            if let videoTrack {
+                if let rate = try? await videoTrack.load(.nominalFrameRate), rate > 0 {
+                    fps = Double(rate)
+                }
+                if let natural = try? await videoTrack.load(.naturalSize),
+                   let transform = try? await videoTrack.load(.preferredTransform) {
+                    let display = natural.applying(transform)
+                    let dw = Int(abs(display.width).rounded())
+                    let dh = Int(abs(display.height).rounded())
+                    if dw > 0, dh > 0 {
+                        width = dw
+                        height = dh
+                    }
+                }
+                if let descriptions = try? await videoTrack.load(.formatDescriptions),
+                   let desc = descriptions.first {
+                    let sub = CMFormatDescriptionGetMediaSubType(desc)
+                    let fourCC = Self.fourCCString(sub)
+                    videoCodec = VideoStreamInfo.normalizeVideoCodec(fourCC)
+                    let ext = (CMFormatDescriptionGetExtensions(desc) as? [CFString: Any]) ?? [:]
+                    let transfer = ext[kCMFormatDescriptionExtension_TransferFunction] as? String
+                    let primaries = ext[kCMFormatDescriptionExtension_ColorPrimaries] as? String
+                    let matrix = ext[kCMFormatDescriptionExtension_YCbCrMatrix] as? String
+                    let atoms = ext[kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms] as? [String: Any]
+                    let atomKeys = Set((atoms?.keys ?? [:].keys).map { $0.lowercased() })
+                    let hasDV = atomKeys.contains("dvcc") || atomKeys.contains("dvvc") || atomKeys.contains("dvwc")
+                    let hasVivid = atomKeys.contains("cuva")
+                    let bpc = (ext[kCMFormatDescriptionExtension_BitsPerComponent] as? NSNumber)?.intValue ?? 0
+                    let is10BitColor = (transfer?.contains("2084") == true)
+                        || (transfer?.contains("HLG") == true)
+                        || (primaries?.contains("2020") == true)
+                    bitDepth = VideoStreamInfo.inferBitDepth(
+                        pixelFormat: nil,
+                        profile: hasDV ? "dolby" : nil,
+                        bitsPerComponent: bpc > 0 ? bpc : (is10BitColor ? 10 : 0)
+                    )
+                    dynamicRange = VideoStreamInfo.classifyDynamicRange(
+                        transfer: transfer,
+                        primaries: primaries,
+                        colormatrix: matrix,
+                        codec: fourCC,
+                        hasDolbyVision: hasDV,
+                        hasVividMeta: hasVivid
+                    )
+                }
+            }
+            if let audioTrack,
+               let descriptions = try? await audioTrack.load(.formatDescriptions),
+               let desc = descriptions.first {
+                let sub = CMFormatDescriptionGetMediaSubType(desc)
+                audioCodec = VideoStreamInfo.normalizeAudioCodec(Self.fourCCString(sub))
+            }
+
+            await MainActor.run {
+                guard !Task.isCancelled, self.loadGeneration == generation,
+                      self.player.currentItem === item else { return }
+                let pres = item.presentationSize
+                let finalW = pres.width > 0 ? Int(pres.width.rounded()) : width
+                let finalH = pres.height > 0 ? Int(pres.height.rounded()) : height
+                if self.videoSize == .zero, finalW > 0, finalH > 0 {
+                    self.videoSize = CGSize(width: finalW, height: finalH)
+                }
+                var next = self.streamInfo
+                if finalW > 0, finalH > 0 {
+                    next.width = finalW
+                    next.height = finalH
+                }
+                if fps > 0 { next.fps = fps }
+                if !videoCodec.isEmpty { next.videoCodec = videoCodec }
+                if !audioCodec.isEmpty { next.audioCodec = audioCodec }
+                if bitDepth > 0 { next.bitDepth = bitDepth }
+                if dynamicRange != .sdr || next.dynamicRange == .sdr {
+                    next.dynamicRange = dynamicRange
+                }
+                if self.streamInfo != next {
+                    self.streamInfo = next
+                }
+            }
+        }
+    }
+
+    private static func fourCCString(_ code: FourCharCode) -> String {
+        String(bytes: [
+            UInt8((code >> 24) & 0xff),
+            UInt8((code >> 16) & 0xff),
+            UInt8((code >> 8) & 0xff),
+            UInt8(code & 0xff),
+        ], encoding: .ascii)?.trimmingCharacters(in: .whitespaces) ?? ""
     }
 
     /// 视频轨核查与有声无画快检：

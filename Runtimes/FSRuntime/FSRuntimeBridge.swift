@@ -30,7 +30,8 @@ public typealias MMFSEventCallback = @convention(c) (
 /// - 7: FINISHED (intVal: 0=ended 1=error 2=userExited, text=detail)
 /// - 8: PIP_STATE (intVal: 1=active 0=inactive, text=errorMsg?)
 /// - 9: SEEK_COMPLETE (intVal=errCode, double1=targetSec)
-private final class FSInstanceBox: NSObject {
+/// - 10: STREAM_INFO (text=JSON: w/h/fps/vcodec/acodec/profile/transfer/primaries/pixfmt/isHDR)
+private final class FSInstanceBox: NSObject, FSVideoRenderingDelegate {
     let id: Int64
     let player: FSPlayer
     let callback: MMFSEventCallback?
@@ -38,6 +39,13 @@ private final class FSInstanceBox: NSObject {
     var wantsPlay: Bool
     private var tokens: [NSObjectProtocol] = []
     private var destroyed = false
+    private let colorLock = NSLock()
+    private var sampledFrameColor = false
+    private var frameTransfer: String = ""
+    private var framePrimaries: String = ""
+    private var framePixFmt: String = ""
+    private var frameBitDepth: Int = 0
+    private var ownsDisplayDelegate = false
 
     init(id: Int64,
          player: FSPlayer,
@@ -50,7 +58,81 @@ private final class FSInstanceBox: NSObject {
         self.callback = callback
         self.userdata = userdata
         super.init()
+        if let renderer = player.view as? any FSVideoRenderingProtocol, renderer.displayDelegate == nil {
+            renderer.displayDelegate = self
+            ownsDisplayDelegate = true
+        }
         installObservers()
+    }
+
+    private func emitStreamInfo() {
+        guard !destroyed else { return }
+        let monitor = player.monitor
+        let vmeta = (monitor.videoMeta as? [String: Any]) ?? [:]
+        let ameta = (monitor.audioMeta as? [String: Any]) ?? [:]
+        let natSize = player.naturalSize
+        let w = natSize.width > 0 ? Int(natSize.width.rounded()) : Int(monitor.width)
+        let h = natSize.height > 0 ? Int(natSize.height.rounded()) : Int(monitor.height)
+        let fps = player.fpsInMeta > 0 ? Double(player.fpsInMeta) : Double(monitor.fps)
+        let vcodec = (vmeta[FS_KEY_CODEC_NAME] as? String) ?? monitor.vcodec ?? ""
+        let acodec = (ameta[FS_KEY_CODEC_NAME] as? String) ?? monitor.acodec ?? ""
+        let profile = (vmeta[FS_KEY_CODEC_PROFILE] as? String) ?? ""
+        var isHDR = false
+        if player.view.responds(to: Selector(("hdrContent"))),
+           let val = player.view.value(forKey: "hdrContent") as? NSNumber {
+            isHDR = val.boolValue
+        }
+        let (tr, pr, pf, bpc): (String, String, String, Int) = colorLock.withLock {
+            (frameTransfer, framePrimaries, framePixFmt, frameBitDepth)
+        }
+        let payload: [String: Any] = [
+            "w": w,
+            "h": h,
+            "fps": fps,
+            "vcodec": vcodec,
+            "acodec": acodec,
+            "profile": profile,
+            "transfer": tr,
+            "primaries": pr,
+            "pixfmt": pf,
+            "bpc": bpc,
+            "isHDR": isHDR,
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: payload),
+              let json = String(data: data, encoding: .utf8) else { return }
+        emit(10, text: json)
+    }
+
+    func videoRenderingWillDisplay(_ renderer: any FSVideoRenderingProtocol, videoFrame: CVPixelBuffer) -> CVPixelBuffer? {
+        let alreadySampled = colorLock.withLock { () -> Bool in
+            if sampledFrameColor { return true }
+            sampledFrameColor = true
+            return false
+        }
+        guard !alreadySampled else { return videoFrame }
+        let tr = (CVBufferCopyAttachment(videoFrame, kCVImageBufferTransferFunctionKey, nil) as? String) ?? ""
+        let pr = (CVBufferCopyAttachment(videoFrame, kCVImageBufferColorPrimariesKey, nil) as? String) ?? ""
+        let fmt = CVPixelBufferGetPixelFormatType(videoFrame)
+        let fmtStr = String(bytes: [
+            UInt8((fmt >> 24) & 0xff),
+            UInt8((fmt >> 16) & 0xff),
+            UInt8((fmt >> 8) & 0xff),
+            UInt8(fmt & 0xff),
+        ], encoding: .ascii) ?? ""
+        let is10BitFmt = fmt == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+            || fmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
+            || fmt == kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange
+            || fmt == kCVPixelFormatType_444YpCbCr10BiPlanarVideoRange
+        colorLock.withLock {
+            frameTransfer = tr
+            framePrimaries = pr
+            framePixFmt = fmtStr
+            frameBitDepth = is10BitFmt ? 10 : 8
+        }
+        DispatchQueue.main.async { [weak self] in
+            self?.emitStreamInfo()
+        }
+        return videoFrame
     }
 
     private func emit(_ kind: Int32,
@@ -98,6 +180,7 @@ private final class FSInstanceBox: NSObject {
             if size.width > 0 && size.height > 0 {
                 self.emit(6, d1: Double(size.width), d2: Double(size.height))
             }
+            self.emitStreamInfo()
             // 若在 PREPARING 阶段调用了 mm_fs_play（手动切引擎/load 后再 play）：
             // ijk 内核在 prepareToPlay() 时已快照 start-on-prepared=0，且 _ijkmp_is_playing()
             // 在 MP_STATE_PREPARED(3) 下也会返回 true（与 MP_STATE_STARTED(4) 同为 true），
@@ -124,6 +207,7 @@ private final class FSInstanceBox: NSObject {
             if size.width > 0 && size.height > 0 {
                 self.emit(6, d1: Double(size.width), d2: Double(size.height))
             }
+            self.emitStreamInfo()
         })
 
         tokens.append(nc.addObserver(
@@ -180,6 +264,7 @@ private final class FSInstanceBox: NSObject {
             if size.width > 0 && size.height > 0 {
                 self.emit(6, d1: Double(size.width), d2: Double(size.height))
             }
+            self.emitStreamInfo()
         })
 
         tokens.append(nc.addObserver(
@@ -252,6 +337,10 @@ private final class FSInstanceBox: NSObject {
             nc.removeObserver(token)
         }
         tokens.removeAll()
+        if ownsDisplayDelegate, let renderer = player.view as? any FSVideoRenderingProtocol {
+            renderer.displayDelegate = nil
+            ownsDisplayDelegate = false
+        }
         player.destroyPictureInPictureController()
         player.view.removeFromSuperview()
         player.shutdown()

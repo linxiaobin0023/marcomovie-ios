@@ -125,6 +125,168 @@ final class FSPlayerEngineTests: XCTestCase {
         }
     }
 
+    func testVideoStreamInfoResolutionAndDynamicRangeClassification() {
+        // 1. 未解码出尺寸前绝不返回假 4K
+        XCTAssertNil(VideoStreamInfo().resolutionLabel)
+
+        // 2. 真实分辨率分级（兼容 16:9、2.39:1 宽银幕与竖屏）
+        XCTAssertEqual(VideoStreamInfo(width: 7680, height: 4320).resolutionLabel, "8K")
+        XCTAssertEqual(VideoStreamInfo(width: 3840, height: 2160).resolutionLabel, "4K")
+        XCTAssertEqual(VideoStreamInfo(width: 3840, height: 1608).resolutionLabel, "4K")   // 宽银幕真 4K
+        XCTAssertEqual(VideoStreamInfo(width: 2160, height: 3840).resolutionLabel, "4K")   // 竖屏 4K
+        XCTAssertEqual(VideoStreamInfo(width: 2560, height: 1440).resolutionLabel, "2K")
+        XCTAssertEqual(VideoStreamInfo(width: 3440, height: 1440).resolutionLabel, "2K")   // 21:9 2K 不应误标 4K
+        XCTAssertEqual(VideoStreamInfo(width: 2560, height: 1080).resolutionLabel, "2K")
+        XCTAssertEqual(VideoStreamInfo(width: 1920, height: 1080).resolutionLabel, "1080P")
+        XCTAssertEqual(VideoStreamInfo(width: 1920, height: 800).resolutionLabel, "1080P") // 宽银幕 1080P（源站常伪标 4K）
+        XCTAssertEqual(VideoStreamInfo(width: 1080, height: 1920).resolutionLabel, "1080P")
+        XCTAssertEqual(VideoStreamInfo(width: 1728, height: 720).resolutionLabel, "720P")  // 2.4:1 宽屏 720P（官方B 实测）
+        XCTAssertEqual(VideoStreamInfo(width: 1280, height: 720).resolutionLabel, "720P")
+        XCTAssertEqual(VideoStreamInfo(width: 1280, height: 536).resolutionLabel, "720P")
+        XCTAssertEqual(VideoStreamInfo(width: 960, height: 540).resolutionLabel, "540P")
+        XCTAssertEqual(VideoStreamInfo(width: 854, height: 480).resolutionLabel, "480P")
+        XCTAssertEqual(VideoStreamInfo(width: 480, height: 270).resolutionLabel, "标清")
+
+        // 3. 动态范围 / 臻彩识别：只认真实色彩参数，绝不对 8bit SDR 伪标 臻彩/HDR
+        let fakeZhencaiSDR = VideoStreamInfo(width: 1920, height: 800, fps: 25, videoCodec: "H.264", bitDepth: 8, dynamicRange: .sdr)
+        XCTAssertEqual(fakeZhencaiSDR.resolutionLabel, "1080P")
+        XCTAssertNil(fakeZhencaiSDR.dynamicRangeBadge(lineHint: "官方·臻彩4K"))
+
+        let realHDR10 = VideoStreamInfo(
+            width: 3840, height: 1608, fps: 60, videoCodec: "HEVC", audioCodec: "EAC3", bitDepth: 10,
+            dynamicRange: VideoStreamInfo.classifyDynamicRange(transfer: "pq", primaries: "bt.2020")
+        )
+        XCTAssertEqual(realHDR10.dynamicRange, .hdr10)
+        XCTAssertEqual(realHDR10.dynamicRangeBadge(lineHint: "官方·4K"), "HDR10")
+        XCTAssertEqual(realHDR10.dynamicRangeBadge(lineHint: "腾讯·臻彩4K"), "臻彩HDR")
+        XCTAssertTrue(realHDR10.isHighFrameRate)
+        XCTAssertEqual(realHDR10.fpsLabel, "60fps")
+
+        let realHLG = VideoStreamInfo(
+            width: 3840, height: 2160, bitDepth: 10,
+            dynamicRange: VideoStreamInfo.classifyDynamicRange(transfer: "ITU_R_2100_HLG", primaries: "ITU_R_2020")
+        )
+        XCTAssertEqual(realHLG.dynamicRangeBadge(), "HLG")
+        XCTAssertEqual(realHLG.dynamicRangeBadge(lineHint: "臻彩视听"), "臻彩HLG")
+
+        let realDV = VideoStreamInfo(
+            width: 3840, height: 2160, bitDepth: 10,
+            dynamicRange: VideoStreamInfo.classifyDynamicRange(codec: "dvh1", hasDolbyVision: true)
+        )
+        XCTAssertEqual(realDV.dynamicRangeBadge(lineHint: "官方·4K"), "杜比视界")
+
+        let real10BitZhencai = VideoStreamInfo(
+            width: 1920, height: 1080, bitDepth: 10,
+            dynamicRange: VideoStreamInfo.classifyDynamicRange(primaries: "bt.2020")
+        )
+        XCTAssertEqual(real10BitZhencai.dynamicRangeBadge(lineHint: "臻彩MAX"), "臻彩")
+        XCTAssertEqual(real10BitZhencai.dynamicRangeBadge(lineHint: "官方线路"), "10bit")
+
+        // 4. 编解码器与位深归一化
+        XCTAssertEqual(VideoStreamInfo.normalizeVideoCodec("hvc1"), "HEVC")
+        XCTAssertEqual(VideoStreamInfo.normalizeVideoCodec("avc1"), "H.264")
+        XCTAssertEqual(VideoStreamInfo.normalizeAudioCodec("ec-3"), "EAC3")
+        XCTAssertEqual(VideoStreamInfo.inferBitDepth(pixelFormat: "p010", profile: nil), 10)
+        XCTAssertEqual(VideoStreamInfo.inferBitDepth(pixelFormat: nil, profile: "Main 10"), 10)
+    }
+
+    /// 实网三档画质核验（MM_LIVE_QUALITY_CHECK=1）：
+    /// 同一部《云初令》下，源站把 4K-官方S 标成 4K，实测应识别出 1080P；高清-官方B 应识别出 720P；4K海外-官方C 应识别出真 4K。
+    @MainActor
+    func testLiveRealResolutionAcrossLines() async throws {
+        guard ProcessInfo.processInfo.environment["MM_LIVE_QUALITY_CHECK"] == "1" else { return }
+        let store = AppStore.shared
+        guard let source = store.sources.first(where: { $0.name.contains("私人定制") })
+            ?? store.sources.first(where: { $0.kind == .httpCms }) else {
+            XCTFail("未找到私人定制源")
+            return
+        }
+        let eng = EngineRegistry.shared.engine(for: source)
+        let items = (try? await eng.search(config: source, keyword: "云初令", page: 1)) ?? []
+        guard let item = items.first(where: { $0.title.contains("云初令") }) ?? items.first else {
+            XCTFail("未找到云初令")
+            return
+        }
+        let detail = try await eng.detail(config: source, itemId: item.id)
+
+        guard let windowScene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first,
+              let keyWindow = windowScene.windows.first(where: { $0.isKeyWindow }) ?? windowScene.windows.first else {
+            XCTFail("未找到 UIWindow")
+            return
+        }
+        let hostView = UIView(frame: CGRect(x: 0, y: 80, width: 390, height: 220))
+        keyWindow.addSubview(hostView)
+        defer { hostView.removeFromSuperview() }
+
+        // 检查：官方·4K-官方S (AVPlayer) -> 1080P；官方·高清-官方B (AVPlayer) -> 720P；官方·4K海外-官方C (FSPlayer + mpv) -> 4K
+        if let sLine = detail.lines.first(where: { $0.name.contains("官方S") }), let ep = sLine.episodes.first {
+            let raw = try await eng.play(config: source, episode: ep)
+            let res = await PlayURLPreResolver.resolveIfNeeded(raw, timeout: 2.0)
+            let av = AVPlayerEngine()
+            defer { av.stop() }
+            av.load(result: res, startAt: 0)
+            av.play()
+            let t0 = CFAbsoluteTimeGetCurrent()
+            while CFAbsoluteTimeGetCurrent() - t0 < 15, !av.streamInfo.hasResolution || av.streamInfo.videoCodec.isEmpty {
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
+            print("LIVE_QUALITY_LINE name=\(sLine.name) engine=AV info=\(av.streamInfo.detailSummary(lineHint: sLine.name) ?? "nil")")
+            XCTAssertEqual(av.streamInfo.resolutionLabel, "1080P", "官方·4K-官方S 实际为 1080P，不应误标 4K")
+        }
+
+        if let bLine = detail.lines.first(where: { $0.name.contains("官方B") }), let ep = bLine.episodes.first {
+            let raw = try await eng.play(config: source, episode: ep)
+            let res = await PlayURLPreResolver.resolveIfNeeded(raw, timeout: 2.0)
+            let av = AVPlayerEngine()
+            defer { av.stop() }
+            av.load(result: res, startAt: 0)
+            av.play()
+            let t0 = CFAbsoluteTimeGetCurrent()
+            while CFAbsoluteTimeGetCurrent() - t0 < 15, !av.streamInfo.hasResolution || av.streamInfo.videoCodec.isEmpty {
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
+            print("LIVE_QUALITY_LINE name=\(bLine.name) engine=AV info=\(av.streamInfo.detailSummary(lineHint: bLine.name) ?? "nil")")
+            XCTAssertEqual(av.streamInfo.resolutionLabel, "720P", "官方·高清-官方B 实际应识别为 720P")
+        }
+
+        if let cLine = detail.lines.first(where: { $0.name.contains("4K海外") }), let ep = cLine.episodes.first {
+            let raw = try await eng.play(config: source, episode: ep)
+            let res = await PlayURLPreResolver.resolveIfNeeded(raw, timeout: 2.0)
+
+            let fs = FSPlayerEngine()
+            fs.containerView.frame = hostView.bounds
+            hostView.addSubview(fs.containerView)
+            hostView.layoutIfNeeded()
+            fs.containerView.refreshSurfaceReady()
+            defer { fs.stop(); fs.containerView.removeFromSuperview() }
+            fs.load(result: res, startAt: 0)
+            fs.play()
+            let t1 = CFAbsoluteTimeGetCurrent()
+            while CFAbsoluteTimeGetCurrent() - t1 < 20, !fs.hasFirstFrame || !fs.streamInfo.hasResolution {
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
+            print("LIVE_QUALITY_LINE name=\(cLine.name) engine=FS info=\(fs.streamInfo.detailSummary(lineHint: cLine.name) ?? "nil")")
+            XCTAssertEqual(fs.streamInfo.resolutionLabel, "4K", "4K海外-官方C 实际为 3840x1608 应识别为 4K")
+            fs.stop()
+
+            let mpv = MPVPlayerEngine()
+            mpv.metalView.frame = hostView.bounds
+            hostView.addSubview(mpv.metalView)
+            hostView.layoutIfNeeded()
+            mpv.metalView.refreshSurfaceReady()
+            defer { mpv.stop(); mpv.metalView.removeFromSuperview() }
+            mpv.load(result: res, startAt: 0)
+            mpv.play()
+            let t2 = CFAbsoluteTimeGetCurrent()
+            while CFAbsoluteTimeGetCurrent() - t2 < 20, !mpv.hasFirstFrame || !mpv.streamInfo.hasResolution {
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
+            print("LIVE_QUALITY_LINE name=\(cLine.name) engine=MPV info=\(mpv.streamInfo.detailSummary(lineHint: cLine.name) ?? "nil")")
+            XCTAssertEqual(mpv.streamInfo.resolutionLabel, "4K", "mpv 播 4K海外-官方C 应识别为 4K")
+            mpv.stop()
+        }
+    }
+
     /// 真实片源同线 A/B 对比（仅当环境变量 MM_LIVE_FS_BENCH=1 时执行，日常离线单测自动跳过）：
     /// 解析《云初令》全部线路真实直链，挂载真实 UIWindow 表面，逐线交替实测
     /// FSPlayer 与 MPV 的首帧耗时、分辨率、播控推进、Seek 落点与暂停/倍速恢复。

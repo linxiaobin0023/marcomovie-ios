@@ -77,6 +77,8 @@ struct DetailView: View {
     @State private var inlineAutoLineNotice: String? = nil
     /// 线路并发测速结果（key=line.name）与进行中任务（点播/离页自动取消不抢带宽）。
     @State private var lineSpeeds: [String: PlayURLPreResolver.LineProbeResult] = [:]
+    /// 已实测解码的各线路真实流规格（key=line.name）：播过即回标真实 4K/1080P/720P/HDR，戳穿源站假 4K 标。
+    @State private var verifiedStreamInfoByLine: [String: VideoStreamInfo] = [:]
     @State private var isTestingLineSpeeds = false
     @State private var lineSpeedTask: Task<Void, Never>? = nil
     /// 小窗已触发末尾预缓冲的当前集标识（防重复触发）。
@@ -367,6 +369,9 @@ struct DetailView: View {
                 },
                 onFirstFrameConfirmed: { lineName in
                     PreferredLineStore.record(lineName: lineName, for: source.id)
+                },
+                onStreamInfoDetected: { lineName, info in
+                    recordVerifiedStreamInfo(lineName: lineName, info: info)
                 },
                 onPreloadNextEpisode: { line, episode in
                     startPreload(episode, lineName: line.name)
@@ -676,7 +681,7 @@ struct DetailView: View {
                         playbackID: inline.id,
                         switchingTitle: switchingEpisodeTitle,
                         autoLineNotice: inlineAutoLineNotice,
-                        qualityLabel: qualityLabel(for: inline),
+                        lineName: inline.lineName,
                         resume: inline.resume,
                         isHandingOff: handingOffToFullscreen,
                         onClose: {
@@ -699,6 +704,9 @@ struct DetailView: View {
                         onFirstFrameConfirmed: {
                             inlineAutoLineNotice = nil
                             PreferredLineStore.record(lineName: inline.lineName, for: source.id)
+                        },
+                        onStreamInfoDetected: { info in
+                            recordVerifiedStreamInfo(lineName: inline.lineName, info: info)
                         },
                         onExhaustedEngines: {
                             tryAutoLineFailover(failedLineName: inline.lineName,
@@ -948,31 +956,43 @@ struct DetailView: View {
         return detail.lines[selectedLineIndex].episodes.first
     }
 
-    private func qualityLabel(for inline: InlinePlayback) -> String {
-        let name = inline.lineName.uppercased()
-        if name.contains("4K") { return "4K" }
-        if name.contains("1080") { return "1080p" }
-        if name.contains("720") { return "720p" }
-        return (inline.result.format ?? "HD").uppercased()
+    private func recordVerifiedStreamInfo(lineName: String, info: VideoStreamInfo) {
+        let key = lineName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty, info.hasResolution else { return }
+        if verifiedStreamInfoByLine[key] != info {
+            verifiedStreamInfoByLine[key] = info
+        }
     }
 
-    /// 清晰度分级：4K 金 / 1080 蓝灰 / 720 灰 / 其他绿点。
-    private static func tierColor(_ name: String) -> Color {
+    /// 清晰度分级颜色：优先以实测解码分辨率为准，未播放前按源站线路名做参考着色。
+    private static func tierColor(_ name: String, verified: VideoStreamInfo? = nil) -> Color {
+        if let verified, verified.hasResolution {
+            switch verified.resolutionTier {
+            case 4...: return Color(red: 0.90, green: 0.72, blue: 0.25) // 真 4K/8K 金
+            case 2...3: return Color(red: 0.45, green: 0.68, blue: 0.92) // 2K/1080P 蓝
+            case 1: return Color.white.opacity(0.55)                     // 720P 灰
+            default: return Color.white.opacity(0.38)
+            }
+        }
         let upper = name.uppercased()
-        if upper.contains("4K") || upper.contains("2160") || upper.contains("蓝光") {
+        if upper.contains("杜比") || upper.contains("臻彩") || upper.contains("HDR")
+            || upper.contains("4K") || upper.contains("2160") || upper.contains("蓝光") {
             return Color(red: 0.85, green: 0.68, blue: 0.25)
         }
-        if upper.contains("1080") { return Color(red: 0.45, green: 0.62, blue: 0.85) }
-        if upper.contains("720") { return Color.white.opacity(0.55) }
+        if upper.contains("2K") || upper.contains("1440") || upper.contains("1080") || upper.contains("超清") {
+            return Color(red: 0.45, green: 0.62, blue: 0.85)
+        }
+        if upper.contains("720") || upper.contains("高清") { return Color.white.opacity(0.55) }
         return MMDesign.success
     }
 
-    /// 推荐线路：清晰度最高者（4K > 1080 > 720 > 首条）。
+    /// 推荐线路：清晰度最高者（杜比/臻彩/HDR/4K > 2K/1080 > 720 > 高清 > 首条）。
     private static func recommendedLineIndex(_ lines: [PlayLine]) -> Int {
         func score(_ name: String) -> Int {
             let upper = name.uppercased()
+            if upper.contains("杜比") || upper.contains("臻彩") || upper.contains("HDR") { return 5 }
             if upper.contains("4K") || upper.contains("2160") || upper.contains("蓝光") { return 4 }
-            if upper.contains("1080") { return 3 }
+            if upper.contains("2K") || upper.contains("1440") || upper.contains("1080") || upper.contains("超清") { return 3 }
             if upper.contains("720") { return 2 }
             if upper.contains("高清") || upper.contains("HD") { return 1 }
             return 0
@@ -1017,12 +1037,33 @@ struct DetailView: View {
                                 selectLineByUser(at: index)
                             } label: {
                                 HStack(spacing: 7) {
+                                    let verified = verifiedStreamInfoByLine[line.name]
                                     if selectedLineIndex != index {
-                                        Circle().fill(Self.tierColor(line.name))
+                                        Circle().fill(Self.tierColor(line.name, verified: verified))
                                             .frame(width: 6, height: 6)
                                     }
                                     Text(line.name)
                                         .font(.system(size: 13, weight: .semibold))
+                                    if let verified, let res = verified.resolutionLabel {
+                                        let dr = verified.dynamicRangeBadge(lineHint: line.name)
+                                        let tag = dr.map { "\(res) \($0)" } ?? res
+                                        Text(tag)
+                                            .font(.system(size: 10.5, weight: .heavy))
+                                            .foregroundColor(
+                                                selectedLineIndex == index
+                                                    ? .white
+                                                    : (verified.isReal4KOrAbove ? .black : .white.opacity(0.92))
+                                            )
+                                            .padding(.horizontal, 6).frame(height: 18)
+                                            .background(
+                                                selectedLineIndex == index
+                                                    ? Color.black.opacity(0.82)
+                                                    : (verified.isReal4KOrAbove
+                                                       ? Color(red: 0.94, green: 0.76, blue: 0.30)
+                                                       : Color.white.opacity(0.20)),
+                                                in: Capsule()
+                                            )
+                                    }
                                     if let probe = lineSpeeds[line.name] {
                                         speedBadge(probe, selected: selectedLineIndex == index)
                                     }
@@ -1033,7 +1074,7 @@ struct DetailView: View {
                                                              ? .white : .black)
                                             .padding(.horizontal, 6).frame(height: 18)
                                             .background(selectedLineIndex == index
-                                                        ? Color.black : Self.tierColor(line.name),
+                                                        ? Color.black : Self.tierColor(line.name, verified: verified),
                                                         in: Capsule())
                                     }
                                 }
@@ -2407,7 +2448,8 @@ private struct InlineMiniPlayer: View {
     let switchingTitle: String?
     /// 死线自动换线提示（出画前展示，出画即清）。
     var autoLineNotice: String? = nil
-    let qualityLabel: String
+    /// 当前线路名（仅作为真实 HDR/10bit 流区分「臻彩HDR」的辅助提示，绝不凭线路名伪造 4K）。
+    let lineName: String
     let resume: Double
     let isHandingOff: Bool
     let onClose: () -> Void
@@ -2415,6 +2457,7 @@ private struct InlineMiniPlayer: View {
     let onFullscreen: (Double, Bool) -> Void
     let onProgress: (Double, Double) -> Void
     var onFirstFrameConfirmed: (() -> Void)? = nil
+    var onStreamInfoDetected: ((VideoStreamInfo) -> Void)? = nil
     var onExhaustedEngines: (() -> Bool)? = nil
     var onAutoFallbackChange: ((Bool) -> Void)? = nil
     /// 引擎加载失败且推断缺该网盘 Cookie 时，错误卡挂扫码按钮。
@@ -2423,7 +2466,6 @@ private struct InlineMiniPlayer: View {
 
     @State private var lastReported: Double = -10
     private let progressTimer = Timer.publish(every: 5, on: .main, in: .common).autoconnect()
-    @State private var techBadges: [String] = []
     /// AVPlayerLayer 首帧已上屏（isReadyForDisplay）。
     @State private var frameReady = false
     /// 首帧看门狗：此前只有全屏 PlayerView 有 7s 自动切引擎，小窗
@@ -2434,8 +2476,6 @@ private struct InlineMiniPlayer: View {
     @State private var didAutoFallback = false
     @State private var timeoutMessage: String?
     @State private var fallbackNotice: String?
-    /// 轨道 naturalSize 兜底分辨率（presentationSize 未到时）。
-    @State private var trackVideoSize: CGSize = .zero
     /// 已启动的 playbackID+URL：onAppear 重入（全屏返回/滚动
     /// 重挂）守卫，防回跳 resume 点 + 擅自起播暂停内容。
     @State private var startedKey: String?
@@ -2520,11 +2560,33 @@ private struct InlineMiniPlayer: View {
         }
     }
 
+    private var activeStreamInfo: VideoStreamInfo {
+        switch activeKind {
+        case .avPlayer: return avEngine.streamInfo
+        case .mpv: return mpvEngine.streamInfo
+        case .fsPlayer: return fsEngine.streamInfo
+        }
+    }
+
+    private var activeTechBadges: [String] {
+        var badges: [String] = []
+        if let fps = activeStreamInfo.fpsLabel { badges.append(fps) }
+        if !activeStreamInfo.videoCodec.isEmpty {
+            badges.append(activeStreamInfo.videoCodec)
+        } else if !activeStreamInfo.audioCodec.isEmpty {
+            badges.append(activeStreamInfo.audioCodec)
+        }
+        return badges
+    }
+
     private var videoSize: CGSize {
         switch activeKind {
         case .mpv: return mpvEngine.videoSize
         case .fsPlayer: return fsEngine.videoSize
-        case .avPlayer: return avEngine.videoSize != .zero ? avEngine.videoSize : trackVideoSize
+        case .avPlayer:
+            if avEngine.videoSize != .zero { return avEngine.videoSize }
+            let info = avEngine.streamInfo
+            return info.hasResolution ? CGSize(width: info.width, height: info.height) : .zero
         }
     }
 
@@ -2614,16 +2676,34 @@ private struct InlineMiniPlayer: View {
                     showSpeed: activeKind == .avPlayer || activeKind == .fsPlayer)
             }
             VStack {
-                HStack(spacing: 8) {
-                    Text(qualityLabel)
-                        .font(.system(size: 11, weight: .heavy)).foregroundColor(.black)
-                        .padding(.horizontal, 7).frame(height: 20)
-                        .background(.white, in: RoundedRectangle(cornerRadius: 5))
-                    if let format = result.format, !format.isEmpty {
+                HStack(spacing: 6) {
+                    if let resLabel = activeStreamInfo.resolutionLabel {
+                        Text(resLabel)
+                            .font(.system(size: 11, weight: .heavy))
+                            .foregroundColor(.black)
+                            .padding(.horizontal, 7).frame(height: 20)
+                            .background(
+                                activeStreamInfo.isReal4KOrAbove
+                                    ? Color(red: 0.94, green: 0.76, blue: 0.30)
+                                    : (activeStreamInfo.resolutionTier >= 2 ? Color.white : Color.white.opacity(0.82)),
+                                in: RoundedRectangle(cornerRadius: 5)
+                            )
+                    } else if let format = result.format, !format.isEmpty {
                         Text(format.uppercased())
-                            .font(.system(size: 11, weight: .bold)).foregroundColor(.white)
+                            .font(.system(size: 10.5, weight: .bold))
+                            .foregroundColor(.white.opacity(0.85))
+                            .padding(.horizontal, 6).frame(height: 18)
+                            .background(.white.opacity(0.16), in: RoundedRectangle(cornerRadius: 5))
                     }
-                    ForEach(techBadges, id: \.self) { badge in
+                    if let drBadge = activeStreamInfo.dynamicRangeBadge(lineHint: lineName) {
+                        Text(drBadge)
+                            .font(.system(size: 10.5, weight: .heavy))
+                            .foregroundColor(Color(red: 1.0, green: 0.84, blue: 0.42))
+                            .padding(.horizontal, 6).frame(height: 18)
+                            .background(Color(red: 0.95, green: 0.70, blue: 0.20).opacity(0.24),
+                                        in: RoundedRectangle(cornerRadius: 5))
+                    }
+                    ForEach(activeTechBadges, id: \.self) { badge in
                         Text(badge)
                             .font(.system(size: 10.5, weight: .bold)).foregroundColor(.white.opacity(0.9))
                             .padding(.horizontal, 6).frame(height: 18)
@@ -2710,6 +2790,9 @@ private struct InlineMiniPlayer: View {
         // 去掉实时视频层上的 radius: 24 动态阴影，避免 60fps 视频帧每帧触发大半径离屏合成。
         .overlay(RoundedRectangle(cornerRadius: 14).stroke(.white.opacity(0.20), lineWidth: 0.8))
         .onAppear {
+            if activeStreamInfo.hasResolution {
+                onStreamInfoDetected?(activeStreamInfo)
+            }
             let key = "\(playbackID.uuidString)|\(result.url)"
             if startedKey == key {
                 // 全屏返回/重挂重入：不 seek 回 resume 点、不擅自
@@ -2778,6 +2861,11 @@ private struct InlineMiniPlayer: View {
                 onProgress(time, duration)
             }
         }
+        .onChange(of: activeStreamInfo) { info in
+            if info.hasResolution {
+                onStreamInfoDetected?(info)
+            }
+        }
     }
 
     private var progress: Double {
@@ -2806,24 +2894,13 @@ private struct InlineMiniPlayer: View {
                 if abs(avEngine.currentTime - resume) > 3 { avEngine.seek(to: resume) }
             } else {
                 frameReady = false
-                techBadges = []
-                trackVideoSize = .zero
                 avEngine.load(result: result, startAt: resume, forceFreshAsset: forceReload)
                 AppLogger.shared.log("DETAIL", "小窗切集加载 \(episodeTitle) -> \(result.url)")
             }
             avEngine.play()
-            let targetURL = result.url
-            Task {
-                for _ in 0..<40 where !avEngine.hasFirstFrame && avEngine.duration == 0 {
-                    try? await Task.sleep(nanoseconds: 500_000_000)
-                }
-                guard avEngine.loadedURL == targetURL else { return }
-                await loadTechBadges()
-            }
         case .mpv:
             avEngine.stop()
             fsEngine.stop()
-            techBadges = []
             mpvEngine.play()
             if !forceReload, sessionWasLoaded,
                mpvEngine.loadedURL == result.url,
@@ -2837,7 +2914,6 @@ private struct InlineMiniPlayer: View {
         case .fsPlayer:
             avEngine.stop()
             mpvEngine.stop()
-            techBadges = []
             fsEngine.play()
             if !forceReload, sessionWasLoaded,
                fsEngine.loadedURL == result.url,
@@ -2946,45 +3022,10 @@ private struct InlineMiniPlayer: View {
         onAutoFallbackChange?(true)
         fallbackNotice = "加载缓慢，已自动切换 \(other.displayName)…"
         frameReady = false
-        techBadges = []
         session.activeURL = result.url
         session.activeKind = other
         AppLogger.shared.log("DETAIL", "小窗\(reason)，自动切换引擎 -> \(other.displayName) \(episodeTitle)")
         startPlayback(forceReload: true)
-    }
-
-    /// 小窗技术徽章：帧率 + 音频编码（AVAsset 轨道信息，取不到不显示）。
-    private func loadTechBadges() async {
-        guard let asset = avEngine.player.currentItem?.asset else { return }
-        var badges: [String] = []
-        if let video = try? await asset.loadTracks(withMediaType: .video).first {
-            if let rate = try? await video.load(.nominalFrameRate), rate > 0 {
-                badges.append("\(Int(rate.rounded()))fps")
-            }
-            // 分辨率兜底：naturalSize 套 preferredTransform 得显示尺寸
-            // （竖拍视频靠变换转正，宽高以显示为准定方向）。
-            if let natural = try? await video.load(.naturalSize),
-               let transform = try? await video.load(.preferredTransform) {
-                let display = natural.applying(transform)
-                let size = CGSize(width: abs(display.width),
-                                  height: abs(display.height))
-                if size.width > 0, size.height > 0 { trackVideoSize = size }
-            }
-        }
-        if let audio = try? await asset.loadTracks(withMediaType: .audio).first,
-           let descriptions = try? await audio.load(.formatDescriptions),
-           let description = descriptions.first {
-            let subtype = CMFormatDescriptionGetMediaSubType(description)
-            let codec = String(bytes: [UInt8((subtype >> 24) & 0xff),
-                                        UInt8((subtype >> 16) & 0xff),
-                                        UInt8((subtype >> 8) & 0xff),
-                                        UInt8(subtype & 0xff)], encoding: .ascii)?
-                .trimmingCharacters(in: .whitespaces) ?? ""
-            let name = ["mp4a": "AAC", "ac-3": "AC3", "ec-3": "EAC3",
-                        "Opus": "Opus", "flac": "FLAC"][codec] ?? codec.uppercased()
-            if !name.isEmpty { badges.append(name) }
-        }
-        techBadges = badges
     }
 }
 

@@ -187,3 +187,206 @@ enum PlayerState: Equatable {
     /// 加载或播放失败，附带可展示的错误信息。
     case failed(String)
 }
+
+/// 真实解码视频流的动态范围分级（基于底层轨道/像素缓冲色彩参数，绝不凭线路名瞎猜）。
+enum VideoDynamicRange: String, Equatable {
+    case sdr = ""
+    case wideColor = "广色域"
+    case hlg = "HLG"
+    case hdr10 = "HDR10"
+    case hdrVivid = "臻彩HDR"
+    case dolbyVision = "杜比视界"
+
+    var isHDR: Bool {
+        switch self {
+        case .hlg, .hdr10, .hdrVivid, .dolbyVision: return true
+        case .sdr, .wideColor: return false
+        }
+    }
+}
+
+/// 播放器真实流媒体画质信息（AVPlayer / mpv / FSPlayer 统一上报的单一真相源）。
+struct VideoStreamInfo: Equatable {
+    var width: Int = 0
+    var height: Int = 0
+    var fps: Double = 0
+    var videoCodec: String = ""
+    var audioCodec: String = ""
+    var bitDepth: Int = 0
+    var dynamicRange: VideoDynamicRange = .sdr
+
+    var hasResolution: Bool { width > 0 && height > 0 }
+
+    /// 基于真实像素尺寸的清晰度分级（同时兼容 16:9、2.39:1 宽银幕如 3840×1608 / 1920×800 与竖屏视频）。
+    /// 未解码出分辨率前返回 nil，绝不拿源站营销线路名冒充 4K。
+    var resolutionLabel: String? {
+        guard width > 0, height > 0 else { return nil }
+        let longSide = max(width, height)
+        let shortSide = min(width, height)
+        if longSide >= 7600 || shortSide >= 4000 { return "8K" }
+        if longSide >= 3800 || shortSide >= 2000 { return "4K" }
+        if longSide >= 2500 || shortSide >= 1350 { return "2K" }
+        if longSide >= 1860 || shortSide >= 960 { return "1080P" }
+        if longSide >= 1200 || shortSide >= 640 { return "720P" }
+        if longSide >= 920 || shortSide >= 520 { return "540P" }
+        if longSide >= 720 || shortSide >= 440 { return "480P" }
+        return "标清"
+    }
+
+    /// 真实分辨率分级权重（8K=5 / 4K=4 / 2K=3 / 1080P=2 / 720P=1 / 其他=0）。
+    var resolutionTier: Int {
+        switch resolutionLabel {
+        case "8K": return 5
+        case "4K": return 4
+        case "2K": return 3
+        case "1080P": return 2
+        case "720P": return 1
+        default: return 0
+        }
+    }
+
+    var isReal4KOrAbove: Bool { resolutionTier >= 4 }
+
+    var fpsLabel: String? {
+        guard fps.isFinite, fps >= 1 else { return nil }
+        return "\(Int(fps.rounded()))fps"
+    }
+
+    var isHighFrameRate: Bool { fps.isFinite && fps >= 48 }
+
+    /// 动态范围/臻彩徽章：严格以真实色彩元数据为准；仅在流本身具备 HDR/10bit/广色域特征时，
+    /// 才结合源站线路提示（如「臻彩」「Vivid」）区分展示「臻彩HDR / 臻彩」，绝不对普通 8bit SDR 挂假标识。
+    func dynamicRangeBadge(lineHint: String = "") -> String? {
+        let upperHint = lineHint.uppercased()
+        let hintsZhencai = upperHint.contains("臻彩") || upperHint.contains("VIVID")
+        switch dynamicRange {
+        case .dolbyVision:
+            return "杜比视界"
+        case .hdrVivid:
+            return "臻彩HDR"
+        case .hdr10:
+            return hintsZhencai ? "臻彩HDR" : "HDR10"
+        case .hlg:
+            return hintsZhencai ? "臻彩HLG" : "HLG"
+        case .wideColor:
+            if hintsZhencai { return "臻彩" }
+            return bitDepth >= 10 ? "10bit" : nil
+        case .sdr:
+            if hintsZhencai && bitDepth >= 10 { return "臻彩" }
+            return nil
+        }
+    }
+
+    /// 播放器「视频规格」详情摘要（用于全屏更多面板核验真实参数）。
+    func detailSummary(lineHint: String = "") -> String? {
+        var parts: [String] = []
+        if hasResolution {
+            let res = resolutionLabel.map { "\($0) (\(width)×\(height))" } ?? "\(width)×\(height)"
+            parts.append(res)
+        }
+        if let dr = dynamicRangeBadge(lineHint: lineHint) {
+            parts.append(dr)
+        }
+        if let fpsLabel {
+            parts.append(fpsLabel)
+        }
+        if !videoCodec.isEmpty {
+            parts.append(videoCodec)
+        }
+        if bitDepth >= 10 {
+            parts.append("\(bitDepth)bit")
+        }
+        if !audioCodec.isEmpty {
+            parts.append(audioCodec)
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    /// 三引擎共用的真实动态范围分类器。
+    static func classifyDynamicRange(
+        transfer: String? = nil,
+        primaries: String? = nil,
+        colormatrix: String? = nil,
+        codec: String? = nil,
+        profile: String? = nil,
+        hasDolbyVision: Bool = false,
+        hasVividMeta: Bool = false,
+        sigPeak: Double = 0,
+        isHDRHint: Bool = false
+    ) -> VideoDynamicRange {
+        let tr = (transfer ?? "").lowercased()
+        let pr = (primaries ?? "").lowercased()
+        let cm = (colormatrix ?? "").lowercased()
+        let vc = (codec ?? "").lowercased()
+        let pf = (profile ?? "").lowercased()
+
+        if hasDolbyVision
+            || cm.contains("dolby") || cm.contains("dovi")
+            || vc == "dvh1" || vc == "dvhe" || vc == "dva1" || vc == "dvav"
+            || pf.contains("dolby") || pf.contains("dovi") {
+            return .dolbyVision
+        }
+        if hasVividMeta || tr.contains("vivid") || tr.contains("cuva") || pf.contains("vivid") {
+            return .hdrVivid
+        }
+        if tr.contains("pq") || tr.contains("2084") {
+            return .hdr10
+        }
+        if tr.contains("hlg") || tr.contains("b67") || tr.contains("2100_hlg") {
+            return .hlg
+        }
+        if sigPeak > 1.2 || isHDRHint {
+            return .hdr10
+        }
+        if pr.contains("2020") || pr.contains("p3") || cm.contains("2020") {
+            return .wideColor
+        }
+        return .sdr
+    }
+
+    static func normalizeVideoCodec(_ raw: String?) -> String {
+        let lower = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return "" }
+        if lower.contains("hevc") || lower.contains("h265") || lower.contains("h.265")
+            || lower == "hvc1" || lower == "hev1" || lower == "dvh1" || lower == "dvhe" {
+            return "HEVC"
+        }
+        if lower.contains("h264") || lower.contains("h.264") || lower.contains("avc")
+            || lower == "dva1" || lower == "dvav" {
+            return "H.264"
+        }
+        if lower.contains("av1") || lower == "av01" { return "AV1" }
+        if lower.contains("vp9") || lower == "vp09" { return "VP9" }
+        if lower.contains("mpeg4") || lower == "mp4v" { return "MPEG4" }
+        return lower.uppercased()
+    }
+
+    static func normalizeAudioCodec(_ raw: String?) -> String {
+        let lower = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !lower.isEmpty else { return "" }
+        if lower == "mp4a" || lower.contains("aac") { return "AAC" }
+        if lower == "ec-3" || lower.contains("eac3") || lower.contains("e-ac-3") { return "EAC3" }
+        if lower == "ac-3" || lower.contains("ac3") { return "AC3" }
+        if lower.contains("opus") { return "Opus" }
+        if lower.contains("flac") { return "FLAC" }
+        if lower.contains("dts") { return "DTS" }
+        if lower.contains("mp3") { return "MP3" }
+        return lower.uppercased()
+    }
+
+    static func inferBitDepth(pixelFormat: String?, profile: String? = nil, bitsPerComponent: Int = 0) -> Int {
+        if bitsPerComponent >= 10 { return bitsPerComponent }
+        let pix = (pixelFormat ?? "").lowercased()
+        let prof = (profile ?? "").lowercased()
+        if pix.contains("p012") || pix.contains("12le") || pix.contains("12be") || prof.contains("12") {
+            return 12
+        }
+        if pix.contains("p010") || pix.contains("10le") || pix.contains("10be") || pix.contains("p10")
+            || pix.contains("x420") || pix.contains("xf20") || pix.contains("420v10")
+            || prof.contains("main 10") || prof.contains("main10") || prof.contains("high 10") || prof.contains("10bit") {
+            return 10
+        }
+        if bitsPerComponent > 0 { return bitsPerComponent }
+        return 0
+    }
+}
