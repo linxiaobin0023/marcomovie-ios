@@ -261,6 +261,21 @@ final class SourceHealthTracker {
         return baseByKind + m.ewmaMs + failPenalty
     }
 
+    /// 聚合搜索卡内入口排序用的健康分快照（治理层 SourceHealth）。
+    /// 数据来自既有 record() 落盘表，不新增探测；无记录返回 nil（中性分）。
+    /// 注意 record 的 succeeded 以「有结果」计，空结果与失败同记 failure，
+    /// 与既有调度排序口径一致，本桥接不改变该语义。
+    func sourceHealth(for sourceId: UUID) -> SourceHealth? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let m = table[sourceId.uuidString],
+              m.successes + m.failures > 0 else { return nil }
+        return SourceHealth(
+            successes: m.successes,
+            failures: m.failures,
+            totalLatencySeconds: m.ewmaMs / 1000 * Double(m.successes))
+    }
+
     func prefersCmsListAction(sourceId: UUID) -> Bool {
         lock.lock()
         defer { lock.unlock() }

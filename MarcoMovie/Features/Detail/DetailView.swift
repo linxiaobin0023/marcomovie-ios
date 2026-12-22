@@ -86,9 +86,9 @@ struct DetailView: View {
     @State private var inlinePrebufferedNextForEpisodeId: String? = nil
     /// 已触发 3s 无进展备选竞速的小窗 playbackID（防重复竞速打源站）。
     @State private var slowRacedPlaybackIds: Set<UUID> = []
-    /// 当前线路是否由用户手动选过。默认首线/偏好线/历史线均为
-    /// 自动选择，此时不跑竞速备选线（双线预缓冲/冷点播竞速/
-    /// 3s 无进展竞速全关）；手动选线后才允许备选竞速。
+    /// 当前线路是否由用户手动选过。刚进详情默认/自动选线跑竞速
+    /// 备选（双线预缓冲/冷点播竞速/3s 无进展竞速）；用户自选
+    /// 线路后关闭竞速，尊重自选（2026-12-22 23:45 澄清）。
     @State private var lineChosenByUser = false
     /// 已用过持久解析缓存的 key（签名过期重试时绕过，避免死循环命中坏链）。
     @State private var persistentCacheAttempted: Set<String> = []
@@ -438,10 +438,10 @@ struct DetailView: View {
         .mmAnimation(MMDesign.Motion.spring, value: selectedLineIndex)
         .mmAnimation(MMDesign.Motion.spring, value: inline == nil)
         .task {
-            // 有历史将自动小窗续播：进页瞬间就显示加载浮层+按钮转圈，
-            // 不等详情/解析回来才有状态（用户反馈没第一时间显示）。
+            // 进详情自动小窗播放（有历史续播/无历史首集）：进页瞬间
+            // 就显示加载浮层+按钮转圈，不等详情/解析回来才有状态。
             let enterAt = Date()
-            if historyRecord != nil, resolvingEpisodeId == nil {
+            if resolvingEpisodeId == nil {
                 resolvingEpisodeId = "__pending__"
                 resolvingSince = enterAt
             }
@@ -490,11 +490,11 @@ struct DetailView: View {
             // 秒播预加载：详情一到就并行预解析「继续/首集」，与 TMDB 查询、
             // 用户浏览同时进行；点播放命中缓存直达小窗，不等解析。
             preloadContinueOrFirst()
-            // 视频同款：进详情自动小窗续播上次集（无历史不自动播）；
-            // 详情加载中点了播放（pendingPlayIntent）同样在此开播。
-            // play() 会等同一集的预解析完成，不重复解析。
-            let autoplay = ProcessInfo.processInfo.arguments.contains("-MMDetailAutoPlay")
-            if inline == nil, pendingPlayIntent || autoplay,
+            // 进详情自动小窗播放：有历史续播上次集，无历史播首集
+            // （用户 2026-12-22 23:43 要求恢复自动播放，此前无历史
+            // 只预缓冲暂停、必须手动点播）。play() 会等同一集的
+            // 预解析完成，不重复解析；竞速备选在 play 内 3s 触发。
+            if inline == nil,
                let target = continueOrFirstTarget() {
                 pendingPlayIntent = false
                 await play(target.episode, lineName: target.line.name)
@@ -1608,7 +1608,8 @@ struct DetailView: View {
     }
 
     /// 长按下载：先经引擎解析直链再入队（独立于播放状态，不遮挡小窗）。
-    /// m3u8 为播放列表而非单文件，明确报错不假装能下（切片下载后续 Phase）。
+    /// m3u8 由 DownloadManager 路由到分片下载（kind=hls），直播流会在
+    /// 计划阶段明确报错置失败，不假装能下。
     private func download(_ episode: PlayEpisode) async {
         guard downloadingEpisodeId == nil else { return }
         downloadingEpisodeId = episode.id
@@ -1616,15 +1617,11 @@ struct DetailView: View {
         do {
             let engine = EngineRegistry.shared.engine(for: source)
             let result = try await engine.play(config: source, episode: episode)
-            let lower = result.url.lowercased()
-            if lower.contains(".m3u8") || result.format?.lowercased() == "m3u8" {
-                errorMessage = "该集为 m3u8 切片流，暂不支持下载（切片下载开发中）。"
-                return
-            }
             if DownloadManager.shared.enqueue(
                 title: "\(displayItem.title) \(episode.title)",
                 url: result.url,
-                headers: result.headers) != nil {
+                headers: result.headers,
+                format: result.format) != nil {
                 noticeMessage = "已加入下载：\(displayItem.title) \(episode.title)"
                 AppLogger.shared.log("DETAIL", "已加入下载: \(displayItem.title) \(episode.title)")
             } else {
@@ -1668,8 +1665,9 @@ struct DetailView: View {
         // play，不等点播，解析段 2-2.9s 移出点播路径）。
         startPreload(target.episode, lineName: target.line.name, prebuffer: true)
         // 双线预缓冲（第二批）：备选线只预解析+预热不装引擎，
-        // 主线慢/死时点播或 3s 无进展竞速直接命中。蜂窝默认不双拉。
-        if lineChosenByUser, FirstFramePolicy.allowsAggressive(),
+        // 主线慢/死时点播或 3s 无进展竞速直接命中。蜂窝默认不双拉；
+        // 用户已手动选线时不双拉（尊重自选，23:45 澄清）。
+        if !lineChosenByUser, FirstFramePolicy.allowsAggressive(),
            let alt = alternateLineTarget(for: target.episode, excluding: target.line.name) {
             AppLogger.shared.log("DETAIL", "双线预缓冲备选: \(alt.line.name) \(alt.episode.title)")
             startPreload(alt.episode, lineName: alt.line.name, prebuffer: false)
@@ -1690,27 +1688,119 @@ struct DetailView: View {
         return nil
     }
 
-    /// 小窗 3s 无进展：后台竞速备选线解析，备选先就绪且主线仍无
-    /// 首帧才切换（主线先出画则备选只留缓存，零打扰）。
+    /// 主线当前引擎状态（竞速切线门控复查用，口径与小窗看门狗
+    /// noProgress 一致：AV 认 hasLoadingProgress，mpv/FS 认
+    /// 文件已加载/时长/缓冲，FS 另认下载速度）。
+    private func inlinePrimaryState(for inline: InlinePlayback)
+        -> (kind: PlayerEngineKind, hasLoadingProgress: Bool,
+            failed: Bool, wantsToPlay: Bool) {
+        switch playerSession.kind(for: inline.result) {
+        case .mpv:
+            let engine = playerSession.mpvEngine
+            return (.mpv,
+                    engine.hasFileLoaded || engine.duration > 0
+                        || engine.bufferedTime > engine.currentTime + 0.5,
+                    engine.errorMessage != nil, engine.wantsToPlay)
+        case .fsPlayer:
+            let engine = playerSession.fsEngine
+            return (.fsPlayer,
+                    engine.hasFileLoaded || engine.duration > 0
+                        || engine.bufferedTime > engine.currentTime + 0.5
+                        || engine.downloadSpeed > 10 * 1024,
+                    engine.errorMessage != nil, engine.wantsToPlay)
+        case .avPlayer:
+            return (.avPlayer, sharedEngine.hasLoadingProgress,
+                    sharedEngine.errorMessage != nil, sharedEngine.wantsToPlay)
+        }
+    }
+
+    /// 备选线只预解析/预热不切线（进小窗即备好候选）：主线慢/死时
+    /// 切线门控一满足就能命中缓存，备选就绪本身不触发切线重启。
+    /// 仅默认/自动选线跑（自选关竞速、自动换线链内不叠加），
+    /// 蜂窝默认不双拉。prebuffer:false 绝不装引擎劫持主线会话。
+    private func preResolveAlternateLine(episode: PlayEpisode, lineName: String,
+                                         isAutoLineFailover: Bool) {
+        guard FirstFramePolicy.allowsAlternateRace(
+                lineChosenByUser: lineChosenByUser,
+                isAutoLineFailover: isAutoLineFailover),
+              FirstFramePolicy.allowsAggressive(),
+              lineFailoverCount < LineFailoverPolicy.maxAutoSwitches,
+              let alt = alternateLineTarget(for: episode, excluding: lineName)
+        else { return }
+        AppLogger.shared.log("DETAIL", "备选线预解析(不切线): \(lineName) 备选 \(alt.line.name) \(alt.episode.title)")
+        startPreload(alt.episode, lineName: alt.line.name, prebuffer: false)
+    }
+
+    /// 小窗连续 3s 无进展：备选只预解析/预热，观察主线状态，
+    /// 仅当主线连续无进展满 3s 且备选已就绪、或主线明确失败
+    /// （双引擎耗尽）才切线。备选缓存命中瞬间绝不立即切——
+    /// 此前只查「无首帧」就切线重启，丢弃主线已缓冲进度，
+    /// 反而延迟首帧。主线一有进展/出首帧，备选只留缓存。
     private func raceAlternateLineForSlowInline(inline: InlinePlayback) {
-        guard lineChosenByUser, FirstFramePolicy.allowsAggressive(),
+        guard FirstFramePolicy.allowsAlternateRace(
+                lineChosenByUser: lineChosenByUser, isAutoLineFailover: false),
+              FirstFramePolicy.allowsAggressive(),
               !slowRacedPlaybackIds.contains(inline.id),
               lineFailoverCount < LineFailoverPolicy.maxAutoSwitches,
               let alt = alternateLineTarget(for: inline.episode, excluding: inline.lineName)
         else { return }
         slowRacedPlaybackIds.insert(inline.id)
-        AppLogger.shared.log("DETAIL", "3s无进展竞速备选线: \(inline.lineName) -> \(alt.line.name)")
+        AppLogger.shared.log("DETAIL", "3s无进展观察备选线(只预解析不立即切): \(inline.lineName) 备选 \(alt.line.name)")
         startPreload(alt.episode, lineName: alt.line.name, prebuffer: false)
         let altKey = preloadKey(alt.episode, lineName: alt.line.name)
         Task {
-            if let task = preloadTasks[altKey] { await task.value }
-            guard validPreloaded(altKey) != nil,
-                  self.inline?.id == inline.id,
-                  !inlineHasFirstFrame else { return }
-            lineFailoverTried.insert(inline.lineName)
-            lineFailoverCount += 1
-            inlineAutoLineNotice = "主线缓慢，已竞速切换 \(alt.line.name)…"
-            await play(alt.episode, lineName: alt.line.name, isAutoLineFailover: true)
+            // 触发已证明主线连续无进展满 3s（看门狗连续计时，
+            // 不含预缓冲卡住时长），无进展起点按触发前 3s 计；
+            // 观察期主线一有进展/暂停/切引擎即清零重计。
+            var noProgressSince: Date? = Date().addingTimeInterval(
+                -FirstFramePolicy.noProgressRaceDelay)
+            var lastKind = inlinePrimaryState(for: inline).kind
+            // 观察上限覆盖看门狗超时预算（20/22s），不无限轮询。
+            for _ in 0..<50 {
+                guard self.inline?.id == inline.id,
+                      presentation == nil,
+                      !lineChosenByUser,
+                      lineFailoverCount < LineFailoverPolicy.maxAutoSwitches
+                else { return }
+                if inlineHasFirstFrame {
+                    AppLogger.shared.log("DETAIL", "主线已出首帧，备选只留缓存不切线: \(alt.line.name)")
+                    return
+                }
+                let state = inlinePrimaryState(for: inline)
+                if state.kind != lastKind {
+                    // 已自动切引擎：新引擎重新加载，无进展重计，
+                    // 不拿旧引擎的卡住时长切掉新引擎。
+                    lastKind = state.kind
+                    noProgressSince = nil
+                }
+                if !state.wantsToPlay || state.hasLoadingProgress {
+                    noProgressSince = nil
+                } else if noProgressSince == nil {
+                    noProgressSince = Date()
+                }
+                // 单引擎报错先由小窗切另一引擎；切后仍报错才算
+                // 主线明确失败。未耗尽时不抢切线，继续观察。
+                let primaryFailed = state.failed && inlineDidAutoFallback
+                let noProgressDuration = noProgressSince.map {
+                    Date().timeIntervalSince($0)
+                } ?? 0
+                if FirstFramePolicy.shouldSwitchToAlternate(
+                    alternateReady: validPreloaded(altKey) != nil,
+                    primaryHasFirstFrame: inlineHasFirstFrame,
+                    primaryHasLoadingProgress: state.hasLoadingProgress,
+                    primaryNoProgressDuration: noProgressDuration,
+                    primaryFailed: primaryFailed) {
+                    lineFailoverTried.insert(inline.lineName)
+                    lineFailoverCount += 1
+                    inlineAutoLineNotice = "主线缓慢，已竞速切换 \(alt.line.name)…"
+                    AppLogger.shared.log("DETAIL", "竞速切线门控满足(无进展\(String(format: "%.1f", noProgressDuration))s 明确失败=\(primaryFailed)): \(inline.lineName) -> \(alt.line.name)")
+                    await play(alt.episode, lineName: alt.line.name, isAutoLineFailover: true)
+                    return
+                }
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                if Task.isCancelled { return }
+            }
+            AppLogger.shared.log("DETAIL", "备选观察到期未切线(主线有进展或备选未就绪): \(alt.line.name)")
         }
     }
 
@@ -1876,7 +1966,17 @@ struct DetailView: View {
         AcceptanceMode.report("detailLoaded", [
             "lines": "\(detail.lines.count)", "line0": line.name,
             "eps": "\(line.episodes.count)", "inlineNil": "\(inline == nil)"])
-        // 预缓冲窗口：模拟用户进页浏览 4s，期间不应自动起播（无历史时）。
+        // -MMAcceptanceSelectLine <n>：走用户手动选线同一入口，
+        // 验自选后关闭竞速备选（23:45 口径）。
+        if let selectIndex = AcceptanceMode.arg("-MMAcceptanceSelectLine")
+            .flatMap(Int.init), detail.lines.indices.contains(selectIndex) {
+            selectLineByUser(at: selectIndex)
+            AcceptanceMode.report("userSelectedLine", [
+                "index": "\(selectIndex)",
+                "line": detail.lines[selectIndex].name,
+                "lineChosenByUser": "\(lineChosenByUser)"])
+        }
+        // 预缓冲窗口：模拟用户进页浏览 4s（进详情已自动小窗播放）。
         await AcceptanceMode.sleep(4)
         var pre = engineState()
         pre["activeURL"] = "\(playerSession.activeURL != nil)"
@@ -2111,7 +2211,7 @@ struct DetailView: View {
     /// - 小窗未打开时，立即预缓冲新线路对应集（有历史优先历史集，否则首集）。
     private func selectLineByUser(at index: Int, showNoticeIfIdle: Bool = false) {
         guard let detail, detail.lines.indices.contains(index) else { return }
-        // 用户手动选线（含点选当前线确认）：此后允许竞速备选线。
+        // 用户手动选线（含点选当前线确认）：此后关闭竞速备选，尊重自选。
         lineChosenByUser = true
         let newLine = detail.lines[index]
         if index == selectedLineIndex, inline == nil || inline?.lineName == newLine.name {
@@ -2408,7 +2508,8 @@ struct DetailView: View {
         if let cached = validPreloaded(key) {
             AppLogger.shared.log("DETAIL", "秒播命中预加载: \(episode.title) 点播→进小窗=\(Int(Date().timeIntervalSince(tapAt) * 1000))ms")
             await present(cached, episode: episode, lineName: lineName,
-                          generation: generation, overrideResume: overrideResume)
+                          generation: generation, overrideResume: overrideResume,
+                          isAutoLineFailover: isAutoLineFailover)
             return
         }
         // 同一集正在预解析：等它完成复用结果，不重复打引擎。
@@ -2418,7 +2519,8 @@ struct DetailView: View {
             if let cached = validPreloaded(key) {
                 AppLogger.shared.log("DETAIL", "等预解析完成: \(episode.title) 点播→进小窗=\(Int(Date().timeIntervalSince(tapAt) * 1000))ms")
                 await present(cached, episode: episode, lineName: lineName,
-                              generation: generation, overrideResume: overrideResume)
+                              generation: generation, overrideResume: overrideResume,
+                              isAutoLineFailover: isAutoLineFailover)
                 return
             }
         }
@@ -2434,14 +2536,15 @@ struct DetailView: View {
                 preloadedResults[key] = (hit, Date())
                 AppLogger.shared.log("DETAIL", "持久解析缓存命中: \(episode.title) 点播→进小窗=\(Int(Date().timeIntervalSince(tapAt) * 1000))ms")
                 await present(hit, episode: episode, lineName: lineName,
-                              generation: generation, overrideResume: overrideResume)
+                              generation: generation, overrideResume: overrideResume,
+                              isAutoLineFailover: isAutoLineFailover)
                 return
             }
             ConnectionWarmer.warm(urlString: episode.urlHint)
-            // 双线竞速：主线解析 >3s 未回或快速失败时备选线并行，
-            // 先成功者起播；蜂窝默认不竞速；线路为自动选择
-            // （默认/偏好/历史/自动换线）时不跑竞速备选线，
-            // 只有用户手动选过线路才竞速。
+            // 双线竞速：备选只作预解析候选，主线解析连续 >3s 未回
+            // 或主线明确失败时才允许备选胜出切线，备选缓存命中
+            // 本身不提前切；蜂窝默认不竞速；默认/自动选线竞速，
+            // 用户手动选定后不竞速，自动换线链内不叠加（23:45）。
             let alternate = (FirstFramePolicy.allowsAlternateRace(
                                 lineChosenByUser: lineChosenByUser,
                                 isAutoLineFailover: isAutoLineFailover)
@@ -2450,12 +2553,40 @@ struct DetailView: View {
             let outcome = try await LineRace.race(
                 primary: { try await engine.play(config: self.source, episode: episode) },
                 alternate: alternate.map { alt in
-                    { try await engine.play(config: self.source, episode: alt.episode) }
+                    { () async throws -> PlayResult in
+                        // 复用进详情/进小窗时已预解析的备选结果，
+                        // 不重复打引擎；采用时机仍由 LineRace 门控
+                        // （主线 3s 未回或明确失败后才胜出）。
+                        if let cached = self.validPreloaded(
+                            self.preloadKey(alt.episode, lineName: alt.line.name)) {
+                            return cached
+                        }
+                        let altPersistKey = PersistentPlayCache.cacheKey(
+                            sourceId: self.source.id, lineName: alt.line.name,
+                            episode: alt.episode)
+                        if let hit = PersistentPlayCache.get(altPersistKey) {
+                            return hit
+                        }
+                        if let task = self.preloadTasks[
+                            self.preloadKey(alt.episode, lineName: alt.line.name)] {
+                            await task.value
+                            if let cached = self.validPreloaded(
+                                self.preloadKey(alt.episode, lineName: alt.line.name)) {
+                                return cached
+                            }
+                        }
+                        return try await engine.play(config: self.source, episode: alt.episode)
+                    }
                 })
             let rawResult = outcome.result
             let effectiveLineName = outcome.usedAlternate ? (alternate?.line.name ?? lineName) : lineName
             let effectiveEpisode = outcome.usedAlternate ? (alternate?.episode ?? episode) : episode
             if outcome.usedAlternate {
+                // 备选可能命中持久缓存：标记已试，签名过期失败后
+                // 重试绕过坏链，不死循环命中同一缓存。
+                persistentCacheAttempted.insert(PersistentPlayCache.cacheKey(
+                    sourceId: source.id, lineName: effectiveLineName,
+                    episode: effectiveEpisode))
                 inlineAutoLineNotice = "主线缓慢，已竞速切换 \(effectiveLineName)…"
                 if let idx = detail?.lines.firstIndex(where: { $0.name == effectiveLineName }) {
                     suppressNextLinePreload = true
@@ -2473,7 +2604,8 @@ struct DetailView: View {
             guard generation == playGeneration else { return }
             AppLogger.shared.log("DETAIL", "解析播放地址成功: \(displayItem.title) \(effectiveEpisode.title) 点播→解析=\(Int(Date().timeIntervalSince(tapAt) * 1000))ms -> \(result.url)")
             await present(result, episode: effectiveEpisode, lineName: effectiveLineName,
-                          generation: generation, overrideResume: overrideResume)
+                          generation: generation, overrideResume: overrideResume,
+                          isAutoLineFailover: isAutoLineFailover || outcome.usedAlternate)
         } catch {
             guard generation == playGeneration else { return }
             PersistentPlayCache.invalidate(PersistentPlayCache.cacheKey(
@@ -2531,7 +2663,8 @@ struct DetailView: View {
     /// 解析结果进小窗（磁力先入 BT 队列等边下边播直链）。
     private func present(_ rawResult: PlayResult, episode: PlayEpisode,
                          lineName: String, generation: Int,
-                         overrideResume: Double? = nil) async {
+                         overrideResume: Double? = nil,
+                         isAutoLineFailover: Bool = false) async {
         var result = rawResult
         if TorrentMagnet.isMagnet(result.url) {
             // 磁力源：入 BT 队列，等元数据后边下边播。
@@ -2580,6 +2713,10 @@ struct DetailView: View {
             inline = InlinePlayback(episode: episode, lineName: lineName,
                                     result: result, resume: resume)
         }
+        // 备选线只预解析/预热备好候选，不立即切：主线连续 3s
+        // 无进展且备选就绪、或主线明确失败时才由竞速门控切线。
+        preResolveAlternateLine(episode: episode, lineName: lineName,
+                                isAutoLineFailover: isAutoLineFailover)
         scheduleNextEpisodePreload(lineName: lineName, episode: episode)
     }
 
@@ -2987,6 +3124,12 @@ private struct InlineMiniPlayer: View {
         // 去掉实时视频层上的 radius: 24 动态阴影，避免 60fps 视频帧每帧触发大半径离屏合成。
         .overlay(RoundedRectangle(cornerRadius: 14).stroke(.white.opacity(0.20), lineWidth: 0.8))
         .onAppear {
+            // 小窗三引擎统一铺满裁切：AV 小窗层为 resizeAspectFill，
+            // FS/mpv 此前默认原始比例 fit，2:1 等影片上下黑边与
+            // AV 不一致（用户 2026-12-23 反馈）。全屏 PlayerView
+            // onAppear 按其 aspect（默认原始比例）恢复。
+            fsEngine.setAspect(.fill)
+            mpvEngine.setAspect(.fill)
             if activeStreamInfo.hasResolution {
                 onStreamInfoDetected?(activeStreamInfo)
             }
@@ -3039,7 +3182,13 @@ private struct InlineMiniPlayer: View {
         }
         .onChange(of: isHandingOff) { handingOff in
             // 让层即清出画标志，返回重挂前浮层如实显示加载。
-            if handingOff { frameReady = false }
+            if handingOff {
+                frameReady = false
+            } else {
+                // 全屏返回小窗恢复铺满裁切（与 AV 小窗一致）。
+                fsEngine.setAspect(.fill)
+                mpvEngine.setAspect(.fill)
+            }
         }
         .onDisappear {
             firstFrameWatchdog?.cancel()
@@ -3150,19 +3299,26 @@ private struct InlineMiniPlayer: View {
             stalledAtArm = (!mpvEngine.hasFileLoaded && duration == 0 && activeBufferedTime <= currentTime + 0.5)
             sinceLoad = mpvEngine.secondsSinceLoad
         case .fsPlayer:
-            stalledAtArm = (!fsEngine.hasFileLoaded && duration == 0 && activeBufferedTime <= currentTime + 0.5)
+            stalledAtArm = (!fsEngine.hasFileLoaded && duration == 0 && activeBufferedTime <= currentTime + 0.5 && fsEngine.downloadSpeed <= 10 * 1024)
             sinceLoad = fsEngine.secondsSinceLoad
         }
         let alreadyWaited = stalledAtArm ? sinceLoad : 0
         firstFrameWatchdog = Task { @MainActor in
             var waited = alreadyWaited
+            // 竞速切线专用连续无进展计时：只算真正起播后
+            // （wantsToPlay）的连续无进展，不含预缓冲暂停卡住
+            // 时长，有进展/暂停/全屏接管即清零。此前用累计
+            // waited（含预缓冲）触发，备选缓存命中便在点播后
+            // 立即切线重启，反而延迟首帧。引擎切换预算仍用
+            // waited（含预缓冲），口径不变。
+            var continuousNoProgress: TimeInterval = 0
             while true {
                 try? await Task.sleep(nanoseconds: 500_000_000)
                 guard !Task.isCancelled, playbackID == expectedID,
                       result.url == expectedURL, activeKind == expectedKind,
                       !surfaceFrameReady, timeoutMessage == nil else { return }
                 // 全屏接管期不计时（全屏看门狗负责），返回小窗不误切。
-                if isHandingOff { continue }
+                if isHandingOff { continuousNoProgress = 0; continue }
                 // 用户主动暂停不计时、不擅自切引擎/报错；恢复后
                 // 继续累计（此前 return 杀掉看门狗，恢复后无兜底）。
                 let wants: Bool
@@ -3179,12 +3335,13 @@ private struct InlineMiniPlayer: View {
                     speed = 0
                 case .fsPlayer:
                     wants = fsEngine.wantsToPlay
-                    noProgress = (!fsEngine.hasFileLoaded && duration == 0 && activeBufferedTime <= currentTime + 0.5)
+                    noProgress = (!fsEngine.hasFileLoaded && duration == 0 && activeBufferedTime <= currentTime + 0.5 && fsEngine.downloadSpeed <= 10 * 1024)
                     speed = fsEngine.downloadSpeed
                 }
-                guard wants else { continue }
+                guard wants else { continuousNoProgress = 0; continue }
                 waited += 0.5
-                if noProgress, waited >= FirstFramePolicy.noProgressRaceDelay,
+                continuousNoProgress = noProgress ? continuousNoProgress + 0.5 : 0
+                if continuousNoProgress >= FirstFramePolicy.noProgressRaceDelay,
                    !didReportSlowFirstFrame {
                     didReportSlowFirstFrame = true
                     onSlowFirstFrame?()

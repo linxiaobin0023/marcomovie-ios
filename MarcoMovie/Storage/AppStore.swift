@@ -51,6 +51,8 @@ final class AppStore: ObservableObject {
         didSet { syncShellState() }
     }
     @Published private(set) var cloudAccounts: [CloudAccount] = []
+    /// 订阅导入的直播组（lives），按订阅整组替换/删除。
+    @Published private(set) var liveSources: [LiveSourceConfig] = []
     @Published var currentSourceId: UUID? {
         didSet {
             if !isHydrating, oldValue != currentSourceId {
@@ -111,6 +113,7 @@ final class AppStore: ObservableObject {
         var settings: AppSettings
         var currentSourceId: UUID?
         var cloudAccounts: [CloudAccount] = []
+        var liveSources: [LiveSourceConfig] = []
 
         init(version: Int,
              sources: [SourceConfig],
@@ -120,7 +123,8 @@ final class AppStore: ObservableObject {
              downloads: [DownloadRecord],
              settings: AppSettings,
              currentSourceId: UUID?,
-             cloudAccounts: [CloudAccount] = []) {
+             cloudAccounts: [CloudAccount] = [],
+             liveSources: [LiveSourceConfig] = []) {
             self.version = version
             self.sources = sources
             self.subscriptions = subscriptions
@@ -130,6 +134,7 @@ final class AppStore: ObservableObject {
             self.settings = settings
             self.currentSourceId = currentSourceId
             self.cloudAccounts = cloudAccounts
+            self.liveSources = liveSources
         }
 
         // 缺失字段回落默认值；逐元素 lossy 解码：一条坏记录只丢该条，
@@ -154,6 +159,7 @@ final class AppStore: ObservableObject {
             downloads = lossy(DownloadRecord.self, .downloads)
             settings = (try? container.decodeIfPresent(AppSettings.self, forKey: .settings)) ?? nil ?? AppSettings()
             cloudAccounts = lossy(CloudAccount.self, .cloudAccounts)
+            liveSources = lossy(LiveSourceConfig.self, .liveSources)
             currentSourceId = try container.decodeIfPresent(UUID.self, forKey: .currentSourceId)
         }
     }
@@ -234,6 +240,7 @@ final class AppStore: ObservableObject {
                 }
             }
             cloudAccounts = file.cloudAccounts
+            liveSources = file.liveSources
             currentSourceId = file.currentSourceId
             let beforeReconcile = currentSourceId
             reconcileCurrentSource()
@@ -274,6 +281,7 @@ final class AppStore: ObservableObject {
             downloads = []
             settings = AppSettings()
             cloudAccounts = []
+            liveSources = []
             currentSourceId = nil
             scheduleSave(immediate: true)
         }
@@ -306,7 +314,8 @@ final class AppStore: ObservableObject {
                                  downloads: downloads,
                                  settings: settings,
                                  currentSourceId: currentSourceId,
-                                 cloudAccounts: cloudAccounts)
+                                 cloudAccounts: cloudAccounts,
+                                 liveSources: liveSources)
         snapshotLock.lock()
         pendingSnapshot = snapshot
         snapshotLock.unlock()
@@ -484,6 +493,17 @@ final class AppStore: ObservableObject {
         sources = SubscriptionImporter.merge(existing: sources,
                                              subscriptionId: record.id,
                                              newSites: parsed.sites)
+        // 直播组按订阅整组替换；同名同址保留旧 id，频道表缓存不失效。
+        let oldLives = liveSources.filter { $0.subscriptionId == record.id }
+        let newLives = parsed.liveSources.map { live -> LiveSourceConfig in
+            var live = live
+            live.subscriptionId = record.id
+            if let old = oldLives.first(where: { $0.name == live.name && $0.url == live.url }) {
+                live.id = old.id
+            }
+            return live
+        }
+        liveSources = liveSources.filter { $0.subscriptionId != record.id } + newLives
         // 订阅刷新可能删掉/停用/改配当前源：统一对齐回落，
         // 配置指纹变化则首页/搜索按新指纹重载，不吃旧配置缓存。
         let previousId = currentSourceId
@@ -499,6 +519,7 @@ final class AppStore: ObservableObject {
     func deleteSubscription(id: UUID) {
         subscriptions.removeAll { $0.id == id }
         sources.removeAll { $0.subscriptionId == id }
+        liveSources.removeAll { $0.subscriptionId == id }
         reconcileCurrentSource()
         scheduleSave(immediate: true)
         AppLogger.shared.log("STORE", "删除订阅: \(id.uuidString)")

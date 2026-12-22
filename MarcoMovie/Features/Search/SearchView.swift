@@ -53,6 +53,25 @@ struct SearchView: View {
     @State private var activeSearchTask: Task<Void, Never>? = nil
     /// 上拉令牌：旧上拉结束时不误清新上拉的 isLoadingMore。
     @State private var loadMoreToken = 0
+    /// 聚合卡（治理层增量合并结果）：groups 仍是数据源（缓存/上拉/戳校验
+    /// 不变），每批到达时由 refreshAggregateCards() 重算并稳定卡序，
+    /// 慢源后到只追加入口/尾部新卡，不打乱已展示顺序。
+    @State private var aggregateCards: [AggregatedSearchCard] = []
+    @State private var aggregateCardOrder: [String] = []
+    /// 本轮参与聚合的源总数（summary 分母；缓存恢复时为恢复组数）。
+    @State private var aggregateTotalSources = 0
+    /// 聚合卡点击目标（preferredEntry 或选源入口），走 navigationDestination。
+    @State private var aggregateDetailTarget: AggregateDetailTarget?
+    /// 多源卡选源弹窗的当前卡。
+    @State private var sourcePickerCard: AggregatedSearchCard?
+
+    private struct AggregateDetailTarget: Identifiable, Hashable {
+        let item: MediaItem
+        let sourceId: UUID
+        var id: String { "\(sourceId.uuidString)|\(item.id)" }
+        func hash(into hasher: inout Hasher) { hasher.combine(id) }
+        static func == (a: Self, b: Self) -> Bool { a.id == b.id }
+    }
 
     /// 可搜索源集合指纹（直接读 AppStore 预计算缓存，搜索打字每键 O(1)，零全源排序哈希）。
     private var searchableSetFingerprint: String {
@@ -99,6 +118,49 @@ struct SearchView: View {
     /// 可参与聚合搜索的源：启用、引擎已接入、未声明不可搜索。
     private var searchableSources: [SourceConfig] {
         store.sources.filter { $0.enabled && $0.isEngineReady && $0.searchable != false }
+    }
+
+    /// 本轮聚合汇总：命中/空/失败分开计数（治理层 summary 口径）。
+    /// 加载中 empty 含未返回源，只在非加载态展示 userNotice/空态文案。
+    private var aggregateSummary: AggregateSearchSummary {
+        let hit = visibleGroups.count
+        let failed = min(failedSourceCount, aggregateTotalSources)
+        return AggregateSearchSummary(
+            totalSources: aggregateTotalSources,
+            hitSources: hit,
+            emptySources: max(aggregateTotalSources - hit - failed, 0),
+            failedSources: failed,
+            cardCount: aggregateCards.count)
+    }
+
+    /// 增量合并：以当前可见分组（到达序）为批次喂治理层 merge，
+    /// 入口按既有 SourceHealthTracker 健康分排序（record 已在每轮搜索
+    /// 回写并落盘，本接线只读桥接，不新增探测），再 stabilize 卡序。
+    /// 调用点与 groups 赋值点一一对应（首批/批量合入/收尾/缓存恢复/
+    /// 上拉合入/源集合变化裁剪），不在 body 渲染期重算。
+    private func refreshAggregateCards() {
+        let visible = visibleGroups
+        var health: [UUID: SourceHealth] = [:]
+        for group in visible {
+            if let snapshot = SourceHealthTracker.shared.sourceHealth(for: group.source.id) {
+                health[group.source.id] = snapshot
+            }
+        }
+        let batches = visible.map { group in
+            SourceSearchBatch(sourceId: group.source.id,
+                              sourceName: group.source.name,
+                              outcome: .hits(group.items),
+                              sourceOrder: group.source.order)
+        }
+        let merged = AggregateSearchGovernor.merge(batches: batches, health: health).cards
+        aggregateCards = AggregateSearchGovernor.stabilize(
+            cards: merged, previousOrder: aggregateCardOrder)
+        aggregateCardOrder = aggregateCards.map(\.dedupKey)
+    }
+
+    private func openAggregateEntry(_ entry: AggregatedSearchCard.Entry) {
+        aggregateDetailTarget = AggregateDetailTarget(item: entry.item,
+                                                      sourceId: entry.sourceId)
     }
 
     var body: some View {
@@ -157,6 +219,29 @@ struct SearchView: View {
                 Button("好", role: .cancel) { errorMessage = nil }
             } message: {
                 Text(errorMessage ?? "")
+            }
+            .background {
+                NavigationLink(isActive: Binding(get: { aggregateDetailTarget != nil }, set: { if !$0 { aggregateDetailTarget = nil } })) {
+                    if let target = aggregateDetailTarget, let source = store.source(byId: target.sourceId) {
+                        DetailView(item: target.item, source: source)
+                    } else {
+                        EmptyStateView(title: "源已删除", message: "这个条目所属的源已不存在，重新搜索试试。", systemImage: "antenna.radiowaves.left.and.right.slash")
+                    }
+                } label: { EmptyView() }.hidden()
+            }
+            .confirmationDialog(sourcePickerCard?.title ?? "选择来源",
+                                isPresented: Binding(
+                                    get: { sourcePickerCard != nil },
+                                    set: { if !$0 { sourcePickerCard = nil } }),
+                                titleVisibility: .visible) {
+                ForEach(sourcePickerCard?.entries ?? []) { entry in
+                    Button(entryPickerLabel(entry)) {
+                        openAggregateEntry(entry)
+                    }
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("同一部剧在多个源都有，选一个打开。")
             }
     }
 
@@ -316,8 +401,7 @@ struct SearchView: View {
 
     @ViewBuilder
     private var aggregateContent: some View {
-        let activeGroups = visibleGroups
-        if let aggregateFailure, activeGroups.isEmpty, !isLoading {
+        if let aggregateFailure, aggregateCards.isEmpty, !isLoading {
             EmptyStateView(title: "搜索失败",
                            message: aggregateFailure,
                            systemImage: "wifi.exclamationmark",
@@ -325,10 +409,11 @@ struct SearchView: View {
                 triggerSearch(forceRefresh: true)
             }
             .transition(.mmStateSwap)
-        } else if activeGroups.isEmpty && !isLoading {
+        } else if aggregateCards.isEmpty && !isLoading {
+            // 真空态与部分失败分开文案：有源无响应时明示，不误读为全网无此片。
             EmptyStateView(title: "没有找到结果",
-                           message: failedSourceCount > 0
-                               ? "\(failedSourceCount) 个源搜索失败或超时，换个关键词再试。"
+                           message: aggregateSummary.failedSources > 0
+                               ? "\(aggregateSummary.failedSources) 个源无响应，其余源没有找到结果，换个关键词再试。"
                                : "换个关键词试试。",
                            systemImage: "film")
         } else {
@@ -337,26 +422,26 @@ struct SearchView: View {
                     if isLoading {
                         HStack(spacing: Theme.spacingS) {
                             ProgressView()
-                            Text("正在搜索 \(searchableSources.count) 个源…已出 \(activeGroups.count) 个")
+                            Text("正在搜索 \(aggregateTotalSources) 个源…已出 \(aggregateCards.count) 条")
                                 .font(Theme.captionFont)
                                 .foregroundColor(Theme.secondaryText)
                         }
                         .padding(.horizontal, Theme.spacingL)
-                    } else if failedSourceCount > 0 {
-                        Text("\(failedSourceCount) 个源搜索失败或超时")
+                    } else if let notice = aggregateSummary.userNotice {
+                        Text(notice)
                             .font(Theme.captionFont)
                             .foregroundColor(Theme.secondaryText)
                             .padding(.horizontal, Theme.spacingL)
                     }
-                    ForEach(activeGroups) { group in
-                        VStack(alignment: .leading, spacing: Theme.spacingS) {
-                            SectionHeader(title: group.source.name,
-                                          subtitle: "\(group.items.count) 条")
-                            MediaGrid(items: group.items) { item in
-                                DetailView(item: item, source: group.source)
-                            }
+                    LazyVGrid(columns: Array(
+                        repeating: GridItem(.flexible(), spacing: MMDesign.Space.grid),
+                        count: 3),
+                              spacing: 20) {
+                        ForEach(aggregateCards) { card in
+                            aggregateCardView(card)
                         }
                     }
+                    .padding(.horizontal, MMDesign.Space.page)
                     if !isLoading {
                         MMLoadMoreFooter(isLoadingMore: isLoadingMore,
                                          hasMore: aggregateHasMore,
@@ -370,6 +455,47 @@ struct SearchView: View {
             }
             .refreshable { await search(forceRefresh: true) }
         }
+    }
+
+    /// 聚合卡：同名多源只出一张。点卡进健康最优入口（preferredEntry），
+    /// 右上角「N 个源」角标点开选源（同源多入口也在选源列表内区分）。
+    private func aggregateCardView(_ card: AggregatedSearchCard) -> some View {
+        let preferred = card.preferredEntry
+        var displayItem = preferred?.item ?? MediaItem(id: card.dedupKey, title: card.title)
+        if displayItem.posterURL == nil { displayItem.posterURL = card.posterURL }
+        if displayItem.year == nil { displayItem.year = card.year }
+        let sourceCount = Set(card.entries.map(\.sourceId)).count
+        return ZStack(alignment: .topTrailing) {
+            Button {
+                if let preferred { openAggregateEntry(preferred) }
+            } label: {
+                MediaCard(item: displayItem)
+            }
+            .buttonStyle(MMPressStyle(scale: 0.97))
+            if card.entries.count > 1 {
+                Button {
+                    sourcePickerCard = card
+                } label: {
+                    Text(sourceCount > 1 ? "\(sourceCount) 个源" : "\(card.entries.count) 条")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(MMDesign.textPrimary)
+                        .padding(.horizontal, 8)
+                        .frame(height: 22)
+                        .background(MMDesign.bgCard.opacity(0.92), in: Capsule())
+                        .overlay(Capsule().stroke(MMDesign.hairline, lineWidth: 0.5))
+                }
+                .buttonStyle(MMPressStyle())
+                .padding(6)
+                .accessibilityLabel("选择来源，共 \(card.entries.count) 个入口")
+            }
+        }
+    }
+
+    private func entryPickerLabel(_ entry: AggregatedSearchCard.Entry) -> String {
+        if let remarks = entry.item.remarks, !remarks.isEmpty {
+            return "\(entry.sourceName) · \(remarks)"
+        }
+        return entry.sourceName
     }
 
     private var errorBinding: Binding<Bool> {
@@ -465,6 +591,7 @@ struct SearchView: View {
     private func handleSearchableSetChange(_ newFingerprint: String) {
         guard hasSearchedAggregate, !aggregateKeyword.isEmpty else { return }
         groups = visibleGroups
+        refreshAggregateCards()
         aggregateStamp = AggregateStamp(keyword: aggregateKeyword,
                                         setFingerprint: newFingerprint)
         if scope == 1, !isLoading, groups.isEmpty,
@@ -485,6 +612,9 @@ struct SearchView: View {
 
     private func resetAggregate() {
         groups = []
+        aggregateCards = []
+        aggregateCardOrder = []
+        aggregateTotalSources = 0
         aggregatePage = 1
         aggregateHasMore = false
         failedSourceCount = 0
@@ -635,6 +765,8 @@ struct SearchView: View {
         guard !rawSources.isEmpty else {
             // 无可搜索源也是失败单独态，不留假空态/不弹 alert。
             groups = []
+            aggregateTotalSources = 0
+            refreshAggregateCards()
             aggregateHasMore = false
             failedSourceCount = 0
             aggregateFailure = "没有可搜索的源（引擎待接入的源不参与聚合搜索）。"
@@ -656,9 +788,11 @@ struct SearchView: View {
             }
             if !restored.isEmpty {
                 groups = restored
+                aggregateTotalSources = restored.count
+                failedSourceCount = 0
+                refreshAggregateCards()
                 aggregatePage = 1
                 aggregateHasMore = true
-                failedSourceCount = 0
                 aggregateFailure = nil
                 isLoading = false
                 return
@@ -667,7 +801,9 @@ struct SearchView: View {
 
         isLoading = true
         groups = []
+        aggregateTotalSources = rawSources.count
         failedSourceCount = 0
+        refreshAggregateCards()
         aggregatePage = 1
         aggregateHasMore = false
         loadMoreFailed = false
@@ -726,6 +862,7 @@ struct SearchView: View {
                 if pendingUIUpdate && (collected.count == 1 || now - lastFlush >= 0.18) {
                     groups = collected.map { $0.1 }
                     failedSourceCount = failures
+                    refreshAggregateCards()
                     lastFlush = now
                     pendingUIUpdate = false
                 }
@@ -737,6 +874,7 @@ struct SearchView: View {
               scope == 1, aggregateStamp == stamp else { return }
         groups = collected.map { $0.1 }
         failedSourceCount = failures
+        refreshAggregateCards()
         aggregateHasMore = !groups.isEmpty
         // 全部源失败 = 失败单独态；部分失败保留结果 + 失败计数横幅；
         // 全部无结果（无失败）才是真空态。
@@ -748,7 +886,7 @@ struct SearchView: View {
             LocalCache.shared.store(cachedPayload, namespace: "search", key: cacheKey, ttl: 300, staleTTL: 300, persistToDisk: false)
         }
         let total = groups.reduce(0) { $0 + $1.items.count }
-        AppLogger.shared.log("SEARCH", "聚合搜索「\(trimmed)」: \(rawSources.count) 源, 命中 \(groups.count) 源共 \(total) 条, 失败/无结果 \(failedSourceCount)")
+        AppLogger.shared.log("SEARCH", "聚合搜索「\(trimmed)」: \(rawSources.count) 源, 命中 \(groups.count) 源共 \(total) 条, 聚合卡 \(aggregateCards.count) 张, 失败 \(failedSourceCount) 源")
     }
 
     private struct CachedSearchGroup: Codable {
@@ -954,6 +1092,7 @@ struct SearchView: View {
                 let now = CFAbsoluteTimeGetCurrent()
                 if pendingBatch && now - lastFlush >= 0.18 {
                     groups = workingGroups
+                    refreshAggregateCards()
                     lastFlush = now
                     pendingBatch = false
                 }
@@ -962,6 +1101,7 @@ struct SearchView: View {
         guard stillCurrent() else { return }
         if pendingBatch {
             groups = workingGroups
+            refreshAggregateCards()
         }
         aggregatePage = nextPage
         if anyFresh {

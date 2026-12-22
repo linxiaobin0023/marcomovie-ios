@@ -276,7 +276,7 @@ struct OnboardingView: View {
     }
 }
 
-/// 订阅导入结果：源数量 + 直播未导入/跳过项提示（不能静默丢弃）。
+/// 订阅导入结果：源数量 + 直播导入/跳过项提示（不能静默丢弃）。
 struct SubscriptionImportResult {
     var siteCount: Int
     var noticeSuffix: String

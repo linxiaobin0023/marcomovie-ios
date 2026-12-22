@@ -373,7 +373,7 @@ struct DownloadRecord: Identifiable, Codable, Equatable {
     var fileName: String?
     /// 失败原因（state == "failed" 时展示）。
     var errorMessage: String?
-    /// 下载类型："http"（缺省，旧数据无此字段）/ "torrent"（BT/磁力）。
+    /// 下载类型："http"（缺省，旧数据无此字段）/ "torrent"（BT/磁力）/ "hls"（m3u8 分片）。
     var kind: String?
     /// BT infohash（kind == "torrent" 时，归一化小写 hex）。
     var infoHash: String?
@@ -381,6 +381,10 @@ struct DownloadRecord: Identifiable, Codable, Equatable {
     var fileIndex: Int?
 
     var isTorrent: Bool { kind == "torrent" }
+    /// m3u8 分片下载（kind == "hls"，fileName 为 <目录>/index.m3u8）。
+    var isHLS: Bool { kind == "hls" }
+    /// 非致命提示（如 HLS 未包含独立音轨/已选码率），下载行次级展示。
+    var notice: String?
 
     init(id: UUID = UUID(),
          title: String,
@@ -395,7 +399,8 @@ struct DownloadRecord: Identifiable, Codable, Equatable {
          errorMessage: String? = nil,
          kind: String? = nil,
          infoHash: String? = nil,
-         fileIndex: Int? = nil) {
+         fileIndex: Int? = nil,
+         notice: String? = nil) {
         self.id = id
         self.title = title
         self.url = url
@@ -410,6 +415,7 @@ struct DownloadRecord: Identifiable, Codable, Equatable {
         self.kind = kind
         self.infoHash = infoHash
         self.fileIndex = fileIndex
+        self.notice = notice
     }
 }
 

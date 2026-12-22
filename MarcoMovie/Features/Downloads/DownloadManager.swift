@@ -21,6 +21,11 @@ final class DownloadManager: NSObject, ObservableObject {
     @Published private(set) var speeds: [UUID: Double] = [:] // bytes/sec
 
     private var tasks: [UUID: URLSessionDownloadTask] = [:]
+    /// m3u8 分片下载的进程内 Task（暂停=取消，续传凭目录 manifest 对账）。
+    private var hlsTasks: [UUID: Task<Void, Never>] = [:]
+    /// HLS 任务代次：暂停后立即续传时，旧 Task 的收尾回调不得清掉新任务表项。
+    private var hlsGeneration: [UUID: Int] = [:]
+    private let hlsEngine = HLSDownloadEngine()
     private var lastProgressSave: [UUID: Date] = [:]
     private var lastBytes: [UUID: (bytes: Int64, date: Date)] = [:]
     private var keepAliveOwnedByDownloads = false
@@ -57,7 +62,8 @@ final class DownloadManager: NSObject, ObservableObject {
                 for record in AppStore.shared.downloads
                 where !record.isTorrent
                     && (record.state == "downloading" || record.state == "pending")
-                    && self.tasks[record.id] == nil {
+                    && self.tasks[record.id] == nil
+                    && self.hlsTasks[record.id] == nil {
                     self.update(record.id) { $0.state = "paused" }
                     AppLogger.shared.log("DOWNLOAD", "对账卡死记录转暂停 \(record.title)")
                 }
@@ -146,10 +152,11 @@ final class DownloadManager: NSObject, ObservableObject {
 
     // MARK: - 操作
 
-    /// 新建下载（标题 + 直链 + 可选请求头）。m3u8 请先解析为直链或走切片方案，
-    /// 本管理器只下单个文件。
+    /// 新建下载（标题 + 直链 + 可选请求头）。m3u8 走分片下载（kind=hls），
+    /// 磁力走 BT，其余走后台 URLSession 单文件。
     @discardableResult
-    func enqueue(title: String, url: String, headers: [String: String] = [:]) -> DownloadRecord? {
+    func enqueue(title: String, url: String, headers: [String: String] = [:],
+                 format: String? = nil) -> DownloadRecord? {
         if TorrentMagnet.isMagnet(url) {
             return TorrentManager.shared.enqueueMagnet(url, title: title)
         }
@@ -157,10 +164,19 @@ final class DownloadManager: NSObject, ObservableObject {
             AppLogger.shared.log("DOWNLOAD", "URL 无效: \(url)")
             return nil
         }
-        // m3u8 切片流拒绝入队：此前下到播放列表文本也标完成。
-        if Self.isM3U8(url: url) {
-            AppLogger.shared.log("DOWNLOAD", "m3u8 切片流不支持单文件下载: \(title)")
-            return nil
+        // m3u8 切片流：分片下载到 Downloads/<标题-短id>/index.m3u8，
+        // 直播流/不支持的加密在 makePlan 阶段明确报错置 failed，不下到一半。
+        if Self.isM3U8(url: url) || format?.lowercased() == "m3u8" {
+            let id = UUID()
+            let dirName = HLSDownloadPlanner.sanitizedDirectoryName(title)
+                + "-" + String(id.uuidString.prefix(8)).lowercased()
+            let record = DownloadRecord(id: id, title: title, url: url, state: "pending",
+                                        headers: headers.isEmpty ? nil : headers,
+                                        fileName: dirName + "/index.m3u8",
+                                        kind: "hls")
+            AppStore.shared.addDownload(record)
+            start(record)
+            return record
         }
         let record = DownloadRecord(title: title, url: url, state: "pending",
                                     headers: headers.isEmpty ? nil : headers)
@@ -171,6 +187,7 @@ final class DownloadManager: NSObject, ObservableObject {
 
     func start(_ record: DownloadRecord) {
         if record.isTorrent { TorrentManager.shared.start(record); return }
+        if record.isHLS { startHLS(record); return }
         guard tasks[record.id] == nil else { return }
         var task: URLSessionDownloadTask
         if let resumeData = try? Data(contentsOf: resumeDataURL(for: record.id)),
@@ -195,6 +212,16 @@ final class DownloadManager: NSObject, ObservableObject {
 
     func pause(_ record: DownloadRecord) {
         if record.isTorrent { TorrentManager.shared.pause(record); return }
+        if record.isHLS {
+            hlsTasks[record.id]?.cancel()
+            hlsTasks[record.id] = nil
+            hlsGeneration[record.id, default: 0] += 1
+            speeds[record.id] = nil
+            update(record.id) { $0.state = "paused" }
+            refreshKeepAlive()
+            AppLogger.shared.log("DOWNLOAD", "HLS 已暂停（分片保留可续传）\(record.title)")
+            return
+        }
         guard let task = tasks[record.id] else {
             update(record.id) { $0.state = "paused" }
             return
@@ -220,6 +247,15 @@ final class DownloadManager: NSObject, ObservableObject {
 
     func cancel(_ record: DownloadRecord) {
         if record.isTorrent { TorrentManager.shared.cancel(record); return }
+        if record.isHLS {
+            hlsTasks[record.id]?.cancel()
+            hlsTasks[record.id] = nil
+            hlsGeneration[record.id, default: 0] += 1
+            speeds[record.id] = nil
+            update(record.id) { $0.state = "failed"; $0.errorMessage = "已取消" }
+            refreshKeepAlive()
+            return
+        }
         tasks[record.id]?.cancel()
         tasks[record.id] = nil
         speeds[record.id] = nil
@@ -231,6 +267,9 @@ final class DownloadManager: NSObject, ObservableObject {
     /// 删除记录并清理本地文件与 resumeData。
     func delete(_ record: DownloadRecord) {
         if record.isTorrent { TorrentManager.shared.delete(record); return }
+        hlsTasks[record.id]?.cancel()
+        hlsTasks[record.id] = nil
+        hlsGeneration[record.id, default: 0] += 1
         tasks[record.id]?.cancel()
         tasks[record.id] = nil
         speeds[record.id] = nil
@@ -238,15 +277,132 @@ final class DownloadManager: NSObject, ObservableObject {
         if let fileName = record.fileName,
            let url = Self.safeDownloadFileURL(fileName: fileName) {
             // 路径净化后才删：fileName 可被备份导入污染为 ../ 串。
-            try? FileManager.default.removeItem(at: url)
+            // HLS 删整个分片目录（index.m3u8 的父目录），单文件删文件本身。
+            try? FileManager.default.removeItem(
+                at: record.isHLS ? url.deletingLastPathComponent() : url)
         }
         AppStore.shared.deleteDownload(id: record.id)
         refreshKeepAlive()
     }
 
     func isActive(_ record: DownloadRecord) -> Bool {
-        record.isTorrent ? TorrentManager.shared.isActive(record)
-                         : tasks[record.id] != nil
+        if record.isTorrent { return TorrentManager.shared.isActive(record) }
+        return record.isHLS ? hlsTasks[record.id] != nil : tasks[record.id] != nil
+    }
+
+    // MARK: - HLS 分片下载
+
+    /// 前台 async 分片下载 + 静音保活联动；暂停取消 Task，续传同目录
+    /// 凭 manifest 跳过已落盘分片。进度按分片数，字节累计回写（节流 1 秒）。
+    private func startHLS(_ record: DownloadRecord) {
+        guard hlsTasks[record.id] == nil,
+              let url = URL(string: record.url),
+              let fileName = record.fileName,
+              let playlistURL = Self.safeDownloadFileURL(fileName: fileName) else { return }
+        let directory = playlistURL.deletingLastPathComponent()
+        let id = record.id
+        hlsGeneration[id, default: 0] += 1
+        let generation = hlsGeneration[id, default: 0]
+        update(id) { $0.state = "downloading"; $0.errorMessage = nil }
+        AppLogger.shared.log("DOWNLOAD", "HLS 开始下载 \(record.title) -> Downloads/\(fileName)")
+        hlsTasks[id] = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let plan = try await hlsEngine.makePlan(
+                    url: url, headers: record.headers ?? [:])
+                if !plan.warnings.isEmpty {
+                    let warnings = plan.warnings.joined(separator: "；")
+                    DispatchQueue.main.async {
+                        self.update(id) { $0.notice = warnings }
+                    }
+                    AppLogger.shared.log("DOWNLOAD", "HLS 提示 \(record.title): \(warnings)")
+                }
+                _ = try await hlsEngine.download(
+                    plan: plan, title: record.title, id: id,
+                    headers: record.headers ?? [:], directory: directory
+                ) { completed, total, bytes in
+                    DispatchQueue.main.async {
+                        let manager = DownloadManager.shared
+                        guard manager.hlsGeneration[id] == generation else { return }
+                        let now = Date()
+                        if let last = manager.lastBytes[id] {
+                            let dt = now.timeIntervalSince(last.date)
+                            if dt >= 0.5 {
+                                manager.speeds[id] = Double(bytes - last.bytes) / dt
+                                manager.lastBytes[id] = (bytes, now)
+                            }
+                        } else {
+                            manager.lastBytes[id] = (bytes, now)
+                        }
+                        if completed < total,
+                           let lastSave = manager.lastProgressSave[id],
+                           now.timeIntervalSince(lastSave) < 1 {
+                            return
+                        }
+                        manager.lastProgressSave[id] = now
+                        manager.update(id) { r in
+                            r.state = "downloading"
+                            r.progress = total > 0 ? Double(completed) / Double(total) : 0
+                            r.downloadedBytes = bytes
+                        }
+                    }
+                }
+                DispatchQueue.main.async {
+                    let manager = DownloadManager.shared
+                    if manager.hlsGeneration[id] == generation { manager.hlsTasks[id] = nil }
+                    manager.speeds[id] = nil
+                    manager.lastBytes[id] = nil
+                    guard manager.hlsGeneration[id] == generation else { return }
+                    manager.update(id) { r in
+                        r.state = "completed"
+                        r.progress = 1
+                        r.errorMessage = nil
+                        if let size = manager.directorySize(directory) {
+                            r.downloadedBytes = size
+                            r.totalBytes = size
+                        }
+                    }
+                    manager.refreshKeepAlive()
+                    AppLogger.shared.log("DOWNLOAD", "HLS 下载完成 \(record.title)")
+                }
+            } catch is CancellationError {
+                // 暂停路径已置 paused，此处只清任务表。
+                DispatchQueue.main.async {
+                    if self.hlsGeneration[id] == generation { self.hlsTasks[id] = nil }
+                    self.speeds[id] = nil
+                    self.lastBytes[id] = nil
+                    self.refreshKeepAlive()
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    if self.hlsGeneration[id] == generation { self.hlsTasks[id] = nil }
+                    self.speeds[id] = nil
+                    self.lastBytes[id] = nil
+                    // 暂停取消可能以 URLError.cancelled 冒泡：已是 paused 不覆盖。
+                    let current = AppStore.shared.downloads.first(where: { $0.id == id })
+                    if self.hlsGeneration[id] == generation,
+                       current?.state == "downloading" || current?.state == "pending" {
+                        self.update(id) { r in
+                            r.state = "failed"
+                            r.errorMessage = error.localizedDescription
+                        }
+                        AppLogger.shared.log("DOWNLOAD", "HLS 下载失败 \(record.title): \(error.localizedDescription)")
+                    }
+                    self.refreshKeepAlive()
+                }
+            }
+        }
+        refreshKeepAlive()
+    }
+
+    private func directorySize(_ directory: URL) -> Int64? {
+        guard let files = try? FileManager.default.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: [.fileSizeKey]) else { return nil }
+        var total: Int64 = 0
+        for file in files where file.lastPathComponent != "manifest.json" {
+            total += Int64((try? file.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
+        }
+        return total > 0 ? total : nil
     }
 
     // MARK: - 内部
@@ -265,7 +421,7 @@ final class DownloadManager: NSObject, ObservableObject {
     /// 有活跃下载且设置允许保活时开静音保活；无活跃或设置关闭时
     /// 立即关掉自己开的。设置页切换开关时也会调用，语义即时生效。
     func refreshKeepAlive() {
-        let hasActive = !tasks.isEmpty
+        let hasActive = !tasks.isEmpty || !hlsTasks.isEmpty
         if !AppStore.shared.settings.keepAliveEnabled, keepAliveOwnedByDownloads {
             KeepAliveManager.shared.setKeepAlive(false)
             keepAliveOwnedByDownloads = false
@@ -377,7 +533,7 @@ extension DownloadManager: URLSessionDownloadDelegate {
             DispatchQueue.main.async {
                 self.update(id) { r in
                     r.state = "failed"
-                    r.errorMessage = "该集为 m3u8 切片流，暂不支持下载（切片下载开发中）。"
+                    r.errorMessage = "该链接实际返回 m3u8 播放列表而非媒体文件，未保存；请在详情页重新发起下载走分片下载。"
                 }
             }
             AppLogger.shared.log("DOWNLOAD", "m3u8 播放列表丢弃，不标完成 \(record.title)")

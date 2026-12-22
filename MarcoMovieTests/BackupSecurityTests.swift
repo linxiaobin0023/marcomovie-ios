@@ -151,7 +151,7 @@ final class BackupSecurityTests: XCTestCase {
         XCTAssertEqual(parsed.livesCount, 2)
         XCTAssertEqual(parsed.skippedSiteCount, 2)
         XCTAssertEqual(parsed.skippedParseCount, 2)
-        XCTAssertTrue(parsed.noticeSuffix.contains("直播 2 组暂不支持，未导入"))
+        XCTAssertTrue(parsed.noticeSuffix.contains("跳过无法识别的直播 2 组"))
         XCTAssertTrue(parsed.noticeSuffix.contains("跳过无法识别或重复的站点 2 个"))
         XCTAssertTrue(parsed.noticeSuffix.contains("跳过不支持的解析器 2 个"))
     }

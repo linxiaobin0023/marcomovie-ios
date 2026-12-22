@@ -25,13 +25,32 @@ enum FirstFramePolicy {
         return true
     }
 
-    /// 纯逻辑：是否允许跑竞速备选线。线路由系统自动选择时
-    /// （默认首线/偏好线/历史线/自动换线）不跑备选竞速，避免
-    /// 自动选线后又叠加一条备选拉流重复抢带宽；只有用户手动
-    /// 选过线路后，冷点播/无进展才允许备选线竞速。
+    /// 纯逻辑：是否允许跑竞速备选线。刚进详情的默认/自动选线
+    /// 跑竞速备选（3s 无进展触发）；用户手动选定线路后尊重其
+    /// 选择、不再竞速（用户 2026-12-22 23:45 澄清，与 22:02
+    /// 实现恰好相反）；自动换线链内也不叠加，防换线风暴。
     static func allowsAlternateRace(lineChosenByUser: Bool,
                                     isAutoLineFailover: Bool) -> Bool {
-        lineChosenByUser && !isAutoLineFailover
+        !lineChosenByUser && !isAutoLineFailover
+    }
+
+    /// 纯逻辑：备选线已预解析/预缓冲就绪时，是否允许真正切线重启。
+    /// 备选就绪本身（尤其缓存命中）绝不构成切线理由——切线要停主线
+    /// 引擎、丢弃已缓冲进度从零加载，缓存命中瞬间切反而延迟首帧。
+    /// 只有主线连续无进展满 `noProgressRaceDelay` 且备选已就绪，
+    /// 或主线明确失败（解析失败/双引擎耗尽）才切；主线已有加载
+    /// 进展（时长/缓冲/网速/文件已加载）或已出首帧一律不切，
+    /// 备选只留缓存。`primaryNoProgressDuration` 必须是连续无进展
+    /// 时长（有进展即清零重计），不是累计等待/预缓冲卡住时长。
+    static func shouldSwitchToAlternate(alternateReady: Bool,
+                                        primaryHasFirstFrame: Bool,
+                                        primaryHasLoadingProgress: Bool,
+                                        primaryNoProgressDuration: TimeInterval,
+                                        primaryFailed: Bool) -> Bool {
+        guard alternateReady, !primaryHasFirstFrame else { return false }
+        if primaryFailed { return true }
+        guard !primaryHasLoadingProgress else { return false }
+        return primaryNoProgressDuration >= noProgressRaceDelay
     }
 
     static func allowsAggressive(settings: AppSettings = AppStore.shared.settings) -> Bool {
@@ -231,8 +250,10 @@ enum ConnectionWarmer {
     }
 }
 
-/// 双线竞速（hedged request）：主线立即解析，超过 hedgeDelay 未回或
-/// 主线失败时启动备选线，先成功者胜出、输家取消。限 2 条不打爆源站。
+/// 双线竞速（hedged request）：主线立即解析；备选只作预解析候选，
+/// 主线超过 hedgeDelay 未回（连续无进展）或主线明确失败时才允许
+/// 备选胜出切线，备选缓存命中/解析快本身不提前切线。先成功者
+/// 胜出、输家取消。限 2 条不打爆源站。
 /// 双失败抛主线错误（保留缺 Cookie/隔离等判定语义）。
 enum LineRace {
     struct Outcome {

@@ -253,6 +253,10 @@ final class FSContainerView: UIView {
     var onSurfaceReadyChange: ((Bool) -> Void)?
     private var lastReportedReady: Bool?
 
+    /// 渲染表面不吃安全区：横屏灵动岛侧内缩会让 FSMetalView
+    /// 内部 viewport 额外 pillarbox，与 AV/mpv 全屏铺满不一致。
+    override var safeAreaInsets: UIEdgeInsets { .zero }
+
     override init(frame: CGRect) {
         super.init(frame: frame)
         backgroundColor = .black
@@ -660,6 +664,14 @@ final class FSPlayerEngine: ObservableObject, PlayerEngine {
             AppLogger.shared.log("PLAYER", "FSPlayer PREPARED 耗时=\(prepMs)ms dur=\(Int(duration))s dec=\(activeDecodeMode)(raw=\(text ?? "")) wantsPlay=\(wantsToPlay)")
             if state == .loading {
                 state = wantsToPlay ? .playing : .ready
+            }
+            // 切引擎竞态修复：load 时 wantsToPlay 多为 false（createAndLoad
+            // autoplay=0），紧随的 play() 在 PREPARED 前发出可能被运行时
+            // 丢弃；模拟器 prepare 快常赢竞态，真机慢则永不出首帧直至
+            // 看门狗超时。PREPARED 时按播放意图补发 play。
+            if wantsToPlay, let api {
+                api.play(handleId)
+                AppLogger.shared.log("PLAYER", "FSPlayer PREPARED 补发 play（防切引擎起播丢失）")
             }
             refreshTracks()
         case 2: // FIRST_VIDEO_FRAME

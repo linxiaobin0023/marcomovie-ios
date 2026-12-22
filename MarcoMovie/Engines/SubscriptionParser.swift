@@ -11,7 +11,7 @@ import Foundation
 //     { "key": "yyy", "name": "JS源", "type": 3, "api": "https://…/spider.js", "ext": "…" },
 //     { "key": "zzz", "name": "CSP源", "type": 3, "api": "csp_XPath", "ext": "…" }
 //   ],
-//   "lives": [...], "parses": [...]          // 直播暂不处理，导入结果明确提示未导入
+//   "lives": [...], "parses": [...]          // 直播接 LiveSourceConfig，解析器接 parses
 // }
 //
 // type 映射：
@@ -29,6 +29,10 @@ struct ParsedSubscription {
     var spiderJar: String?
     var sites: [SourceConfig]
     var livesCount: Int
+    /// 解析成功的直播组（写入 AppStore.liveSources）。
+    var liveSources: [LiveSourceConfig] = []
+    /// 跳过的直播组数（条目非对象 / 无频道表地址且无内联频道）。
+    var skippedLiveCount: Int = 0
     var parsesCount: Int
     var parses: [ParseConfig] = []
     /// 跳过的站点数（条目无法识别 / 同 key 重复），导入结果须提示用户。
@@ -36,12 +40,15 @@ struct ParsedSubscription {
     /// 跳过的解析器数（非对象 / 地址不合法 / type 非 0、1 聚合占位）。
     var skippedParseCount: Int = 0
 
-    /// 直播未导入与跳过项的用户提示后缀（无则空串）。
-    /// lives 目前不处理，绝不能静默丢弃让用户以为导入了直播。
+    /// 直播导入结果与跳过项的用户提示后缀（无则空串）。
+    /// 跳过的直播组绝不能静默丢弃让用户以为全部导入了。
     var noticeSuffix: String {
         var parts: [String] = []
-        if livesCount > 0 {
-            parts.append("直播 \(livesCount) 组暂不支持，未导入")
+        if !liveSources.isEmpty {
+            parts.append("直播 \(liveSources.count) 组已导入")
+        }
+        if skippedLiveCount > 0 {
+            parts.append("跳过无法识别的直播 \(skippedLiveCount) 组")
         }
         if skippedSiteCount > 0 {
             parts.append("跳过无法识别或重复的站点 \(skippedSiteCount) 个")
@@ -62,12 +69,25 @@ enum SubscriptionParser {
         let spiderSpec = parseJarSpec(stringValue(root["spider"]))
         let spiderJar = resolveURL(spiderSpec.url, base: baseURL)
         let spiderJarMD5 = spiderSpec.md5
-        let livesCount = (root["lives"] as? [Any])?.count ?? 0
+        let rawLives = root["lives"] as? [Any] ?? []
+        let livesCount = rawLives.count
+        var liveSources: [LiveSourceConfig] = []
+        var skippedLiveCount = 0
+        for element in rawLives {
+            guard let dict = element as? [String: Any],
+                  var live = LiveSourceConfig.parse(dict: dict, baseURL: baseURL) else {
+                skippedLiveCount += 1
+                continue
+            }
+            live.subscriptionId = subscriptionId
+            liveSources.append(live)
+        }
         let rawParses = root["parses"] as? [Any] ?? []
         let parsesCount = rawParses.count
         let (parses, skippedParseCount) = parseParses(rawParses, base: baseURL)
 
-        guard let rawSites = root["sites"] as? [Any] else {
+        // 纯直播订阅（无 sites 只有 lives）同样可导入。
+        guard let rawSites = root["sites"] as? [Any] ?? (liveSources.isEmpty ? nil : []) else {
             throw EngineError.parse("订阅配置里没有 sites 数组（不是 TVBox/CatVod 风格配置？）响应摘要：\(snippet(text))")
         }
         var sites: [SourceConfig] = []
@@ -97,12 +117,14 @@ enum SubscriptionParser {
             }
             sites.append(site)
         }
-        if sites.isEmpty {
+        if sites.isEmpty && liveSources.isEmpty {
             throw EngineError.parse("订阅配置的 sites 为空或全部无法识别")
         }
         return ParsedSubscription(spiderJar: spiderJar,
                                   sites: sites,
                                   livesCount: livesCount,
+                                  liveSources: liveSources,
+                                  skippedLiveCount: skippedLiveCount,
                                   parsesCount: parsesCount,
                                   parses: parses,
                                   skippedSiteCount: skippedSiteCount,
@@ -504,7 +526,7 @@ enum SubscriptionImporter {
             }
         }
         let parsed = try SubscriptionParser.parse(text: text, baseURL: url, subscriptionId: subscriptionId)
-        AppLogger.shared.log("SUB", "订阅解析完成 host=\(url.host ?? "-") sites=\(parsed.sites.count) lives=\(parsed.livesCount) parses=\(parsed.parsesCount) skippedSites=\(parsed.skippedSiteCount) skippedParses=\(parsed.skippedParseCount)")
+        AppLogger.shared.log("SUB", "订阅解析完成 host=\(url.host ?? "-") sites=\(parsed.sites.count) lives=\(parsed.livesCount) parses=\(parsed.parsesCount) skippedSites=\(parsed.skippedSiteCount) skippedParses=\(parsed.skippedParseCount) liveImported=\(parsed.liveSources.count) skippedLives=\(parsed.skippedLiveCount)")
         return parsed
     }
 

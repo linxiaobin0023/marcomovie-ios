@@ -161,10 +161,7 @@ struct DownloadsView: View {
                                 return
                             }
                         } else {
-                            if DownloadManager.isM3U8(url: cleanedURL) {
-                                addError = "m3u8 切片流暂不支持单文件下载。"
-                                return
-                            }
+                            // m3u8 链接由 DownloadManager 路由到分片下载。
                             let urlName = URL(string: cleanedURL)?.lastPathComponent ?? ""
                             let fallbackTitle = (urlName.isEmpty || urlName == "/") ? "未命名" : urlName
                             let title = cleanedTitle.isEmpty ? fallbackTitle : cleanedTitle
@@ -233,6 +230,12 @@ struct DownloadsView: View {
             }
             .font(Theme.captionFont)
             .foregroundColor(Theme.secondaryText)
+            if let notice = record.notice, !notice.isEmpty {
+                Text(notice)
+                    .font(Theme.captionFont)
+                    .foregroundColor(Theme.secondaryText)
+                    .lineLimit(2)
+            }
             if record.state == "failed", let message = record.errorMessage {
                 Text(message)
                     .font(Theme.captionFont)
@@ -343,6 +346,7 @@ struct DownloadsView: View {
                 .font(.system(size: 15, weight: .semibold))
                 .foregroundColor(Theme.primaryText)
             Text("• HTTP 直链后台下载，支持暂停/断点续传；开启设置里的后台保活后，下载中自动静音保活。")
+            Text("• m3u8 分片下载：分片落盘合并为本地播放列表，支持暂停/续传；直播流与不支持的加密会明确报错。")
             Text("• 完成文件保存在 Documents/Downloads，可在本页直接播放。")
             Text("• 磁力/BT 经 libtorrent 本地下载，支持边下边播（顺序下载+首尾片优先）；点播放按钮即播，缓冲不足时自动等待。")
             Text("• BT 下载中同样自动静音保活（需设置开启）；做种在下载完成后继续，删除任务即停止。")

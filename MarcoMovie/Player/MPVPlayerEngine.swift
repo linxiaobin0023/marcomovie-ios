@@ -345,6 +345,9 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
     /// mpvQueue 记录最近一次写入 libmpv 的硬解偏好，便于在设置变更后下次 load 立即同步。
     private var appliedHardwareDecode: Bool?
     private var hlsProxySessionId: String?
+    /// 当前画面比例：handle 未初始化时 setAspect 先存下，
+    /// load 初始化后应用（小窗铺满设置此前丢失）。
+    private var currentAspect: PlayerAspectMode = .fit
 
     init() {
         // 表面挂载/尺寸变化（小窗↔全屏移交、让层、返回重挂）驱动
@@ -470,6 +473,7 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
             guard let self else { return }
             guard self.ensureInitialized(layerPointer: layerPointer,
                                          preferHardwareDecode: preferHardwareDecode) else { return }
+            self.applyAspect(self.currentAspect)
             if self.appliedHardwareDecode != preferHardwareDecode,
                let mpv = self.mpv, let api = self.api {
                 let option = Self.hardwareDecodeOption(enabled: preferHardwareDecode,
@@ -607,8 +611,15 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
     /// 在同一串行队列其后执行，时序安全。
     /// 画面比例（安卓：原始/铺满/拉伸/16:9/4:3）。
     func setAspect(_ mode: PlayerAspectMode) {
+        currentAspect = mode
         mpvQueue.async { [weak self] in
-            guard let self, let mpv = self.mpv, let api = self.api else { return }
+            self?.applyAspect(mode)
+        }
+    }
+
+    /// mpvQueue 上应用画面比例（handle 未初始化时静默，load 后补应用）。
+    private func applyAspect(_ mode: PlayerAspectMode) {
+            guard let mpv, let api else { return }
             switch mode {
             case .fit:
                 _ = api.setPropertyString(mpv, "panscan", "0")
@@ -626,7 +637,6 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
                 _ = api.setPropertyString(mpv, "panscan", "0")
                 _ = api.setPropertyString(mpv, "video-aspect-override", "4:3")
             }
-        }
     }
 
     func refreshTracks() {

@@ -648,6 +648,10 @@ struct PlayerView: View {
             }
         }
         .onAppear {
+            // 全屏按当前画面比例模式（默认原始比例）恢复三引擎：
+            // 小窗为铺满裁切，进全屏不恢复 FS/mpv 会继续裁切。
+            mpvEngine.setAspect(aspect)
+            fsEngine.setAspect(aspect)
             // 呈现时序（旋转残影根因修复）：详情页先把不透明 cover
             // 无动画呈现上屏，这里 onAppear 立即按小窗分辨率发单次
             // 系统旋转请求，整窗只转一次。此前呈现前收窄 mask 使
@@ -1810,9 +1814,13 @@ struct PlayerView: View {
         await AcceptanceMode.sleep(5)
         AcceptanceMode.report("fullscreenSettled", state())
         // 切引擎（与控制层「播放引擎」同一 switchEngine 路径）。
+        // -MMAcceptanceEngine <kind> 指定目标引擎（如 fsPlayer），
+        // 缺省走兜底轮换。
         let from = kind
+        let target = AcceptanceMode.arg("-MMAcceptanceEngine")
+            .flatMap(PlayerEngineKind.init(rawValue:)) ?? otherKind
         let switchAt = Date()
-        switchEngine(to: otherKind)
+        switchEngine(to: target)
         // settled：切到目标引擎出画，或看门狗兜底切回原引擎出画
         // （手动切慢引擎 20s 无首帧自动切回，属预期兜底）。
         let ok = await AcceptanceMode.waitUntil(timeout: 55) {
