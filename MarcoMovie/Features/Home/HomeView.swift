@@ -72,6 +72,8 @@ final class HomeDataCache {
 struct HomeView: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.mmOpenHistory) private var openHistory
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @ScaledMetric(relativeTo: .body) private var continueCardWidth: CGFloat = 312
 
     @State private var categories: [MediaCategory]
     @State private var homeItems: [MediaItem]
@@ -300,20 +302,21 @@ struct HomeView: View {
                     }
                     if AIService.isEnabled {
                         aiEntry
+                            .mmReadableContentWidth(regularMaxWidth: MMDesign.Layout.readableContentMaxWidth)
                     }
                     if !historyEntries.isEmpty {
-                        SectionHeader(title: "历史观看",
-                                      subtitle: openHistory != nil ? "全部" : nil,
-                                      action: openHistory)
+                        historyHeader
+                            .mmReadableContentWidth(regularMaxWidth: MMDesign.Layout.readableContentMaxWidth)
                             .padding(.top, 30)
                             .padding(.bottom, 14)
                         continueRow(entries: historyEntries)
+                            .mmReadableContentWidth(regularMaxWidth: MMDesign.Layout.readableContentMaxWidth)
                     }
                     if store.currentSource == nil {
                         // 无源空状态对齐安卓：文案 + 导入入口 + 推荐榜单
                         VStack(alignment: .leading, spacing: 0) {
                             Text("尚未导入片源配置，可先导入订阅源或查看推荐榜单")
-                                .font(.system(size: 14))
+                                .font(.subheadline)
                                 .foregroundColor(MMDesign.textSecondary)
                                 .padding(.horizontal, MMDesign.Space.page)
                                 .padding(.top, 28)
@@ -325,29 +328,35 @@ struct HomeView: View {
                             }
                             Button { showImport = true } label: {
                                 Text("导入订阅源")
-                                    .font(.system(size: 15, weight: .semibold))
+                                    .font(.subheadline.weight(.semibold))
                                     .foregroundColor(MMDesign.onInk)
-                                    .frame(height: 46)
+                                    .multilineTextAlignment(.center)
                                     .padding(.horizontal, 28)
-                                    .background(MMDesign.ink)
-                                    .clipShape(Capsule())
+                                    .padding(.vertical, 10)
+                                    .frame(minHeight: 54)
+                                    .background(MMDesign.ink, in: Capsule())
+                                    .contentShape(Capsule())
                             }
                             .buttonStyle(MMPressStyle(scale: 0.98))
                             .padding(.horizontal, MMDesign.Space.page)
                             .padding(.top, 16)
                         }
                         .mmAnimation(MMDesign.Motion.spring, value: clipboardURL)
+                        .mmReadableContentWidth(regularMaxWidth: MMDesign.Layout.readableContentMaxWidth)
                         HomeRecommendationsView { showImport = true }
+                            .mmReadableContentWidth(regularMaxWidth: MMDesign.Layout.readableContentMaxWidth)
                     } else {
                         // 首页不再展示媒体库区块（用户要求去掉）；
                         // 网盘/媒体库账号入口保留在「我的-网盘与媒体库」，账号数据不动。
                         feedHeader
+                            .mmReadableContentWidth(regularMaxWidth: MMDesign.Layout.readableContentMaxWidth)
                             .padding(.top, 30)
                             .padding(.bottom, 14)
                         categoryBar
+                            .mmReadableContentWidth(regularMaxWidth: MMDesign.Layout.readableContentMaxWidth)
                         Group {
                             if (isLoading || !hasLoaded) && activeItems.isEmpty {
-                                MMSkeletonGrid().padding(.top, 18)
+                                MMSkeletonGrid().mmReadableContentWidth(regularMaxWidth: MMDesign.Layout.readableContentMaxWidth).padding(.top, 18)
                             } else if activeItems.isEmpty, let loadFailure {
                                 EmptyStateView(title: "加载失败",
                                                message: loadFailure,
@@ -365,6 +374,7 @@ struct HomeView: View {
                                 MediaGrid(items: activeItems) { item in
                                     DetailView(item: item, source: source)
                                 }
+                                .mmReadableContentWidth(regularMaxWidth: MMDesign.Layout.readableContentMaxWidth)
                                 .padding(.top, 18)
                                 loadMoreFooter
                             }
@@ -373,7 +383,7 @@ struct HomeView: View {
                         .mmAnimation(MMDesign.Motion.fade, value: selectedCategoryId)
                     }
                 }
-                .padding(.bottom, 110)
+                .padding(.bottom, MMDesign.Layout.pageBottomInset)
             }
             .refreshable { await reload(force: true) }
             // Hero 沉浸到屏幕顶端：忽略顶部安全区，海报从状态栏
@@ -457,15 +467,17 @@ struct HomeView: View {
     }
 
     private var greetingHeader: some View {
-        HStack(alignment: .bottom) {
+        HStack(alignment: .top) {
             VStack(alignment: .leading, spacing: 4) {
                 Text(greetingText)
-                    .font(.system(size: 13, weight: .medium))
+                    .font(.footnote.weight(.medium))
                     .foregroundColor(MMDesign.textTertiary)
                 Text(greetingTitle)
-                    .font(MMDesign.Typography.greeting)
+                    .font(.title.weight(.bold))
                     .tracking(-0.8)
                     .foregroundColor(MMDesign.textPrimary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityAddTraits(.isHeader)
                 if store.currentSource != nil {
                     sourceSwitcherPill(dark: false)
                         .padding(.top, 10)
@@ -474,16 +486,50 @@ struct HomeView: View {
             Spacer()
             NavigationLink { SourceListView() } label: {
                 Image(systemName: "antenna.radiowaves.left.and.right")
-                    .font(.system(size: 17, weight: .medium))
+                    .font(.headline.weight(.medium))
                     .foregroundColor(MMDesign.textPrimary)
-                    .frame(width: 42, height: 42)
-                    .mmGlass(radius: 21)
+                    .frame(width: 44, height: 44)
+                    .mmGlass(radius: 22)
+                    .contentShape(Circle())
             }
             .buttonStyle(MMPressStyle(scale: 0.92))
             .accessibilityLabel("源管理")
+            .accessibilityHint("打开订阅和内容源管理")
         }
         .padding(.horizontal, MMDesign.Space.page)
-        .padding(.top, 26)
+        // 与其它根 Tab 的 52pt 页眉对齐标题基线；无 Hero 时不额外下沉。
+        .padding(.top, 4)
+        .frame(minHeight: 52, alignment: .top)
+        .mmReadableContentWidth(regularMaxWidth: MMDesign.Layout.readableContentMaxWidth)
+    }
+
+    private var historyHeader: some View {
+        HStack(alignment: .center, spacing: 12) {
+            Text("历史观看")
+                .font(.title3.weight(.bold))
+                .tracking(-0.5)
+                .foregroundColor(MMDesign.textPrimary)
+                .accessibilityAddTraits(.isHeader)
+            Spacer(minLength: 0)
+            if let openHistory {
+                Button(action: openHistory) {
+                    HStack(spacing: 3) {
+                        Text("全部")
+                        Image(systemName: "chevron.right")
+                            .font(.caption2.weight(.semibold))
+                            .accessibilityHidden(true)
+                    }
+                    .font(.footnote.weight(.medium))
+                    .foregroundColor(MMDesign.textSecondary)
+                    .padding(.horizontal, 8)
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(MMPressStyle(scale: 0.96))
+                .accessibilityLabel("查看全部历史观看")
+            }
+        }
+        .padding(.horizontal, MMDesign.Space.page)
     }
 
     // MARK: - AI 挑片入口（配置了 Key 才出现）
@@ -492,27 +538,34 @@ struct HomeView: View {
         Button { showAIRecommend = true } label: {
             HStack(spacing: 12) {
                 Image(systemName: "sparkles")
-                    .font(.system(size: 17, weight: .medium))
+                    .font(.headline.weight(.medium))
                     .foregroundColor(MMDesign.textPrimary)
-                    .frame(width: 42, height: 42)
-                    .mmGlass(radius: 21)
+                    .frame(width: 44, height: 44)
+                    .mmGlass(radius: 22)
+                    .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("AI 挑片")
-                        .font(.system(size: 15.5, weight: .semibold))
+                        .font(.callout.weight(.semibold))
                         .foregroundColor(MMDesign.textPrimary)
                     Text("说说想看什么，我结合你的口味挑")
-                        .font(.system(size: 12.5))
-                        .foregroundColor(MMDesign.textTertiary)
+                        .font(.caption)
+                        .foregroundColor(MMDesign.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer()
                 Image(systemName: "chevron.right")
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.footnote.weight(.semibold))
                     .foregroundColor(MMDesign.textTertiary)
+                    .accessibilityHidden(true)
             }
             .padding(14)
+            .frame(minHeight: 44)
             .mmGlass(radius: MMDesign.Radius.card)
+            .contentShape(RoundedRectangle(cornerRadius: MMDesign.Radius.card, style: .continuous))
         }
         .buttonStyle(MMPressStyle(scale: 0.98))
+        .accessibilityLabel("AI 挑片")
+        .accessibilityHint("说说想看什么，结合你的口味推荐")
         .padding(.horizontal, MMDesign.Space.page)
         .padding(.top, 14)
     }
@@ -537,10 +590,23 @@ struct HomeView: View {
                         continueCard(entry.record)
                     }
                     .buttonStyle(MMPressStyle(scale: 0.98))
+                    .accessibilityLabel(continueAccessibilityLabel(entry.record))
+                    .accessibilityHint("打开详情并继续观看")
                 }
             }
             .padding(.horizontal, MMDesign.Space.page)
         }
+    }
+
+    private func continueAccessibilityLabel(_ record: HistoryRecord) -> String {
+        var parts = [record.item.title, record.sourceName, record.episodeTitle]
+        if record.durationSeconds > 0 {
+            let percent = Int(min(max(record.positionSeconds / record.durationSeconds, 0), 1) * 100)
+            parts.append("已看 \(percent)%")
+            let remaining = max(record.durationSeconds - record.positionSeconds, 0)
+            if remaining > 60 { parts.append("还剩 \(Int(remaining / 60)) 分钟") }
+        }
+        return parts.filter { !$0.isEmpty }.joined(separator: "，")
     }
 
     private func continueCard(_ record: HistoryRecord) -> some View {
@@ -550,35 +616,39 @@ struct HomeView: View {
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 14) {
                 PosterView(urlString: record.item.posterURL, fillFrame: true)
-                    .frame(width: 118, height: 72)
+                    .frame(width: horizontalSizeClass == .regular ? 140 : 118,
+                           height: horizontalSizeClass == .regular ? 86 : 72)
+                    .accessibilityHidden(true)
                     .clipShape(RoundedRectangle(cornerRadius: MMDesign.Radius.thumb))
                 VStack(alignment: .leading, spacing: 4) {
                     Text(record.item.title)
-                        .font(.system(size: 16.5, weight: .semibold))
+                        .font(.headline.weight(.semibold))
                         .tracking(-0.25)
                         .foregroundColor(MMDesign.textPrimary)
-                        .lineLimit(1)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
                     HStack(spacing: 6) {
                         Text(record.sourceName)
-                            .font(.system(size: 11, weight: .bold))
+                            .font(.caption2.weight(.bold))
                             .foregroundColor(MMDesign.onInk)
-                            .padding(.horizontal, 7).frame(height: 20)
+                            .padding(.horizontal, 7).padding(.vertical, 3)
                             .background(MMDesign.ink, in: Capsule())
                             .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                         Text(record.episodeTitle)
-                            .font(.system(size: 13))
-                            .foregroundColor(MMDesign.textTertiary)
-                            .lineLimit(1)
+                            .font(.footnote)
+                            .foregroundColor(MMDesign.textSecondary)
+                            .lineLimit(2)
                         if progress > 0 {
                             Text("\(Int(progress * 100))%")
-                                .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                                .font(.caption.weight(.semibold).monospacedDigit())
                                 .foregroundColor(MMDesign.textSecondary)
                         }
                     }
                     if remaining > 60 {
                         Text("还剩 \(Int(remaining / 60)) 分钟")
-                            .font(.system(size: 13))
-                            .foregroundColor(MMDesign.textTertiary)
+                            .font(.footnote)
+                            .foregroundColor(MMDesign.textSecondary)
                     }
                 }
                 Spacer(minLength: 0)
@@ -592,9 +662,10 @@ struct HomeView: View {
             }
             .frame(height: 4)
             .padding(.top, 14)
+            .accessibilityHidden(true)
         }
         .padding(14)
-        .frame(width: 312)
+        .frame(width: min(continueCardWidth, horizontalSizeClass == .regular ? 420 : 380))
         .mmCard()
     }
 
@@ -617,24 +688,28 @@ struct HomeView: View {
         Button { showSourceSwitcher = true } label: {
             HStack(spacing: 6) {
                 Image(systemName: "antenna.radiowaves.left.and.right")
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(.caption.weight(.semibold))
+                    .accessibilityHidden(true)
                 Text(Self.shortSourceName(store.currentSource?.name))
-                    .font(.system(size: 13.5, weight: .semibold))
+                    .font(.footnote.weight(.semibold))
                     .lineLimit(1)
                 Image(systemName: "chevron.up.chevron.down")
-                    .font(.system(size: 10, weight: .bold))
+                    .font(.caption2.weight(.bold))
                     .opacity(0.65)
+                    .accessibilityHidden(true)
             }
             .foregroundColor(dark ? .white : MMDesign.textPrimary)
             .padding(.horizontal, 13)
-            .frame(height: 36)
-            .mmGlass(radius: 18, dark: dark)
+            .padding(.vertical, 6)
+            .frame(minHeight: 44)
+            .mmGlass(radius: 22, dark: dark)
             .contentShape(Capsule())
         }
         .buttonStyle(MMPressStyle(scale: 0.96))
         // overlay 会提议整屏宽，fixedSize 让胶囊贴合内容不被撑宽。
         .fixedSize(horizontal: true, vertical: false)
         .accessibilityLabel("切换源，当前 \(store.currentSource?.name ?? "未选源")")
+        .accessibilityHint("打开源列表选择当前内容源")
     }
 
     /// 源名截断（胶囊宽度可控，长名不溢出屏幕）。
@@ -646,15 +721,27 @@ struct HomeView: View {
     /// 「为你挑的」标题行：切换源胶囊放这里（与下方分类/海报墙同属内容区，
     /// 不压 Hero 海报、不抢标题视觉，语义上正好控制下面这批内容来自哪个源）。
     private var feedHeader: some View {
-        HStack(alignment: .center, spacing: 10) {
-            Text("为你挑的")
-                .font(MMDesign.Typography.sectionTitle)
-                .tracking(-0.5)
-                .foregroundColor(MMDesign.textPrimary)
-            Spacer(minLength: 0)
-            sourceSwitcherPill(dark: false)
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .center, spacing: 10) {
+                feedTitle
+                Spacer(minLength: 0)
+                sourceSwitcherPill(dark: false)
+            }
+            VStack(alignment: .leading, spacing: 10) {
+                feedTitle
+                sourceSwitcherPill(dark: false)
+            }
         }
         .padding(.horizontal, MMDesign.Space.page)
+    }
+
+    private var feedTitle: some View {
+        Text("为你挑的")
+            .font(.title3.weight(.bold))
+            .tracking(-0.5)
+            .foregroundColor(MMDesign.textPrimary)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityAddTraits(.isHeader)
     }
 
     /// 上拉加载更多哨兵：分类模式翻该分类；推荐模式用首个分类续页
@@ -685,31 +772,35 @@ struct HomeView: View {
     private var clipboardBanner: some View {
         HStack(spacing: 12) {
             Image(systemName: "doc.on.clipboard")
-                .font(.system(size: 16, weight: .medium))
+                .font(.callout.weight(.medium))
+                .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
                 Text("检测到剪贴板链接")
-                    .font(.system(size: 14, weight: .semibold))
+                    .font(.subheadline.weight(.semibold))
                 Text(clipboardURL ?? "")
-                    .font(.system(size: 12.5))
-                    .foregroundColor(MMDesign.textTertiary)
-                    .lineLimit(1)
+                    .font(.caption)
+                    .foregroundColor(MMDesign.textSecondary)
+                    .lineLimit(2)
+                    .truncationMode(.middle)
             }
             Spacer()
             Button {
                 Task { await importClipboard() }
             } label: {
                 if isImportingClipboard {
-                    ProgressView().frame(width: 64, height: 34)
+                    ProgressView().frame(minWidth: 76, minHeight: 44)
                 } else {
                     Text("一键导入")
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(.footnote.weight(.semibold))
                         .foregroundColor(MMDesign.onInk)
-                        .frame(width: 76, height: 34)
-                        .background(MMDesign.ink)
-                        .clipShape(Capsule())
+                        .padding(.horizontal, 14)
+                        .frame(minWidth: 76, minHeight: 44)
+                        .background(MMDesign.ink, in: Capsule())
+                        .contentShape(Capsule())
                 }
             }
             .disabled(isImportingClipboard)
+            .accessibilityLabel(isImportingClipboard ? "正在导入剪贴板链接" : "一键导入剪贴板链接")
         }
         .foregroundColor(MMDesign.textPrimary)
         .padding(16)
@@ -1162,10 +1253,21 @@ private struct HeroCarouselView: View {
         var until: Date? = nil
     }
 
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @ScaledMetric(relativeTo: .largeTitle) private var heroHeight: CGFloat = 540
+    @ScaledMetric(relativeTo: .largeTitle) private var heroTitleSize: CGFloat = 38
     @State private var heroIndex = 0
     @State private var heroPauseBox = PauseDeadlineBox()
     @State private var heroVisible = false
     @State private var heroAutoAdvancing = false
+
+    private func heroAccessibilityLabel(_ item: MediaItem) -> String {
+        var parts = [item.title]
+        parts += [item.year, item.area, item.typeName].compactMap { $0 }.filter { !$0.isEmpty }
+        if let remarks = item.remarks, !remarks.isEmpty { parts.append(remarks) }
+        if let description = item.description, !description.isEmpty { parts.append(description) }
+        return parts.joined(separator: "，")
+    }
 
     var body: some View {
         ZStack(alignment: .bottom) {
@@ -1179,7 +1281,7 @@ private struct HeroCarouselView: View {
                         ZStack(alignment: .bottomLeading) {
                             PosterView(urlString: item.posterURL, fillFrame: true, cornerRadius: 0)
                                 .frame(maxWidth: .infinity)
-                                .frame(height: 540)
+                                .frame(height: min(heroHeight, 680))
                                 .clipped()
                             LinearGradient(stops: [
                                 .init(color: .black.opacity(0.35), location: 0),
@@ -1188,44 +1290,51 @@ private struct HeroCarouselView: View {
                                 .init(color: .black.opacity(0.88), location: 0.9),
                                 .init(color: MMDesign.bgCanvas, location: 1),
                             ], startPoint: .top, endPoint: .bottom)
-                                .frame(height: 540)
+                                .frame(height: min(heroHeight, 680))
                             VStack(alignment: .leading, spacing: 0) {
                                 HeroRatingBadge(item: item)
                                 Text(item.title)
-                                    .font(.system(size: 38, weight: .bold)).tracking(-0.7)
-                                    .foregroundColor(.white).lineLimit(2)
+                                    .font(.system(size: min(heroTitleSize, 54), weight: .bold)).tracking(-0.7)
+                                    .foregroundColor(.white).lineLimit(3)
+                                    .fixedSize(horizontal: false, vertical: true)
                                     .shadow(color: .black.opacity(0.75), radius: 10, y: 2)
                                     .padding(.top, 10)
                                 let meta = [item.year, item.area, item.typeName]
                                     .compactMap { $0 }.filter { !$0.isEmpty }
                                 if !meta.isEmpty {
                                     Text(meta.joined(separator: " · "))
-                                        .font(.system(size: 13.5, weight: .medium))
+                                        .font(.footnote.weight(.medium))
+                                        .fixedSize(horizontal: false, vertical: true)
                                         .foregroundColor(.white.opacity(0.92))
                                         .shadow(color: .black.opacity(0.7), radius: 6, y: 1)
                                         .padding(.top, 7)
                                 }
                                 if let description = item.description, !description.isEmpty {
                                     Text(description)
-                                        .font(.system(size: 13.5)).lineSpacing(4)
+                                        .font(.footnote).lineSpacing(4)
                                         .foregroundColor(.white.opacity(0.88))
                                         .shadow(color: .black.opacity(0.7), radius: 6, y: 1)
-                                        .lineLimit(2).padding(.top, 8)
+                                        .lineLimit(3).padding(.top, 8)
+                                        .fixedSize(horizontal: false, vertical: true)
                                 }
                             }
                             .padding(.horizontal, MMDesign.Space.page)
                             .padding(.bottom, 44)
+                            .frame(maxWidth: horizontalSizeClass == .regular ? 760 : .infinity,
+                                   alignment: .leading)
                             .frame(maxWidth: .infinity, alignment: .leading)
                         }
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("精选推荐，第 \(index + 1) 项，共 \(items.count) 项，\(heroAccessibilityLabel(item))")
+                    .accessibilityHint("打开详情")
                     .tag(index)
                     .ignoresSafeArea(edges: .top)
                 }
             }
             .tabViewStyle(.page(indexDisplayMode: .never))
             .ignoresSafeArea(edges: .top)
-            .frame(height: 540)
+            .frame(height: min(heroHeight, 680))
             HStack(spacing: 6) {
                 ForEach(items.indices, id: \.self) { index in
                     Capsule()
@@ -1236,8 +1345,12 @@ private struct HeroCarouselView: View {
             .padding(.horizontal, 10).padding(.vertical, 6)
             .background(.black.opacity(0.28), in: Capsule())
             .padding(.bottom, 14)
+            .accessibilityHidden(true)
             .mmAnimation(MMDesign.Motion.spring, value: heroIndex)
         }
+        // Hero 是固定高度沉浸区：文字上限 AX2，避免 AX5 时标题/简介
+        // 占满海报并与页码、后续分区互相遮挡；VoiceOver 标签不受影响。
+        .dynamicTypeSize(...DynamicTypeSize.accessibility2)
         .onChange(of: heroIndex) { _ in
             if !heroAutoAdvancing {
                 heroPauseBox.until = Date().addingTimeInterval(8)
@@ -1288,30 +1401,31 @@ private struct HeroRatingBadge: View {
         ZStack(alignment: .leading) {
             if let score = displayedDouban {
                 HStack(spacing: 5) {
-                    Text("豆瓣").font(.system(size: 11.5, weight: .bold))
+                    Text("豆瓣").font(.caption.weight(.bold))
                     Text(String(format: "%.1f", score))
-                        .font(.system(size: 13, weight: .heavy)).monospacedDigit()
+                        .font(.footnote.weight(.heavy)).monospacedDigit()
                 }
                 .foregroundColor(.white)
-                .padding(.horizontal, 10).frame(height: 25)
+                .padding(.horizontal, 10).padding(.vertical, 4).frame(minHeight: 25)
                 .background(Color(red: 0.0, green: 0.62, blue: 0.28).opacity(0.92),
                             in: Capsule())
             } else if let score = parsedRemarksScore {
                 HStack(spacing: 4) {
-                    Image(systemName: "star.fill").font(.system(size: 11))
+                    Image(systemName: "star.fill").font(.caption2)
                     Text(String(format: "%.1f", score))
-                        .font(.system(size: 12.5, weight: .bold)).monospacedDigit()
+                        .font(.caption.weight(.bold)).monospacedDigit()
                 }
                 .foregroundColor(.white)
-                .padding(.horizontal, 9).frame(height: 24)
+                .padding(.horizontal, 9).padding(.vertical, 4).frame(minHeight: 24)
                 .background(.white.opacity(0.18), in: Capsule())
             } else if let remarks = item.remarks, !remarks.isEmpty {
                 Text(remarks)
-                    .font(.system(size: 12, weight: .bold)).foregroundColor(.white)
-                    .padding(.horizontal, 9).frame(height: 24)
+                    .font(.caption.weight(.bold)).foregroundColor(.white)
+                    .padding(.horizontal, 9).padding(.vertical, 4).frame(minHeight: 24)
                     .background(.white.opacity(0.18), in: Capsule())
             }
         }
+        .accessibilityHidden(true)
         .mmAnimation(MMDesign.Motion.fade, value: displayedDouban)
         .task(id: cacheKey) {
             if let hit = DoubanRatingService.cachedRatingSync(forKey: cacheKey) {
@@ -1374,7 +1488,9 @@ struct SourceSwitcherSheet: View {
                     }
                 }
                 .padding(.horizontal, MMDesign.Space.page)
-                .padding(.vertical, 14)
+                .padding(.top, 14)
+                .padding(.bottom, MMDesign.Layout.sheetBottomInset)
+                .mmReadableContentWidth(regularMaxWidth: MMDesign.Layout.formContentMaxWidth)
             }
             .mmPageBackground()
             .navigationTitle("切换源")
@@ -1398,35 +1514,40 @@ struct SourceSwitcherSheet: View {
         } label: {
             HStack(spacing: 12) {
                 Image(systemName: isCurrent ? "checkmark.circle.fill" : "circle")
-                    .font(.system(size: 19, weight: .medium))
+                    .font(.title3.weight(.medium))
                     .foregroundColor(isCurrent ? MMDesign.textPrimary : MMDesign.textTertiary)
+                    .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(source.name)
-                        .font(.system(size: 15.5, weight: isCurrent ? .semibold : .medium))
+                        .font(.subheadline.weight(isCurrent ? .semibold : .medium))
                         .foregroundColor(selectable ? MMDesign.textPrimary : MMDesign.textTertiary)
-                        .lineLimit(1)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
                     Text(source.kind.displayName
                          + (!source.enabled ? " · 已停用" : (source.isEngineReady ? "" : " · 引擎待接入")))
-                        .font(.system(size: 12))
-                        .foregroundColor(MMDesign.textTertiary)
-                        .lineLimit(1)
+                        .font(.caption)
+                        .foregroundColor(MMDesign.textSecondary)
+                        .lineLimit(2)
                 }
                 Spacer(minLength: 0)
                 if isCurrent {
                     Text("当前")
-                        .font(.system(size: 11.5, weight: .bold))
+                        .font(.caption.weight(.bold))
                         .foregroundColor(MMDesign.onInk)
-                        .padding(.horizontal, 8).frame(height: 21)
+                        .padding(.horizontal, 8).padding(.vertical, 3).frame(minHeight: 21)
                         .background(MMDesign.ink, in: Capsule())
                 }
             }
             .padding(.horizontal, 16)
-            .frame(height: 56)
+            .padding(.vertical, 8)
+            .frame(minHeight: 56)
             .opacity(selectable ? 1 : 0.55)
             .mmCard(radius: 18)
             .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         }
         .buttonStyle(MMPressStyle(scale: 0.98))
-        .accessibilityLabel("\(source.name)\(isCurrent ? "，当前源" : "")")
+        .accessibilityLabel("\(source.name)\(isCurrent ? "，当前源" : "")\(selectable ? "" : "，不可用")")
+        .accessibilityHint(selectable ? "切换为当前内容源" : "该源已停用或引擎待接入")
+        .accessibilityAddTraits(isCurrent ? [.isSelected] : [])
     }
 }

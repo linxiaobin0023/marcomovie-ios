@@ -65,7 +65,10 @@ struct PlayerControlsOverlay: View {
     /// mpv 硬解偏好状态（用于未出帧前在面板中展示预期状态）。
     var mpvHardwareDecodeEnabled: Bool = true
     var onToggleMPVHardwareDecode: (() -> Void)? = nil
+    /// 更多面板开关同步给外层，避免错误卡/toast 盖住面板选项。
+    var onMorePanelChange: ((Bool) -> Void)? = nil
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var controlsVisible = true
     @State private var locked = false
     @State private var hudText: String?
@@ -119,16 +122,18 @@ struct PlayerControlsOverlay: View {
                     VStack(spacing: 8) {
                         if let hudIcon {
                             Image(systemName: hudIcon)
-                                .font(.system(size: 30, weight: .light))
+                                .font(.system(.title, weight: .light))
                         }
                         Text(hudText)
-                            .font(.system(size: 15, weight: .semibold).monospacedDigit())
+                            .font(.system(.subheadline, weight: .semibold).monospacedDigit())
                     }
                     .foregroundColor(.white)
                     .padding(.horizontal, 22)
                     .padding(.vertical, 16)
                     .mmPlayerGlass(radius: 20)
                     .allowsHitTesting(false)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(hudText)
                 }
 
                 if suppressChrome {
@@ -149,12 +154,16 @@ struct PlayerControlsOverlay: View {
                         .transition(.opacity)
                     // 仅打开时挂载播放设置面板，避免关闭态常驻屏外参与每次 diff 与玻璃渲染。
                     if showMorePanel {
-                        morePanel(isLandscape: geo.size.width > geo.size.height)
-                            .transition(.mmDrawer)
+                        morePanel(isLandscape: geo.size.width > geo.size.height,
+                                  availableWidth: geo.size.width)
+                            .transition(reduceMotion ? .opacity : .mmDrawer)
                     }
                 }
             }
         }
+        // 控制层字号上限 AX1，避免遮挡画面；44pt 热区与 VoiceOver
+        // 标签/提示完整保留，抽屉与设置 sheet 可使用更大字号。
+        .dynamicTypeSize(...DynamicTypeSize.accessibility1)
         .mmAnimation(MMDesign.Motion.drawer, value: showMorePanel)
         .mmAnimation(MMDesign.Motion.spring, value: controlsVisible)
         .mmAnimation(MMDesign.Motion.spring, value: locked)
@@ -167,6 +176,7 @@ struct PlayerControlsOverlay: View {
             }
         }
         // 切集/出错时旧目标作废，避免新集进度被钉在旧目标上
+        .onChange(of: showMorePanel) { onMorePanelChange?($0) }
         .onChange(of: title) { _ in clearPendingSeek() }
         .onChange(of: hasError) { _ in clearPendingSeek() }
         .onChange(of: isLongPressHolding) { holding in
@@ -197,15 +207,17 @@ struct PlayerControlsOverlay: View {
             HStack(spacing: 12) {
                 Button(action: onClose) {
                     Image(systemName: "chevron.left")
-                        .font(.system(size: 17, weight: .semibold))
+                        .font(.system(.headline, weight: .semibold))
                         .foregroundColor(.white)
-                        .frame(width: 38, height: 38)
-                        .mmPlayerGlass(radius: 19)
+                        .frame(width: 44, height: 44)
+                        .mmPlayerGlass(radius: 22)
+                        .contentShape(Circle())
                 }
                 .accessibilityLabel("返回")
+                .accessibilityHint("退出全屏播放")
 
                 Text(title)
-                    .font(.system(size: 16, weight: .semibold))
+                    .font(.system(.callout, weight: .semibold))
                     .foregroundColor(.white)
                     .lineLimit(1)
                     .truncationMode(.tail)
@@ -217,49 +229,50 @@ struct PlayerControlsOverlay: View {
                 if let resLabel = streamInfo.resolutionLabel {
                     HStack(spacing: 5) {
                         Text(resLabel)
-                            .font(.system(size: 11, weight: .heavy))
+                            .font(.system(.caption2, weight: .heavy))
                             .foregroundColor(.black)
-                            .padding(.horizontal, 7).frame(height: 22)
-                            .background(
-                                streamInfo.isReal4KOrAbove
-                                    ? Color(red: 0.94, green: 0.76, blue: 0.30)
-                                    : (streamInfo.resolutionTier >= 2 ? Color.white : Color.white.opacity(0.82)),
-                                in: Capsule()
-                            )
+                            .padding(.horizontal, 7).frame(minHeight: 24)
+                            .background(streamInfo.resolutionTier >= 2
+                                        ? Color.white : Color.white.opacity(0.82),
+                                        in: Capsule())
                         if let drBadge = streamInfo.dynamicRangeBadge(lineHint: lineName) {
                             Text(drBadge)
-                                .font(.system(size: 10.5, weight: .heavy))
-                                .foregroundColor(Color(red: 1.0, green: 0.84, blue: 0.42))
-                                .padding(.horizontal, 7).frame(height: 22)
-                                .background(Color(red: 0.95, green: 0.70, blue: 0.20).opacity(0.24), in: Capsule())
+                                .font(.system(.caption2, weight: .heavy))
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 7).frame(minHeight: 24)
+                                .background(Color.white.opacity(0.22), in: Capsule())
                         }
                         if isLandscape, streamInfo.isHighFrameRate, let fpsLabel = streamInfo.fpsLabel {
                             Text(fpsLabel)
-                                .font(.system(size: 10.5, weight: .bold))
+                                .font(.system(.caption2, weight: .bold))
                                 .foregroundColor(.white.opacity(0.92))
-                                .padding(.horizontal, 7).frame(height: 22)
-                                .mmPlayerGlass(radius: 11)
+                                .padding(.horizontal, 7).frame(minHeight: 24)
+                                .mmPlayerGlass(radius: 12)
                         }
                     }
                 }
                 if isLandscape {
                     Text(decodeModeLabel.isEmpty ? engineName : "\(engineName) · \(decodeModeLabel)")
-                        .font(.system(size: 11, weight: .bold)).foregroundColor(.white.opacity(0.9))
-                        .padding(.horizontal, 8).frame(height: 24)
-                        .mmPlayerGlass(radius: 12)
+                        .font(.system(.caption2, weight: .bold)).foregroundColor(.white.opacity(0.9))
+                        .padding(.horizontal, 8).frame(minHeight: 26)
+                        .mmPlayerGlass(radius: 13)
                 }
                 if supportsAirPlay {
                     PlayerAirPlayPicker()
-                        .frame(width: 38, height: 38)
-                        .mmPlayerGlass(radius: 19)
+                        .frame(width: 44, height: 44)
+                        .mmPlayerGlass(radius: 22)
+                        .accessibilityLabel("AirPlay")
+                        .accessibilityHint("选择投放设备")
                 } else {
                     Image(systemName: "airplayvideo")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundColor(.white.opacity(0.35))
-                        .frame(width: 38, height: 38)
-                        .mmPlayerGlass(radius: 19)
+                        .font(.system(.callout, weight: .semibold))
+                        .foregroundColor(.white.opacity(0.52))
+                        .frame(width: 44, height: 44)
+                        .mmPlayerGlass(radius: 22)
                         .allowsHitTesting(false)
-                        .accessibilityLabel("AirPlay（\(engineName) 不支持，切换 AVPlayer 后可用）")
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel("AirPlay 不可用")
+                        .accessibilityHint("\(engineName) 不支持，切换 AVPlayer 后可用")
                 }
 
                 moreMenu
@@ -279,7 +292,7 @@ struct PlayerControlsOverlay: View {
             if !wantsToPlay && !hasError {
                 Button(action: { onTogglePlay(); poke() }) {
                     Image(systemName: "play.fill")
-                        .font(.system(size: 26))
+                        .font(.system(.title2))
                         .foregroundColor(.white)
                         .frame(width: 64, height: 64)
                         .mmPlayerGlass(radius: 32)
@@ -308,57 +321,63 @@ struct PlayerControlsOverlay: View {
                         releasePendingSeekIfLanded()
                     }
                 )
-                HStack(spacing: isLandscape ? 8 : 2) {
+                HStack(spacing: isLandscape ? 6 : 2) {
                     Button(action: { onTogglePlay(); poke() }) {
                         Image(systemName: wantsToPlay ? "pause.fill" : "play.fill")
-                            .font(.system(size: 18)).foregroundColor(.black)
+                            .font(.system(.headline)).foregroundColor(.black)
                             .frame(width: 44, height: 44)
                             .background(.white).clipShape(Circle())
                     }
                     .accessibilityLabel(wantsToPlay ? "暂停" : "播放")
-                    if hasNext { panelButton("forward.end.fill", "下一集") { onNext?(); poke() } }
+                    .accessibilityHint(wantsToPlay ? "暂停播放" : "继续播放")
+                    if hasNext { panelButton("forward.end.fill", "下一集", hint: "播放下一集") { onNext?(); poke() } }
                     if isLandscape {
                         if onToggleDanmaku != nil {
                             panelButton(danmakuOn ? "text.bubble.fill" : "text.bubble", "弹幕",
-                                        dimmed: !danmakuOn) { onToggleDanmaku?(); poke() }
+                                        dimmed: !danmakuOn,
+                                        hint: danmakuOn ? "关闭弹幕" : "开启弹幕",
+                                        isSelected: danmakuOn) { onToggleDanmaku?(); poke() }
                         }
                         if onOpenTracks != nil {
-                            panelButton("captions.bubble", "字幕") { onOpenTracks?(); poke() }
+                            panelButton("captions.bubble", "字幕", hint: "打开音轨与字幕轨") { onOpenTracks?(); poke() }
                         }
                     }
                     // 竖屏精简：锁定/设置收进右上角面板，避免底栏溢出屏幕。
-                    if isLandscape { panelButton(locked ? "lock.fill" : "lock.open.fill", "锁定") {
+                    if isLandscape { panelButton(locked ? "lock.fill" : "lock.open.fill", "锁定", hint: "锁定后只保留解锁按钮", isSelected: locked) {
                         locked.toggle()
                         if !locked { poke() }
                         showHUD(icon: locked ? "lock.fill" : "lock.open.fill",
                                 text: locked ? "已锁定" : "已解锁")
                     } }
-                    Spacer(minLength: 4)
+                    Spacer(minLength: isLandscape ? 12 : 4)
                     // 右侧极简簇：选集 / 倍速 / 设置（视频同款）
-                    if onOpenEpisodes != nil { panelButton("list.bullet", "选集") { onOpenEpisodes?(); poke() } }
+                    if onOpenEpisodes != nil { panelButton("list.bullet", "选集", hint: "打开右侧选集与线路抽屉") { onOpenEpisodes?(); poke() } }
                     Button { cycleRate(); poke() } label: {
                         VStack(spacing: 3) {
-                            Text(rateLabel(rate)).font(.system(size: 14, weight: .bold).monospacedDigit())
-                            Text("倍速").font(.system(size: 10.5, weight: .medium))
+                            Text(rateLabel(rate)).font(.system(.subheadline, weight: .bold).monospacedDigit())
+                            Text("倍速").font(.system(.caption2, weight: .medium))
                         }
                         .foregroundColor(.white)
-                        .frame(width: 47, height: 44).contentShape(Rectangle())
+                        .frame(minWidth: 47, maxWidth: 56, minHeight: 44).contentShape(Rectangle())
                     }
-                    .accessibilityLabel("倍速 \(rateLabel(rate))，点按切换")
+                    .accessibilityLabel("倍速")
+                    .accessibilityValue(rateLabel(rate))
+                    .accessibilityHint("点按切换播放倍速")
                     if isLandscape {
-                        panelButton("gearshape", "设置") {
+                        panelButton("gearshape", "设置", hint: "打开播放设置") {
                             withMMAnimation(MMDesign.Motion.drawer) { showMorePanel = true }
                             hideTask?.cancel()
                         }
                     }
                     panelButton(isLandscape ? "arrow.down.right.and.arrow.up.left"
                                             : "arrow.up.left.and.arrow.down.right",
-                                isLandscape ? "竖屏" : "全屏") { toggleFullscreen() }
+                                isLandscape ? "竖屏" : "全屏",
+                                hint: isLandscape ? "切换为竖屏" : "切换为横屏全屏") { toggleFullscreen() }
                 }
                 .frame(height: 44)
             }
             .padding(.horizontal, 14).padding(.vertical, 10)
-            .frame(maxWidth: isLandscape ? 760 : .infinity)
+            .frame(maxWidth: isLandscape ? 680 : .infinity)
             .mmPlayerGlass(radius: 28)
             .padding(.horizontal, isLandscape ? 20 : 14).padding(.bottom, 12)
         }
@@ -366,16 +385,20 @@ struct PlayerControlsOverlay: View {
 
     /// 底栏等高控制钮：图标 + 10.5 标签，44pt 触控区。
     private func panelButton(_ icon: String, _ label: String, dimmed: Bool = false,
+                             hint: String? = nil, isSelected: Bool = false,
                              action: @escaping () -> Void) -> some View {
         Button(action: action) {
             VStack(spacing: 3) {
-                Image(systemName: icon).font(.system(size: 16, weight: .semibold))
-                Text(label).font(.system(size: 10.5, weight: .medium))
+                Image(systemName: icon).font(.system(.callout, weight: .semibold))
+                Text(label).font(.system(.caption2, weight: .medium))
             }
-            .foregroundColor(.white.opacity(dimmed ? 0.45 : 1))
-            .frame(width: 47, height: 44).contentShape(Rectangle())
+            .foregroundColor(.white.opacity(dimmed ? 0.62 : 1))
+            .frame(minWidth: 47, maxWidth: 56, minHeight: 44)
+            .contentShape(Rectangle())
         }
         .accessibilityLabel(label)
+        .accessibilityHint(hint ?? "")
+        .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : [.isButton])
     }
 
     /// 更多按钮：打开自绘玻璃面板（不用系统 Menu——自动隐藏会移除锚点
@@ -386,20 +409,23 @@ struct PlayerControlsOverlay: View {
             if showMorePanel { hideTask?.cancel() } else { scheduleHide() }
         } label: {
             Image(systemName: showMorePanel ? "xmark" : "ellipsis")
-                .font(.system(size: 16, weight: .semibold))
+                .font(.system(.callout, weight: .semibold))
                 .foregroundColor(.white)
-                .frame(width: 38, height: 38)
-                .mmPlayerGlass(radius: 19)
+                .frame(width: 44, height: 44)
+                .mmPlayerGlass(radius: 22)
+                .contentShape(Circle())
         }
-        .accessibilityLabel(showMorePanel ? "关闭更多" : "更多")
+        .accessibilityLabel(showMorePanel ? "关闭播放设置" : "更多播放设置")
+        .accessibilityHint(showMorePanel ? "关闭右侧播放设置面板" : "打开倍速、引擎、字幕等设置")
+        .accessibilityAddTraits(showMorePanel ? [.isButton, .isSelected] : [.isButton])
     }
 
-    private func morePanel(isLandscape: Bool) -> some View {
+    private func morePanel(isLandscape: Bool, availableWidth: CGFloat) -> some View {
         HStack {
             Spacer()
             VStack(spacing: 0) {
                 HStack {
-                    Text("播放设置").font(.system(size: 15, weight: .semibold)).foregroundColor(.white)
+                    Text("播放设置").font(.system(.subheadline, weight: .semibold)).foregroundColor(.white)
                     Spacer()
                     // 关闭只保留右上角外层 X（moreMenu），面板内不再
                     // 重复放关闭按钮；点面板外同样关闭。
@@ -416,12 +442,16 @@ struct PlayerControlsOverlay: View {
                                             UserDefaults.standard.set(option, forKey: "mm.playbackRate")
                                         } label: {
                                             Text(rateLabel(option))
-                                                .font(.system(size: 13, weight: .semibold).monospacedDigit())
+                                                .font(.system(.footnote, weight: .semibold).monospacedDigit())
                                                 .foregroundColor(rate == option ? .black : .white)
-                                                .padding(.horizontal, 13).frame(height: 32)
+                                                .padding(.horizontal, 13).frame(minHeight: 44)
+                                                .contentShape(Capsule())
                                                 .background(rate == option ? Color.white : Color.white.opacity(0.14))
                                                 .clipShape(Capsule())
                                         }
+                                        .accessibilityLabel("倍速 \(rateLabel(option))")
+                                        .accessibilityAddTraits(rate == option
+                                                                ? [.isButton, .isSelected] : [.isButton])
                                     }
                                 }
                             }
@@ -449,11 +479,11 @@ struct PlayerControlsOverlay: View {
                                                     .scaleEffect(0.65)
                                             }
                                             Text(option.displayName)
-                                                .font(.system(size: 13, weight: .semibold))
+                                                .font(.system(.footnote, weight: .semibold))
                                         }
                                         .foregroundColor(isSelected ? .black : .white)
                                         .frame(maxWidth: .infinity)
-                                        .frame(height: 34)
+                                        .frame(minHeight: 44)
                                         .background(
                                             isSelected
                                                 ? Color.white
@@ -461,7 +491,10 @@ struct PlayerControlsOverlay: View {
                                         )
                                         .clipShape(Capsule())
                                     }
-                                    .accessibilityLabel("切换播放引擎为 \(option.displayName)")
+                                    .accessibilityLabel("播放引擎 \(option.displayName)")
+                                    .accessibilityValue(isPending ? "正在切换" : (isSelected ? "当前引擎" : "未选中"))
+                                    .accessibilityHint(isSelected ? "当前正在使用" : "切换到这个引擎")
+                                    .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : [.isButton])
                                 }
                             }
                         }
@@ -469,21 +502,21 @@ struct PlayerControlsOverlay: View {
                             if let summary = streamInfo.detailSummary(lineHint: lineName) {
                                 HStack(spacing: 10) {
                                     Image(systemName: "sparkles.tv")
-                                        .font(.system(size: 15, weight: .medium))
+                                        .font(.system(.subheadline, weight: .medium))
                                         .foregroundColor(.white.opacity(0.75))
                                         .frame(width: 24)
                                     Text("视频规格")
-                                        .font(.system(size: 14))
-                                        .foregroundColor(.white.opacity(0.75))
-                                        .fixedSize()
+                                        .font(.system(.subheadline))
+                                        .foregroundColor(.white.opacity(0.82))
                                     Spacer(minLength: 6)
                                     Text(summary)
-                                        .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
-                                        .foregroundColor(.white.opacity(0.92))
-                                        .lineLimit(1)
+                                        .font(.system(.caption, weight: .semibold).monospacedDigit())
+                                        .foregroundColor(.white.opacity(0.95))
+                                        .lineLimit(2)
+                                        .multilineTextAlignment(.trailing)
                                         .truncationMode(.tail)
                                 }
-                                .frame(minHeight: 38)
+                                .frame(minHeight: 44)
                             }
                             if (engineName.lowercased() == "mpv" || engineName.lowercased() == "fsplayer"),
                                let onToggleMPVHardwareDecode {
@@ -520,11 +553,14 @@ struct PlayerControlsOverlay: View {
                                         Button(minutes == 0 ? "关" : "\(minutes)分") {
                                             onSleepTimer?(minutes)
                                         }
-                                        .font(.system(size: 13, weight: selected ? .semibold : .medium))
+                                        .font(.system(.footnote, weight: selected ? .semibold : .medium))
                                         .foregroundColor(selected ? .black : .white)
-                                        .padding(.horizontal, 12).frame(height: 32)
+                                        .padding(.horizontal, 12).frame(minHeight: 44)
+                                        .contentShape(Capsule())
                                         .background(selected ? Color.white : Color.white.opacity(0.14))
                                         .clipShape(Capsule())
+                                        .accessibilityLabel(minutes == 0 ? "关闭定时" : "\(minutes) 分钟后暂停")
+                                        .accessibilityAddTraits(selected ? [.isButton, .isSelected] : [.isButton])
                                     }
                                 }
                             }
@@ -537,7 +573,9 @@ struct PlayerControlsOverlay: View {
                     .padding(.horizontal, 16).padding(.bottom, 18)
                 }
             }
-            .frame(width: isLandscape ? 320 : 300)
+            .frame(width: isLandscape
+                   ? min(max(availableWidth * 0.36, 320), 400)
+                   : min(340, max(availableWidth - 32, 280)))
             .frame(maxHeight: isLandscape ? .infinity : 520)
             .mmPlayerGlass(radius: 26)
             // 手势隔离：面板内滑动/点按不穿透到下层手势层（防闪退/误触隐藏）。
@@ -555,8 +593,9 @@ struct PlayerControlsOverlay: View {
     private func panelSection<Content: View>(_ title: String,
                                              @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(title).font(.system(size: 12, weight: .semibold))
-                .foregroundColor(.white.opacity(0.55))
+            Text(title).font(.system(.caption, weight: .semibold))
+                .foregroundColor(.white.opacity(0.72))
+                .accessibilityAddTraits(.isHeader)
             content()
         }
     }
@@ -566,21 +605,30 @@ struct PlayerControlsOverlay: View {
                           action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 12) {
-                Image(systemName: icon).font(.system(size: 16, weight: .medium))
+                Image(systemName: icon).font(.system(.callout, weight: .medium))
                     .frame(width: 24)
-                Text(title).font(.system(size: 15))
-                Spacer()
+                Text(title)
+                    .font(.system(.subheadline))
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                Spacer(minLength: 8)
                 if let value {
-                    Text(value).font(.system(size: 13)).foregroundColor(.white.opacity(0.55))
-                        .lineLimit(1)
+                    Text(value)
+                        .font(.system(.footnote))
+                        .foregroundColor(.white.opacity(0.72))
+                        .lineLimit(2)
+                        .multilineTextAlignment(.trailing)
                 }
-                Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(.white.opacity(0.35))
+                Image(systemName: "chevron.right").font(.system(.caption2, weight: .semibold))
+                    .foregroundColor(.white.opacity(0.58))
             }
-            .foregroundColor(.white.opacity(enabled ? 1 : 0.35))
-            .frame(height: 42).contentShape(Rectangle())
+            .foregroundColor(.white.opacity(enabled ? 1 : 0.52))
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
         }
         .disabled(!enabled)
+        .accessibilityLabel(value.map { "\(title)，\($0)" } ?? title)
+        .accessibilityHint(enabled ? "打开或切换此设置" : "当前不可用")
     }
 
     private func cycleRate() {
@@ -599,12 +647,14 @@ struct PlayerControlsOverlay: View {
                     text: locked ? "已锁定" : "已解锁")
         } label: {
             Image(systemName: locked ? "lock.fill" : "lock.open.fill")
-                .font(.system(size: 15, weight: .semibold))
+                .font(.system(.subheadline, weight: .semibold))
                 .foregroundColor(.white)
                 .frame(width: 44, height: 44)
                 .mmPlayerGlass(radius: 22)
         }
         .accessibilityLabel(locked ? "解锁" : "锁定")
+        .accessibilityHint(locked ? "恢复播放器控制" : "锁定播放器控制")
+        .accessibilityAddTraits(locked ? [.isButton, .isSelected] : [.isButton])
     }
 
     private func cancelHideTimer() {
@@ -812,7 +862,7 @@ struct PlayerControlsOverlay: View {
 }
 
 /// 独立进度条叶节点：唯一订阅 PlaybackTimeline 的控制层子视图。
-/// 控制层隐藏时不挂载；显示与拖动时仅刷新这 28pt 区域，且拖动中绝不每帧调用 poke() 动画风暴。
+/// 控制层隐藏时不挂载；显示与拖动时仅刷新这 44pt 区域，且拖动中绝不每帧调用 poke() 动画风暴。
 private struct PlayerProgressRow: View {
     @ObservedObject var timeline: PlaybackTimeline
     @Binding var scrubTarget: Double?
@@ -832,7 +882,7 @@ private struct PlayerProgressRow: View {
         let shown = displayTime
         HStack(spacing: 12) {
             Text(PlayerView.formatTime(shown))
-                .font(.system(size: 12).monospacedDigit())
+                .font(.system(.caption).monospacedDigit())
                 .foregroundColor(.white).lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
             GeometryReader { geo in
@@ -853,26 +903,46 @@ private struct PlayerProgressRow: View {
                         .frame(width: scrubTarget == nil ? 17 : 20,
                                height: scrubTarget == nil ? 17 : 20)
                         .shadow(color: .black.opacity(0.4), radius: 3, y: 1)
-                        .offset(x: geo.size.width * fraction - 8.5)
+                        .offset(x: min(max(geo.size.width * fraction
+                                           - (scrubTarget == nil ? 8.5 : 10), 0),
+                                       max(geo.size.width
+                                           - (scrubTarget == nil ? 17 : 20), 0)))
                     if let target = scrubTarget {
                         VStack(spacing: 1) {
                             Text(PlayerView.formatTime(target))
-                                .font(.system(size: 14, weight: .semibold).monospacedDigit())
+                                .font(.system(.subheadline, weight: .semibold).monospacedDigit())
                             Text(scrubDeltaText(target: target, current: timeline.currentTime))
-                                .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                                .font(.system(.caption2, weight: .medium).monospacedDigit())
                                 .foregroundColor(.white.opacity(0.7))
                         }
                         .foregroundColor(.white)
                         .padding(.horizontal, 10).padding(.vertical, 6)
+                        .frame(minWidth: 96)
                         .mmPlayerGlass(radius: 12)
                         .fixedSize()
-                        .offset(x: min(max(geo.size.width * fraction - 38, 0),
-                                       max(geo.size.width - 76, 0)), y: -48)
+                        .offset(x: min(max(geo.size.width * fraction - 48, 0),
+                                       max(geo.size.width - 96, 0)), y: -52)
                         .allowsHitTesting(false)
                     }
                 }
-                .frame(height: 28)
+                .frame(height: 44)
                 .contentShape(Rectangle())
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("播放进度")
+                .accessibilityValue("\(PlayerView.formatTime(shown))，共 \(PlayerView.formatTime(duration))")
+                .accessibilityHint("上下滑动每次前进或后退 10 秒")
+                .accessibilityAdjustableAction { direction in
+                    guard duration > 0 else { return }
+                    let delta: Double
+                    switch direction {
+                    case .increment: delta = 10
+                    case .decrement: delta = -10
+                    @unknown default: return
+                    }
+                    onScrubBegin()
+                    onScrubCommit(min(max(shown + delta, 0), duration))
+                    onScrubEnd()
+                }
                 .gesture(
                     DragGesture(minimumDistance: 0)
                         .onChanged { value in
@@ -888,13 +958,13 @@ private struct PlayerProgressRow: View {
                         }
                 )
             }
-            .frame(height: 28)
+            .frame(height: 44)
             Text("-" + PlayerView.formatTime(max(duration - shown, 0)))
-                .font(.system(size: 12).monospacedDigit())
+                .font(.system(.caption).monospacedDigit())
                 .foregroundColor(.white.opacity(0.75)).lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
         }
-        .frame(height: 28)
+        .frame(minHeight: 44)
         .onChange(of: timeline.currentTime) { _ in
             if pendingSeekTarget != nil {
                 onTimelineTick()

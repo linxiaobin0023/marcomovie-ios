@@ -29,9 +29,9 @@ struct PlayerLoadingOverlay: View {
             VStack(spacing: 10) {
                 ProgressView().tint(.white).scaleEffect(1.5)
                 Text(title)
-                    .font(.system(size: 15, weight: .semibold)).foregroundStyle(.white)
+                    .font(.system(.subheadline, weight: .semibold)).foregroundStyle(.white)
                 Text(detail(elapsed: elapsed))
-                    .font(.system(size: 12).monospacedDigit())
+                    .font(.system(.caption).monospacedDigit())
                     .foregroundStyle(.white.opacity(0.75))
             }
             .padding(.horizontal, 22).padding(.vertical, 18)
@@ -155,6 +155,7 @@ struct PlayerView: View {
     @State private var sleepTimerMinutes: Int = 0
     @State private var showTracks = false
     @State private var showEpisodes = false
+    @State private var showMorePanel = false
     /// 当前是否横屏（GeometryReader 同步），驱动旋转布局动画。
     @State private var isLandscapeLayout = false
     /// 退出全屏等待转回竖屏完成标志（替代固定 550ms 硬等）。
@@ -165,6 +166,8 @@ struct PlayerView: View {
     @State private var showDanmakuSearch = false
     @State private var showSubtitleSearch = false
     @State private var showCast = false
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @StateObject private var caster = DLNACaster()
     @State private var sleepTask: DispatchWorkItem?
     @State private var toast: String?
@@ -452,8 +455,14 @@ struct PlayerView: View {
                     .ignoresSafeArea(edges: .horizontal)
             }
             if !subtitleCues.isEmpty {
-                SubtitleOverlay(cues: subtitleCues, timeline: activeTimeline, offset: subtitleOffset)
+                // SubtitleOverlay 本体在禁止修改的 PlayerExtras 中，
+                // 这里整体上移 64pt，让字幕底边离开控制底栏；
+                // 字号随 Dynamic Type 放大但封顶 23，避免遮挡画面。
+                SubtitleOverlay(cues: subtitleCues, timeline: activeTimeline,
+                                offset: subtitleOffset,
+                                fontSize: subtitleFontSize)
                     .ignoresSafeArea()
+                    .padding(.bottom, 64)
             }
 
             PlayerControlsOverlay(
@@ -500,7 +509,8 @@ struct PlayerView: View {
                 streamInfo: activeStreamInfo,
                 lineName: currentLineName,
                 mpvHardwareDecodeEnabled: mpvHardwareDecodeEnabled,
-                onToggleMPVHardwareDecode: { toggleMPVHardwareDecode() }
+                onToggleMPVHardwareDecode: { toggleMPVHardwareDecode() },
+                onMorePanelChange: { showMorePanel = $0 }
             )
 
             if showResumeToast && !showEpisodes {
@@ -510,19 +520,26 @@ struct PlayerView: View {
                         Text("已续播至 \(Self.formatTime(resumePosition))")
                             .font(.subheadline)
                             .foregroundStyle(.white)
-                        Button("从头播放") {
+                        Button {
                             seek(to: 0)
                             withMMAnimation(MMDesign.Motion.fade) { showResumeToast = false }
+                        } label: {
+                            Text("从头播放")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 10)
+                                .frame(minHeight: 44)
+                                .contentShape(Capsule())
                         }
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.white)
+                        .accessibilityLabel("从头播放")
+                        .accessibilityHint("回到开头重新播放")
                     }
                     .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .background(.black.opacity(0.65), in: Capsule())
+                    .padding(.vertical, 4)
+                    .background(.black.opacity(0.72), in: Capsule())
                     .padding(.bottom, 168)
                 }
-                .transition(.mmFloatUp)
+                .transition(reduceMotion ? .opacity : .mmFloatUp)
                 .allowsHitTesting(true)
             }
 
@@ -537,13 +554,13 @@ struct PlayerView: View {
             if let errorMessage = timeoutMessage ?? errorMessage {
                 VStack(spacing: 12) {
                     Image(systemName: "exclamationmark.triangle")
-                        .font(.system(size: 34, weight: .light))
+                        .font(.system(.largeTitle, weight: .light))
                         .foregroundStyle(.white)
                     Text("播放失败")
-                        .font(.system(size: 17, weight: .semibold))
+                        .font(.system(.headline, weight: .semibold))
                         .foregroundStyle(.white)
                     Text(errorMessage)
-                        .font(.system(size: 14))
+                        .font(.system(.subheadline))
                         .foregroundStyle(.white.opacity(0.8))
                         .multilineTextAlignment(.center)
                     HStack(spacing: 12) {
@@ -557,46 +574,53 @@ struct PlayerView: View {
                             scheduleFallbackWatchdog()
                         } label: {
                             Text("重试")
-                                .font(.system(size: 15, weight: .semibold))
+                                .font(.system(.subheadline, weight: .semibold))
                                 .foregroundStyle(.black)
-                                .frame(height: 46)
+                                .frame(minHeight: 46)
                                 .padding(.horizontal, 28)
                                 .background(.white, in: Capsule())
                         }
                         .buttonStyle(MMPressStyle())
+                        .accessibilityLabel("重试播放")
+                        .accessibilityHint("重新加载当前剧集")
                         if let context = currentCloudContext() {
                             Button {
                                 presentCloudQR(context)
                             } label: {
                                 Text("扫码登录\(context.prompt.provider.displayName)")
-                                    .font(.system(size: 15, weight: .semibold))
+                                    .font(.system(.subheadline, weight: .semibold))
                                     .foregroundStyle(.white)
-                                    .frame(height: 46)
+                                    .frame(minHeight: 46)
                                     .padding(.horizontal, 24)
                                     .mmPlayerGlass(radius: 23)
                             }
                             .buttonStyle(MMPressStyle())
+                            .accessibilityLabel("扫码登录\(context.prompt.provider.displayName)")
+                            .accessibilityHint("打开二维码登录")
                         }
                         Button {
                             timeoutMessage = nil
                             switchEngine(to: otherKind)
                         } label: {
                             Text("切换 \(otherKind.displayName)")
-                                .font(.system(size: 15, weight: .semibold))
+                                .font(.system(.subheadline, weight: .semibold))
                                 .foregroundStyle(.white)
-                                .frame(height: 46)
+                                .frame(minHeight: 46)
                                 .padding(.horizontal, 24)
                                 .mmPlayerGlass(radius: 23)
                         }
                         .buttonStyle(MMPressStyle())
+                        .accessibilityLabel("切换到 \(otherKind.displayName) 引擎")
+                        .accessibilityHint("换一个播放引擎重试")
                     }
                 }
                 .padding(24)
                 .mmPlayerGlass(radius: MMDesign.Radius.card)
                 .padding(.horizontal, 32)
-                .transition(.mmStateSwap)
-                .opacity(showEpisodes ? 0 : 1)
-                .allowsHitTesting(!showEpisodes)
+                .transition(reduceMotion ? .opacity : .mmStateSwap)
+                .opacity(showEpisodes || showMorePanel ? 0 : 1)
+                .allowsHitTesting(!showEpisodes && !showMorePanel)
+                .accessibilityHidden(showEpisodes || showMorePanel)
             }
 
             // 选集右侧抽屉按需挂载：关闭态不常驻参与 diff 与剧集网格布局。
@@ -605,7 +629,7 @@ struct PlayerView: View {
                     .transition(.opacity)
             }
 
-            if let toast {
+            if let toast, !showMorePanel {
                 VStack {
                     if showEpisodes { Spacer() }
                     Text(toast)
@@ -617,8 +641,10 @@ struct PlayerView: View {
                         .padding(.bottom, showEpisodes ? 28 : 0)
                     if !showEpisodes { Spacer() }
                 }
-                .transition(.mmFloatUp)
+                .transition(reduceMotion ? .opacity : .mmFloatUp)
                 .allowsHitTesting(false)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(toast)
             }
         }
         // 旋转不叠加布局 spring：系统几何旋转本身带动画，再叠
@@ -879,6 +905,9 @@ struct PlayerView: View {
             case nil: break
             }
         }
+        // 全屏播放器根层统一上限 AX1：顶栏、toast、错误卡与控制栏
+        // 同步缩放，避免 AX5 下错误卡遮满画面；抽屉/更多面板有各自上限。
+        .dynamicTypeSize(...DynamicTypeSize.accessibility1)
         .sheet(isPresented: $showTracks) { tracksSheet }
         .sheet(isPresented: $showDanmakuSearch, onDismiss: flushQueuedImporter) { danmakuSearchSheet }
         .sheet(isPresented: $showSubtitleSearch, onDismiss: flushQueuedImporter) { subtitleSearchSheet }
@@ -1394,6 +1423,15 @@ struct PlayerView: View {
         }
     }
 
+    private var subtitleFontSize: CGFloat {
+        switch dynamicTypeSize {
+        case .xSmall, .small, .medium, .large: return 17
+        case .xLarge: return 19
+        case .xxLarge, .xxxLarge: return 21
+        default: return 23
+        }
+    }
+
     private var tracksSheet: some View {
         NavigationStack {
             MMFormPage(bottomInset: 32) {
@@ -1421,27 +1459,42 @@ struct PlayerView: View {
                         } label: {
                             HStack(spacing: 12) {
                                 Image(systemName: track.kind == .audio ? "waveform" : "captions.bubble")
-                                    .font(.system(size: 17))
+                                    .font(.system(.headline))
                                     .frame(width: 28)
                                 Text(track.title)
                                 Spacer()
                                 if track.selected {
                                     Image(systemName: "checkmark")
-                                        .font(.system(size: 14, weight: .semibold))
+                                        .font(.system(.subheadline, weight: .semibold))
                                 }
                             }
                             .mmFormRow()
                         }
                         .buttonStyle(MMPressStyle(scale: 0.99))
+                        .accessibilityLabel("\(track.kind == .audio ? "音轨" : "字幕轨") \(track.title)")
+                        .accessibilityHint(track.selected ? "当前轨道" : "切换到这条轨道")
+                        .accessibilityAddTraits(track.selected ? [.isButton, .isSelected] : [.isButton])
                     }
                 }
                 MMFormSection(title: "外挂字幕偏移") {
                     HStack {
-                        Button("-0.5s") { subtitleOffset -= 0.5 }
+                        Button { subtitleOffset -= 0.5 } label: {
+                            Text("-0.5s")
+                                .frame(minWidth: 64, minHeight: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .accessibilityLabel("字幕提前 0.5 秒")
                         Spacer()
-                        Text(String(format: "%+.1fs", subtitleOffset)).monospacedDigit()
+                        Text(String(format: "%+.1fs", subtitleOffset))
+                            .monospacedDigit()
+                            .accessibilityLabel("当前字幕偏移 \(String(format: "%+.1f", subtitleOffset)) 秒")
                         Spacer()
-                        Button("+0.5s") { subtitleOffset += 0.5 }
+                        Button { subtitleOffset += 0.5 } label: {
+                            Text("+0.5s")
+                                .frame(minWidth: 64, minHeight: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .accessibilityLabel("字幕延后 0.5 秒")
                     }
                     .mmFormRow()
                 }
@@ -1449,7 +1502,8 @@ struct PlayerView: View {
             .navigationTitle("音轨 / 字幕轨")
             .mmNavigationBar()
         }
-        .presentationDetents([.medium])
+        .dynamicTypeSize(...DynamicTypeSize.accessibility3)
+        .presentationDetents([.medium, .large])
     }
 
     private func takeScreenshot() {
@@ -1889,13 +1943,15 @@ struct PlayerView: View {
     }
 
     /// 右侧滑入抽屉：暗色遮罩点按关闭 + 玻璃面板右滑跟手关闭。
-    /// 紧凑宽度：横屏约 26%（240~280），竖屏约 260，至少留 64pt 遮罩可点区，
-    /// 不大面积遮挡画面，选集时仍能看到播放内容。
+    /// 横屏 280~360（iPad 不再过窄），竖屏取屏宽 72% 并封顶 340，
+    /// 至少留 64pt 遮罩可点区；字号上限 AX2。
     private var episodeDrawerOverlay: some View {
         GeometryReader { geo in
             let isLandscape = geo.size.width > geo.size.height
-            let drawerWidth = min(isLandscape ? max(geo.size.width * 0.26, 240) : 260,
-                                  280, max(geo.size.width - 64, 220))
+            let preferredWidth = isLandscape
+                ? min(max(geo.size.width * 0.34, 280), 360)
+                : min(max(geo.size.width * 0.72, 280), 340)
+            let drawerWidth = min(preferredWidth, max(geo.size.width - 64, 220))
             ZStack(alignment: .trailing) {
                 Color.black.opacity(showEpisodes ? 0.45 : 0)
                     .ignoresSafeArea()
@@ -1919,13 +1975,14 @@ struct PlayerView: View {
             HStack(alignment: .top, spacing: 12) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("选集")
-                        .font(.system(size: 16, weight: .semibold))
+                        .font(.system(.callout, weight: .semibold))
                         .foregroundColor(.white)
+                        .accessibilityAddTraits(.isHeader)
                     Text(currentEpisodeTitle.isEmpty
                          ? mediaTitle : "\(mediaTitle) · 正在播放 \(currentEpisodeTitle)")
-                        .font(.system(size: 12))
-                        .foregroundColor(.white.opacity(0.6))
-                        .lineLimit(1)
+                        .font(.system(.caption))
+                        .foregroundColor(.white.opacity(0.72))
+                        .lineLimit(2)
                         .truncationMode(.tail)
                 }
                 Spacer(minLength: 0)
@@ -1933,13 +1990,15 @@ struct PlayerView: View {
                     closeEpisodes()
                 } label: {
                     Image(systemName: "xmark")
-                        .font(.system(size: 12, weight: .bold))
+                        .font(.system(.caption, weight: .bold))
                         .foregroundColor(.white.opacity(0.85))
-                        .frame(width: 28, height: 28)
+                        .frame(width: 44, height: 44)
                         .background(Color.white.opacity(0.14))
                         .clipShape(Circle())
+                        .contentShape(Circle())
                 }
                 .accessibilityLabel("关闭选集")
+                .accessibilityHint("关闭右侧选集抽屉")
             }
             .padding(.horizontal, 14)
             .padding(.top, 13)
@@ -1956,16 +2015,22 @@ struct PlayerView: View {
                                 }
                             } label: {
                                 Text(line.name)
-                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .font(.system(.caption, weight: .semibold))
                                     .foregroundColor(index == drawerLineIndex
                                                      ? .black : .white.opacity(0.85))
-                                    .padding(.horizontal, 11)
-                                    .frame(height: 30)
+                                    .padding(.horizontal, 14)
+                                    .frame(minHeight: 44)
+                                    .contentShape(Capsule())
                                     .background(index == drawerLineIndex
                                                 ? Color.white : Color.white.opacity(0.14))
                                     .clipShape(Capsule())
                             }
                             .buttonStyle(.plain)
+                            .accessibilityLabel("线路 \(line.name)")
+                            .accessibilityHint(index == drawerLineIndex
+                                               ? "当前浏览线路" : "查看这条线路的剧集")
+                            .accessibilityAddTraits(index == drawerLineIndex
+                                                    ? [.isButton, .isSelected] : [.isButton])
                             .id(index)
                         }
                     }
@@ -1996,13 +2061,15 @@ struct PlayerView: View {
                         .tint(.white)
                         .scaleEffect(0.8)
                     Text("正在解析「\(resolvingEpisodeTitle)」…")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundColor(.white.opacity(0.9))
-                        .lineLimit(1)
+                        .font(.system(.footnote, weight: .medium))
+                        .foregroundColor(.white.opacity(0.92))
+                        .lineLimit(2)
                     Spacer(minLength: 0)
                 }
                 .padding(.horizontal, 14)
                 .padding(.bottom, 10)
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel("正在解析 \(resolvingEpisodeTitle)")
             }
 
             Rectangle()
@@ -2013,7 +2080,8 @@ struct PlayerView: View {
             if let line = drawerLine {
                 ScrollViewReader { proxy in
                     ScrollView(showsIndicators: false) {
-                        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 3),
+                        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8),
+                                                 count: width >= 340 ? 4 : 3),
                                   spacing: 8) {
                             ForEach(line.episodes) { episode in
                                 episodeCell(line: line, episode: episode)
@@ -2038,6 +2106,7 @@ struct PlayerView: View {
         }
         .frame(width: width)
         .frame(maxHeight: .infinity)
+        .dynamicTypeSize(...DynamicTypeSize.accessibility2)
         .mmPlayerGlass(radius: 22)
         .padding(.trailing, 10)
         .padding(.vertical, 10)
@@ -2078,18 +2147,17 @@ struct PlayerView: View {
                         .scaleEffect(0.65)
                 } else if isPlayingEpisode {
                     Image(systemName: "play.fill")
-                        .font(.system(size: 10, weight: .bold))
+                        .font(.system(.caption2, weight: .bold))
                 }
                 Text(episode.title)
-                    .font(.system(size: 12.5,
-                                  weight: isPlayingEpisode ? .semibold : .medium))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                    .font(.system(.caption, weight: isPlayingEpisode ? .semibold : .medium))
+                    .lineLimit(2)
+                    .multilineTextAlignment(.center)
             }
             .foregroundColor(isPlayingEpisode ? .black : .white)
             .padding(.horizontal, 6)
-            .frame(maxWidth: .infinity)
-            .frame(height: 40)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, minHeight: 48)
             .background(isPlayingEpisode ? Color.white
                         : Color.white.opacity(isResolving ? 0.22 : 0.12))
             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -2101,6 +2169,15 @@ struct PlayerView: View {
             .opacity(resolvingEpisodeId != nil && !isResolving ? 0.45 : 1)
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(isPlayingEpisode
+                            ? "\(episode.title)，正在播放"
+                            : (isResolving
+                               ? "\(episode.title)，正在解析"
+                               : (isSameEpisodeOtherLine
+                                  ? "\(episode.title)，同集其他线路"
+                                  : episode.title)))
+        .accessibilityHint(isPlayingEpisode ? "关闭选集抽屉" : "播放这一集")
+        .accessibilityAddTraits(isPlayingEpisode ? [.isButton, .isSelected] : [.isButton])
         .id(episode.id)
     }
 
@@ -2173,10 +2250,12 @@ struct PlayerView: View {
                     }
                     .buttonStyle(MMPressStyle(scale: 0.99))
                     .disabled(caster.scanning)
+                    .accessibilityLabel(caster.scanning ? "正在扫描投屏设备" : "扫描投屏设备")
+                    .accessibilityHint("查找同一 Wi-Fi 下的电视或盒子")
                     if !caster.statusText.isEmpty {
                         MMFormDivider()
                         Text(caster.statusText)
-                            .font(.system(size: 13))
+                            .font(.system(.footnote))
                             .foregroundColor(MMDesign.textSecondary)
                             .mmFormRow()
                     }
@@ -2196,42 +2275,63 @@ struct PlayerView: View {
                             } label: {
                                 HStack(spacing: 12) {
                                     Image(systemName: "tv")
-                                        .font(.system(size: 17))
+                                        .font(.system(.headline))
                                         .frame(width: 28)
                                     Text(renderer.name)
                                     Spacer()
                                     if caster.activeRenderer?.id == renderer.id {
                                         Image(systemName: "checkmark")
-                                            .font(.system(size: 14, weight: .semibold))
+                                            .font(.system(.subheadline, weight: .semibold))
                                     }
                                 }
                                 .mmFormRow()
                             }
                             .buttonStyle(MMPressStyle(scale: 0.99))
+                            .accessibilityLabel("投屏设备 \(renderer.name)")
+                            .accessibilityHint(caster.activeRenderer?.id == renderer.id
+                                               ? "当前投屏设备" : "投屏到这台设备")
+                            .accessibilityAddTraits(caster.activeRenderer?.id == renderer.id
+                                                    ? [.isButton, .isSelected] : [.isButton])
                         }
                     }
                 }
                 if caster.activeRenderer != nil {
                     MMFormSection(title: "投屏控制") {
                         HStack {
-                            Button(caster.isPlaying ? "暂停" : "播放") {
+                            Button {
                                 Task { await caster.togglePlay() }
+                            } label: {
+                                Text(caster.isPlaying ? "暂停" : "播放")
+                                    .frame(minWidth: 64, minHeight: 44)
+                                    .contentShape(Rectangle())
                             }
+                            .accessibilityLabel(caster.isPlaying ? "暂停投屏" : "继续投屏播放")
                             Spacer()
                             Text("\(Self.formatTime(caster.position)) / \(Self.formatTime(caster.duration))")
                                 .monospacedDigit()
                                 .foregroundColor(MMDesign.textSecondary)
+                                .accessibilityLabel("投屏进度 \(Self.formatTime(caster.position))，共 \(Self.formatTime(caster.duration))")
                         }
                         .mmFormRow()
                         MMFormDivider()
                         HStack {
-                            Button("-30s") { Task { try? await caster.seek(to: max(caster.position - 30, 0)) } }
-                            Spacer()
-                            Button("+30s") { Task { try? await caster.seek(to: caster.position + 30) } }
-                            Spacer()
-                            Button("停止投屏", role: .destructive) {
-                                Task { await caster.stop() }
+                            Button { Task { try? await caster.seek(to: max(caster.position - 30, 0)) } } label: {
+                                Text("-30s").frame(minWidth: 64, minHeight: 44).contentShape(Rectangle())
                             }
+                            .accessibilityLabel("投屏后退 30 秒")
+                            Spacer()
+                            Button { Task { try? await caster.seek(to: caster.position + 30) } } label: {
+                                Text("+30s").frame(minWidth: 64, minHeight: 44).contentShape(Rectangle())
+                            }
+                            .accessibilityLabel("投屏快进 30 秒")
+                            Spacer()
+                            Button(role: .destructive) {
+                                Task { await caster.stop() }
+                            } label: {
+                                Text("停止投屏").frame(minWidth: 76, minHeight: 44).contentShape(Rectangle())
+                            }
+                            .accessibilityLabel("停止投屏")
+                            .accessibilityHint("结束当前投屏")
                         }
                         .mmFormRow()
                     }
@@ -2240,6 +2340,7 @@ struct PlayerView: View {
             .navigationTitle("DLNA 投屏")
             .mmNavigationBar()
         }
+        .dynamicTypeSize(...DynamicTypeSize.accessibility3)
         .presentationDetents([.medium, .large])
         .onAppear { if caster.renderers.isEmpty { caster.scan() } }
     }

@@ -16,20 +16,23 @@ struct OnboardingView: View {
     @State private var errorMessage: String? = nil
     @State private var noticeMessage: String? = nil
     @State private var pendingFinishAfterNotice = false
+    @ScaledMetric(relativeTo: .largeTitle) private var welcomeIconSize: CGFloat = 44
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
-                Spacer(minLength: 56)
+                Spacer(minLength: 24)
                 Image(systemName: "play.rectangle.on.rectangle")
-                    .font(.system(size: 44, weight: .light))
+                    .font(.system(size: min(welcomeIconSize, 64), weight: .light))
                     .foregroundColor(MMDesign.textPrimary)
+                    .accessibilityHidden(true)
                 MMBlurRevealText(text: "欢迎使用\n缤果TV")
                     .padding(.top, 24)
                 Text("缤果TV 不内置任何影视资源，片源由你自己导入。导入订阅后即可浏览、搜索和播放；也可以先跳过，看看推荐榜单。")
-                    .font(.system(size: 15))
+                    .font(.subheadline)
                     .lineSpacing(4)
                     .foregroundColor(MMDesign.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
                     .padding(.top, 14)
 
                 if clipboardURL != nil {
@@ -57,27 +60,38 @@ struct OnboardingView: View {
 
                 Button { finish() } label: {
                     Text("开始使用")
-                        .font(.system(size: 16, weight: .semibold))
+                        .font(.callout.weight(.semibold))
                         .foregroundColor(MMDesign.onInk)
                         .frame(maxWidth: .infinity)
-                        .frame(height: 54)
-                        .background(MMDesign.ink)
-                        .clipShape(Capsule())
+                        .padding(.vertical, 10)
+                        .frame(minHeight: 54)
+                        .background(MMDesign.ink, in: Capsule())
+                        .contentShape(Capsule())
                         .mmShine(cornerRadius: 27)
                 }
                 .buttonStyle(MMPressStyle(scale: 0.98))
+                .accessibilityLabel("开始使用")
+                .accessibilityHint("进入首页，可稍后再导入片源")
                 .mmStaggerAppear(index: 3)
                 .padding(.top, 28)
 
-                Text("尚未导入片源配置，可先导入订阅源或查看推荐榜单")
-                    .font(.system(size: 12.5))
-                    .foregroundColor(MMDesign.textTertiary)
-                    .frame(maxWidth: .infinity)
-                    .multilineTextAlignment(.center)
-                    .padding(.top, 16)
-                Spacer(minLength: 40)
+                Button { finish() } label: {
+                    Text("跳过导入，先看看")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundColor(MMDesign.textSecondary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 10)
+                        .frame(minHeight: 44)
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(MMPressStyle(scale: 0.98))
+                .frame(maxWidth: .infinity)
+                .padding(.top, 8)
+                Spacer(minLength: 24)
             }
             .padding(.horizontal, MMDesign.Space.page)
+            .mmReadableContentWidth(regularMaxWidth: MMDesign.Layout.onboardingContentMaxWidth)
         }
         .mmPageBackground()
         .overlay {
@@ -87,7 +101,7 @@ struct OnboardingView: View {
                     VStack(spacing: 12) {
                         ProgressView().tint(.white).scaleEffect(1.2)
                         Text("正在导入订阅配置…")
-                            .font(.system(size: 14, weight: .semibold))
+                            .font(.subheadline.weight(.semibold))
                             .foregroundColor(.white)
                     }
                     .padding(.horizontal, 24)
@@ -142,57 +156,69 @@ struct OnboardingView: View {
         Button(action: action) {
             HStack(spacing: 14) {
                 Image(systemName: icon)
-                    .font(.system(size: 19, weight: .medium))
+                    .font(.title3.weight(.medium))
                     .foregroundColor(MMDesign.textPrimary)
                     .frame(width: 44, height: 44)
                     .mmGlass(radius: 22)
+                    .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title)
-                        .font(.system(size: 16, weight: .semibold))
+                        .font(.callout.weight(.semibold))
                         .foregroundColor(MMDesign.textPrimary)
+                        .fixedSize(horizontal: false, vertical: true)
                     Text(subtitle)
-                        .font(.system(size: 13))
-                        .foregroundColor(MMDesign.textTertiary)
+                        .font(.footnote)
+                        .foregroundColor(MMDesign.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer()
                 Image(systemName: "chevron.right")
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.footnote.weight(.semibold))
                     .foregroundColor(MMDesign.textTertiary)
+                    .accessibilityHidden(true)
             }
             .padding(16)
+            .frame(minHeight: 44)
             .mmCard()
+            .contentShape(RoundedRectangle(cornerRadius: MMDesign.Radius.card, style: .continuous))
         }
         .buttonStyle(MMPressStyle(scale: 0.98))
+        .accessibilityLabel(title)
+        .accessibilityHint(subtitle)
     }
 
     private var clipboardBanner: some View {
         HStack(spacing: 12) {
             Image(systemName: "doc.on.clipboard")
-                .font(.system(size: 16, weight: .medium))
+                .font(.callout.weight(.medium))
+                .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
                 Text("检测到剪贴板链接")
-                    .font(.system(size: 14, weight: .semibold))
+                    .font(.subheadline.weight(.semibold))
                 Text(clipboardURL ?? "")
-                    .font(.system(size: 12.5))
-                    .foregroundColor(MMDesign.textTertiary)
-                    .lineLimit(1)
+                    .font(.caption)
+                    .foregroundColor(MMDesign.textSecondary)
+                    .lineLimit(2)
+                    .truncationMode(.middle)
             }
             Spacer()
             Button {
                 Task { await importURL(clipboardURL ?? "") }
             } label: {
                 if isImportingClipboard {
-                    ProgressView().frame(width: 64, height: 34)
+                    ProgressView().frame(minWidth: 76, minHeight: 44)
                 } else {
                     Text("一键导入")
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(.footnote.weight(.semibold))
                         .foregroundColor(MMDesign.onInk)
-                        .frame(width: 76, height: 34)
-                        .background(MMDesign.ink)
-                        .clipShape(Capsule())
+                        .padding(.horizontal, 14)
+                        .frame(minWidth: 76, minHeight: 44)
+                        .background(MMDesign.ink, in: Capsule())
+                        .contentShape(Capsule())
                 }
             }
             .disabled(isImportingClipboard)
+            .accessibilityLabel(isImportingClipboard ? "正在导入剪贴板链接" : "一键导入剪贴板链接")
         }
         .foregroundColor(MMDesign.textPrimary)
         .padding(16)
@@ -336,6 +362,8 @@ struct HomeRecommendationsView: View {
     private static var cachedSections: [RecommendationSection] = []
     @State private var searchTitle: String? = nil
     @State private var showImportGuide = false
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @ScaledMetric(relativeTo: .body) private var posterWidth: CGFloat = 108
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -419,26 +447,28 @@ struct HomeRecommendationsView: View {
             ZStack(alignment: .bottomLeading) {
                 PosterView(urlString: item.posterURL, fillFrame: true)
                     .frame(maxWidth: .infinity)
-                    .frame(height: 220)
+                    .frame(minHeight: horizontalSizeClass == .regular ? 300 : 220)
                     .clipped()
                 LinearGradient(colors: [.clear, .black.opacity(0.72)],
                                startPoint: .center, endPoint: .bottom)
                 VStack(alignment: .leading, spacing: 4) {
                     if let rating = item.rating, rating > 0 {
                         Text(String(format: "★ %.1f", rating))
-                            .font(.system(size: 12.5, weight: .semibold))
+                            .font(.caption.weight(.semibold))
                             .foregroundColor(.white.opacity(0.85))
                     }
                     Text(item.title)
-                        .font(.system(size: 24, weight: .bold))
+                        .font(.title2.weight(.bold))
                         .tracking(-0.5)
                         .foregroundColor(.white)
-                        .lineLimit(1)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
                     if let overview = item.overview, !overview.isEmpty {
                         Text(overview)
-                            .font(.system(size: 13))
-                            .foregroundColor(.white.opacity(0.75))
-                            .lineLimit(2)
+                            .font(.footnote)
+                            .foregroundColor(.white.opacity(0.85))
+                            .lineLimit(3)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 .padding(18)
@@ -447,6 +477,8 @@ struct HomeRecommendationsView: View {
             .padding(.horizontal, MMDesign.Space.page)
         }
         .buttonStyle(MMPressStyle(scale: 0.98))
+        .accessibilityLabel(recommendationAccessibilityLabel(item))
+        .accessibilityHint(store.sources.isEmpty ? "先导入片源" : "搜索这部片")
     }
 
     private func posterRow(_ items: [RecommendationItem]) -> some View {
@@ -456,24 +488,41 @@ struct HomeRecommendationsView: View {
                     Button { tap(item) } label: {
                         VStack(alignment: .leading, spacing: 8) {
                             PosterView(urlString: item.posterURL, fillFrame: true, maxPixel: 360)
-                                .frame(width: 108, height: 152)
+                                .frame(width: recommendationPosterWidth,
+                                       height: recommendationPosterWidth * 152 / 108)
                                 .clipShape(RoundedRectangle(cornerRadius: MMDesign.Radius.poster))
+                                .accessibilityHidden(true)
                             Text(item.title)
-                                .font(MMDesign.Typography.cardTitle)
+                                .font(.footnote.weight(.semibold))
                                 .foregroundColor(MMDesign.textPrimary)
-                                .lineLimit(1)
+                                .lineLimit(2)
+                                .fixedSize(horizontal: false, vertical: true)
                             Text(metaText(item))
-                                .font(MMDesign.Typography.caption)
-                                .foregroundColor(MMDesign.textTertiary)
-                                .lineLimit(1)
+                                .font(.caption)
+                                .foregroundColor(MMDesign.textSecondary)
+                                .lineLimit(2)
                         }
-                        .frame(width: 108)
+                        .frame(width: recommendationPosterWidth, alignment: .leading)
                     }
                     .buttonStyle(MMPressStyle(scale: 0.97))
+                    .accessibilityLabel(recommendationAccessibilityLabel(item))
+                    .accessibilityHint(store.sources.isEmpty ? "先导入片源" : "搜索这部片")
                 }
             }
             .padding(.horizontal, MMDesign.Space.page)
         }
+    }
+
+    private var recommendationPosterWidth: CGFloat {
+        min(posterWidth, horizontalSizeClass == .regular ? 168 : 140)
+    }
+
+    private func recommendationAccessibilityLabel(_ item: RecommendationItem) -> String {
+        var parts = [item.title]
+        let meta = metaText(item)
+        if !meta.isEmpty { parts.append(meta) }
+        if let overview = item.overview, !overview.isEmpty { parts.append(overview) }
+        return parts.joined(separator: "，")
     }
 
     private func metaText(_ item: RecommendationItem) -> String {

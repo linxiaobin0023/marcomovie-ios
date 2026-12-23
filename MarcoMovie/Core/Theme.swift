@@ -15,12 +15,12 @@ enum Theme {
     static let separator = MMDesign.hairline
 
     // MARK: 字体
-    static let titleFont = MMDesign.Typography.title
-    static let headlineFont = MMDesign.Typography.sectionTitle
-    static let bodyFont = MMDesign.Typography.body
-    static let captionFont = MMDesign.Typography.caption
-    static let cardTitleFont = MMDesign.Typography.cardTitle
-    static let cardSubtitleFont = MMDesign.Typography.caption
+    static var titleFont: Font { MMDesign.Typography.title }
+    static var headlineFont: Font { MMDesign.Typography.sectionTitle }
+    static var bodyFont: Font { MMDesign.Typography.body }
+    static var captionFont: Font { MMDesign.Typography.caption }
+    static var cardTitleFont: Font { MMDesign.Typography.cardTitle }
+    static var cardSubtitleFont: Font { MMDesign.Typography.caption }
 
     // MARK: 间距
     static let spacingXS: CGFloat = 4

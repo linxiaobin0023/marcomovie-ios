@@ -22,20 +22,39 @@ struct AIRecommendView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
                     Text("今晚想看点什么？")
-                        .font(.system(size: 24, weight: .bold))
+                        .font(.system(.title3, weight: .bold))
                         .tracking(-0.6)
                         .foregroundColor(MMDesign.textPrimary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityAddTraits(.isHeader)
                     Text("结合你看过和收藏的，给你挑几部。点片名直接去源里搜。")
-                        .font(.system(size: 13.5))
-                        .foregroundColor(MMDesign.textTertiary)
+                        .font(.system(.footnote))
+                        .foregroundColor(MMDesign.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
                         .padding(.top, 8)
 
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
                             ForEach(moods, id: \.self) { item in
-                                MMChip(title: item, isSelected: mood == item) {
+                                Button {
                                     mood = mood == item ? "" : item
+                                } label: {
+                                    Text(item)
+                                        .font(.system(.footnote,
+                                                      weight: mood == item ? .semibold : .medium))
+                                        .foregroundColor(mood == item
+                                                         ? MMDesign.onInk : MMDesign.textSecondary)
+                                        .padding(.horizontal, 15)
+                                        .frame(minHeight: 44)
+                                        .background(mood == item ? MMDesign.ink : MMDesign.bgCard)
+                                        .clipShape(Capsule())
+                                        .contentShape(Capsule())
                                 }
+                                .buttonStyle(MMPressStyle())
+                                .accessibilityLabel(item)
+                                .accessibilityHint(mood == item ? "取消这个心情" : "选择这个心情")
+                                .accessibilityAddTraits(mood == item
+                                                        ? [.isButton, .isSelected] : [.isButton])
                             }
                         }
                         .padding(.horizontal, MMDesign.Space.page)
@@ -45,48 +64,60 @@ struct AIRecommendView: View {
 
                     HStack(spacing: 10) {
                         TextField("或者自己说：想看点……", text: $mood)
-                            .font(.system(size: 15))
+                            .font(.system(.subheadline))
                             .foregroundColor(MMDesign.textPrimary)
                             .submitLabel(.go)
                             .onSubmit { Task { await ask() } }
+                            .accessibilityLabel("想看什么")
+                            .accessibilityHint("输入心情或类型，再点挑片")
                         Button {
                             Task { await ask() }
                         } label: {
-                            if isLoading {
-                                ProgressView().frame(width: 54, height: 40)
-                            } else {
-                                Text("挑片")
-                                    .font(.system(size: 14, weight: .semibold))
-                                    .foregroundColor(MMDesign.onInk)
-                                    .frame(width: 54, height: 40)
-                                    .background(MMDesign.ink)
-                                    .clipShape(Capsule())
+                            ZStack {
+                                if isLoading {
+                                    ProgressView().tint(MMDesign.onInk)
+                                } else {
+                                    Text("挑片")
+                                        .font(.system(.subheadline, weight: .semibold))
+                                        .foregroundColor(MMDesign.onInk)
+                                }
                             }
+                            .frame(width: 64, height: 44)
+                            .background(MMDesign.ink)
+                            .clipShape(Capsule())
+                            .contentShape(Capsule())
                         }
                         .buttonStyle(MMPressStyle())
                         .disabled(isLoading)
+                        .accessibilityLabel(isLoading ? "正在挑片" : "挑片")
+                        .accessibilityHint(isLoading ? "请稍等" : "根据心情推荐影片")
                     }
                     .padding(.leading, 18)
                     .padding(.trailing, 6)
-                    .frame(height: 52)
+                    .padding(.vertical, 4)
+                    .frame(minHeight: 52)
                     .mmGlass(radius: 26)
                     .padding(.top, 14)
 
                     if let errorMessage {
                         Text(errorMessage)
-                            .font(.system(size: 13.5))
+                            .font(.system(.footnote))
                             .foregroundColor(MMDesign.danger)
+                            .fixedSize(horizontal: false, vertical: true)
                             .padding(.top, 16)
+                            .accessibilityLabel("推荐失败，\(errorMessage)")
                     }
 
                     if isLoading && recommendations.isEmpty {
                         HStack(spacing: 10) {
                             ProgressView()
                             Text("正在给你挑…")
-                                .font(.system(size: 14))
+                                .font(.system(.subheadline))
                                 .foregroundColor(MMDesign.textSecondary)
                         }
                         .padding(.top, 28)
+                        .accessibilityElement(children: .combine)
+                        .accessibilityLabel("正在给你挑片")
                     } else if !recommendations.isEmpty {
                         VStack(spacing: 12) {
                             ForEach(recommendations) { rec in
@@ -96,34 +127,39 @@ struct AIRecommendView: View {
                                     HStack(alignment: .center, spacing: 14) {
                                         VStack(alignment: .leading, spacing: 4) {
                                             Text(rec.title)
-                                                .font(.system(size: 16.5, weight: .semibold))
+                                                .font(.system(.callout, weight: .semibold))
                                                 .tracking(-0.25)
                                                 .foregroundColor(MMDesign.textPrimary)
                                                 .multilineTextAlignment(.leading)
                                             if !rec.reason.isEmpty {
                                                 Text(rec.reason)
-                                                    .font(.system(size: 13))
-                                                    .foregroundColor(MMDesign.textTertiary)
+                                                    .font(.system(.footnote))
+                                                    .foregroundColor(MMDesign.textSecondary)
                                                     .multilineTextAlignment(.leading)
+                                                    .fixedSize(horizontal: false, vertical: true)
                                             }
                                         }
                                         Spacer(minLength: 0)
                                         Image(systemName: "magnifyingglass")
-                                            .font(.system(size: 15, weight: .medium))
-                                            .foregroundColor(MMDesign.textTertiary)
+                                            .font(.system(.subheadline, weight: .medium))
+                                            .foregroundColor(MMDesign.textSecondary)
                                     }
                                     .padding(16)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                     .mmCard()
                                 }
                                 .buttonStyle(MMPressStyle(scale: 0.98))
+                                .accessibilityLabel(rec.reason.isEmpty
+                                                    ? rec.title : "\(rec.title)，\(rec.reason)")
+                                .accessibilityHint("在源里搜索这部片")
                             }
                         }
                         .padding(.top, 24)
                     } else if hasAsked && !isLoading && errorMessage == nil {
                         Text("没挑出来，换个说法再试。")
-                            .font(.system(size: 14))
+                            .font(.system(.subheadline))
                             .foregroundColor(MMDesign.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
                             .padding(.top, 28)
                     }
                 }
@@ -131,6 +167,7 @@ struct AIRecommendView: View {
                 .padding(.top, 26)
                 .padding(.bottom, 40)
             }
+            .dynamicTypeSize(...DynamicTypeSize.accessibility3)
             .mmPageBackground()
             .navigationTitle("")
             .mmNavigationBar()
@@ -184,9 +221,11 @@ struct AIQAView: View {
                         VStack(alignment: .leading, spacing: 14) {
                             if messages.isEmpty {
                                 Text("关于《\(title)》，想问什么？")
-                                    .font(.system(size: 20, weight: .bold))
+                                    .font(.system(.title3, weight: .bold))
                                     .tracking(-0.4)
                                     .foregroundColor(MMDesign.textPrimary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .accessibilityAddTraits(.isHeader)
                                     .padding(.top, 10)
                                 FlowChips(items: presets) { preset in
                                     Task { await send(preset) }
@@ -199,14 +238,18 @@ struct AIQAView: View {
                                 HStack(spacing: 10) {
                                     ProgressView()
                                     Text("想一想…")
-                                        .font(.system(size: 14))
+                                        .font(.system(.subheadline))
                                         .foregroundColor(MMDesign.textSecondary)
                                 }
+                                .accessibilityElement(children: .combine)
+                                .accessibilityLabel("AI 正在思考")
                             }
                             if let errorMessage {
                                 Text(errorMessage)
-                                    .font(.system(size: 13.5))
+                                    .font(.system(.footnote))
                                     .foregroundColor(MMDesign.danger)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .accessibilityLabel("问答失败，\(errorMessage)")
                             }
                             Color.clear.frame(height: 1).id("ai-bottom")
                         }
@@ -214,11 +257,14 @@ struct AIQAView: View {
                         .padding(.vertical, 20)
                     }
                     .onChange(of: messages.count) { _ in
-                        withAnimation { proxy.scrollTo("ai-bottom", anchor: .bottom) }
+                        withMMAnimation(MMDesign.Motion.snappy) {
+                            proxy.scrollTo("ai-bottom", anchor: .bottom)
+                        }
                     }
                 }
                 inputBar
             }
+            .dynamicTypeSize(...DynamicTypeSize.accessibility3)
             .mmPageBackground()
             .navigationTitle("问 AI")
             .mmNavigationBar()
@@ -235,41 +281,56 @@ struct AIQAView: View {
         HStack {
             if message.role == "user" { Spacer(minLength: 48) }
             Text(message.content)
-                .font(.system(size: 15))
+                .font(.system(.subheadline))
                 .lineSpacing(4)
                 .foregroundColor(message.role == "user"
                                  ? MMDesign.onInk : MMDesign.textPrimary)
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
                 .background(message.role == "user" ? MMDesign.ink : MMDesign.bgCard)
-                .clipShape(RoundedRectangle(cornerRadius: 20))
+                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
                 .shadow(color: .black.opacity(message.role == "user" ? 0.12 : 0.05),
                         radius: 10, x: 0, y: 4)
             if message.role != "user" { Spacer(minLength: 48) }
         }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(message.role == "user"
+                            ? "你：\(message.content)" : "AI：\(message.content)")
     }
 
     private var inputBar: some View {
         HStack(spacing: 10) {
             TextField("问点什么…", text: $input, axis: .vertical)
-                .font(.system(size: 15))
+                .font(.system(.subheadline))
                 .foregroundColor(MMDesign.textPrimary)
                 .lineLimit(1...4)
                 .submitLabel(.send)
                 .onSubmit { Task { await send(input) } }
+                .accessibilityLabel("向 AI 提问")
+                .accessibilityHint("输入问题后点发送")
             Button {
                 Task { await send(input) }
             } label: {
-                Image(systemName: "arrow.up")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundColor(MMDesign.onInk)
-                    .frame(width: 40, height: 40)
-                    .background(MMDesign.ink)
-                    .clipShape(Circle())
+                ZStack {
+                    if isLoading {
+                        ProgressView().tint(MMDesign.onInk).scaleEffect(0.8)
+                    } else {
+                        Image(systemName: "arrow.up")
+                            .font(.system(.subheadline, weight: .semibold))
+                            .foregroundColor(MMDesign.onInk)
+                    }
+                }
+                .frame(width: 44, height: 44)
+                .background(MMDesign.ink)
+                .clipShape(Circle())
+                .contentShape(Circle())
             }
             .buttonStyle(MMPressStyle(scale: 0.92))
             .disabled(isLoading || input.trimmingCharacters(in: .whitespaces).isEmpty)
-            .opacity(input.trimmingCharacters(in: .whitespaces).isEmpty ? 0.35 : 1)
+            .opacity(input.trimmingCharacters(in: .whitespaces).isEmpty && !isLoading ? 0.52 : 1)
+            .accessibilityLabel(isLoading ? "AI 正在回答" : "发送问题")
+            .accessibilityHint(input.trimmingCharacters(in: .whitespaces).isEmpty
+                               ? "先输入问题" : "发送给 AI")
         }
         .padding(.leading, 18)
         .padding(.trailing, 6)
@@ -312,13 +373,18 @@ private struct FlowChips: View {
             ForEach(items, id: \.self) { item in
                 Button { action(item) } label: {
                     Text(item)
-                        .font(.system(size: 13.5, weight: .medium))
+                        .font(.system(.footnote, weight: .medium))
                         .foregroundColor(MMDesign.textSecondary)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 40)
-                        .mmGlass(radius: 20)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .mmGlass(radius: 22)
+                        .contentShape(Capsule())
                 }
                 .buttonStyle(MMPressStyle())
+                .accessibilityLabel(item)
+                .accessibilityHint("发送这个预设问题")
             }
         }
     }

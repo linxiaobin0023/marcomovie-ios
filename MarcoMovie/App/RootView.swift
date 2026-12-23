@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// 根视图：五 Tab + 自绘悬浮毛玻璃 dock（还原安卓版 MobileRootShell 的
 /// dockSurface/dockStroke 观感），隐藏系统 TabBar。
@@ -18,6 +19,8 @@ struct RootView: View {
     @State private var favoritesSegment = 0
     /// iOS 16–25 悬浮 dock 显隐状态（二级 Push 页自动隐藏）。
     @StateObject private var legacyDock = LegacyDockState()
+    /// 系统无障碍开关变化时递增，驱动直接读 UIAccessibility 的材质刷新。
+    @State private var accessibilityRevision = 0
 
     private static let hasTabArg: Bool = ProcessInfo.processInfo.arguments.contains("-MMTab")
 
@@ -60,6 +63,19 @@ struct RootView: View {
             }
         }
         .background(MMDesign.bgCanvas.ignoresSafeArea())
+        .environment(\.mmAccessibilityRevision, accessibilityRevision)
+        .onReceive(NotificationCenter.default.publisher(
+            for: UIAccessibility.reduceTransparencyStatusDidChangeNotification)) { _ in
+            accessibilityRevision += 1
+        }
+        .onReceive(NotificationCenter.default.publisher(
+            for: UIAccessibility.reduceMotionStatusDidChangeNotification)) { _ in
+            accessibilityRevision += 1
+        }
+        .onReceive(NotificationCenter.default.publisher(
+            for: UIAccessibility.darkerSystemColorsStatusDidChangeNotification)) { _ in
+            accessibilityRevision += 1
+        }
     }
 
     private func openHistoryTab() {
@@ -78,19 +94,29 @@ struct RootView: View {
     private var officialTabView: some View {
         TabView(selection: $selection) {
             Tab(value: 0) { HomeView() } label: {
-                Image(systemName: "house.fill").accessibilityLabel("首页")
+                Image(systemName: "house.fill")
+                    .accessibilityLabel("首页")
+                    .accessibilityValue(selection == 0 ? "已选中" : "")
             }
             Tab(value: 1) { SearchView() } label: {
-                Image(systemName: "magnifyingglass").accessibilityLabel("搜索")
+                Image(systemName: "magnifyingglass")
+                    .accessibilityLabel("搜索")
+                    .accessibilityValue(selection == 1 ? "已选中" : "")
             }
             Tab(value: 2) { FavoritesView(externalSegment: $favoritesSegment) } label: {
-                Image(systemName: "heart.fill").accessibilityLabel("收藏")
+                Image(systemName: "heart.fill")
+                    .accessibilityLabel("收藏")
+                    .accessibilityValue(selection == 2 ? "已选中" : "")
             }
             Tab(value: 3) { DownloadsView() } label: {
-                Image(systemName: "arrow.down").accessibilityLabel("下载")
+                Image(systemName: "arrow.down")
+                    .accessibilityLabel("下载")
+                    .accessibilityValue(selection == 3 ? "已选中" : "")
             }
             Tab(value: 4) { ProfileView() } label: {
-                Image(systemName: "person.fill").accessibilityLabel("我的")
+                Image(systemName: "person.fill")
+                    .accessibilityLabel("我的")
+                    .accessibilityValue(selection == 4 ? "已选中" : "")
             }
         }
         .tint(MMDesign.textPrimary)
@@ -160,14 +186,18 @@ private struct LegacyFloatingDockView: View {
                             }
                         } label: {
                             Image(systemName: tab.icon)
-                                .font(.system(size: 22, weight: .regular))
+                                .font(MMDesign.Typography.scaled(size: 22, relativeTo: .title2))
                                 .foregroundColor(MMDesign.textPrimary)
                                 .opacity(highlighted == index ? 0 : 1)
                                 .frame(width: itemWidth, height: barHeight)
                                 .contentShape(Rectangle())
+                                .mmDecorative()
                         }
                         .buttonStyle(MMPressStyle(scale: 0.94))
                         .accessibilityLabel(tab.title)
+                        .accessibilityValue(selection == index ? "已选中" : "未选中")
+                        .accessibilityHint(selection == index ? "" : "轻点两下切换到\(tab.title)")
+                        .accessibilityAddTraits(selection == index ? [.isSelected] : [])
                     }
                 }
                 ZStack {
@@ -186,12 +216,13 @@ private struct LegacyFloatingDockView: View {
                         )
                         .shadow(color: .black.opacity(0.16), radius: 12, x: 0, y: 5)
                     Image(systemName: tabs[highlighted].selectedIcon)
-                        .font(.system(size: 31, weight: .semibold))
+                        .font(MMDesign.Typography.scaled(size: 31, weight: .semibold, relativeTo: .largeTitle))
                         .foregroundColor(MMDesign.textPrimary)
                 }
-                .scaleEffect(dockDragging ? 1.04 : 1.0)
+                .scaleEffect(dockDragging && !reduceMotion ? 1.04 : 1.0)
                 .position(x: centerX, y: barHeight / 2)
                 .allowsHitTesting(false)
+                .mmDecorative()
             }
             .frame(height: barHeight)
             .simultaneousGesture(
@@ -217,8 +248,27 @@ private struct LegacyFloatingDockView: View {
                     }
             )
         }
+        .frame(maxWidth: MMDesign.Layout.dockMaxWidth)
         .frame(height: 58)
+        .frame(maxWidth: .infinity, alignment: .center)
         .padding(.horizontal, MMDesign.Space.page)
         .padding(.bottom, 16)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("主导航")
+        .accessibilityValue(tabs[selection].title)
+        .accessibilityAdjustableAction { direction in
+            let next: Int
+            switch direction {
+            case .increment:
+                next = min(selection + 1, tabs.count - 1)
+            case .decrement:
+                next = max(selection - 1, 0)
+            @unknown default:
+                return
+            }
+            withAnimation(reduceMotion ? MMDesign.Motion.fade : MMDesign.Motion.snappy) {
+                selection = next
+            }
+        }
     }
 }

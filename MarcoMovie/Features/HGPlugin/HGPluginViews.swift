@@ -17,6 +17,7 @@ struct HGPluginHubView: View {
             accountSection
             discoverSection
         }
+        .dynamicTypeSize(...DynamicTypeSize.accessibility3)
         .navigationTitle("插件源")
         .mmNavigationBar()
         .task { await loadState() }
@@ -76,15 +77,21 @@ private struct HGLoggedInRows: View {
             avatarCircle(name: user.displayName)
             VStack(alignment: .leading, spacing: 2) {
                 Text(user.displayName)
-                    .font(.system(size: 16, weight: .semibold))
+                    .font(.system(.callout, weight: .semibold))
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
                 Text(user.username.isEmpty ? "已登录" : "@\(user.username) · 已登录")
-                    .font(.system(size: 13))
+                    .font(.system(.footnote))
                     .foregroundColor(MMDesign.textSecondary)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
             }
             Spacer()
         }
         .mmFormRow()
         .padding(.vertical, 6)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(user.displayName)，已登录")
         if spec?.features["favorites"] == true {
             MMFormDivider(inset: 56)
             MMNavRow(title: "云收藏", systemImage: "heart") {
@@ -111,7 +118,7 @@ private struct HGLoggedInRows: View {
 
 private func avatarCircle(name: String) -> some View {
     Text(String(name.prefix(1)))
-        .font(.system(size: 18, weight: .semibold))
+        .font(.system(.headline, weight: .semibold))
         .foregroundColor(MMDesign.onInk)
         .frame(width: 44, height: 44)
         .background(MMDesign.ink)
@@ -153,9 +160,11 @@ struct HGAccountFormView: View {
             }
             if let errorMessage {
                 Text(errorMessage)
-                    .font(.system(size: 13.5))
+                    .font(.system(.footnote))
                     .foregroundColor(MMDesign.danger)
+                    .fixedSize(horizontal: false, vertical: true)
                     .padding(.horizontal, 4)
+                    .accessibilityLabel("提交失败，\(errorMessage)")
             }
             Button {
                 Task { await submit() }
@@ -163,18 +172,21 @@ struct HGAccountFormView: View {
                 HStack(spacing: 8) {
                     if isWorking { ProgressView().tint(MMDesign.onInk) }
                     Text(isWorking ? "处理中…" : (isRegister ? "注册并登录" : "登录"))
-                        .font(.system(size: 16, weight: .semibold))
+                        .font(.system(.callout, weight: .semibold))
                 }
                 .foregroundColor(MMDesign.onInk)
                 .frame(maxWidth: .infinity)
-                .frame(height: 52)
+                .frame(minHeight: 54)
                 .background(MMDesign.ink)
                 .clipShape(Capsule())
-                .opacity(isWorking ? 0.5 : 1)
+                .opacity(isWorking ? 0.62 : 1)
             }
             .buttonStyle(MMPressStyle())
             .disabled(isWorking)
+            .accessibilityLabel(isWorking ? "正在处理" : (isRegister ? "注册并登录" : "登录"))
+            .accessibilityHint(isWorking ? "请稍等" : "提交账号信息")
         }
+        .dynamicTypeSize(...DynamicTypeSize.accessibility3)
         .navigationTitle(source.name)
         .mmNavigationBar()
         .task {
@@ -185,9 +197,11 @@ struct HGAccountFormView: View {
 
     @ViewBuilder
     private func fieldRow(_ field: HGAccountField) -> some View {
-        HStack(spacing: 12) {
+        VStack(alignment: .leading, spacing: 4) {
             Text(field.label)
-                .frame(width: 76, alignment: .leading)
+                .font(.system(.caption, weight: .semibold))
+                .foregroundColor(MMDesign.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
             Group {
                 if field.isSecure {
                     SecureField(field.placeholder, text: binding(field.name))
@@ -196,11 +210,15 @@ struct HGAccountFormView: View {
                         .keyboardType(field.type == "email" ? .emailAddress : .default)
                 }
             }
+            .font(.system(.subheadline))
+            .frame(minHeight: 44)
             .textInputAutocapitalization(.never)
             .disableAutocorrection(true)
+            .accessibilityLabel(field.label)
+            .accessibilityHint(field.placeholder)
         }
         .mmFormRow()
-        .padding(.vertical, 4)
+        .padding(.vertical, 6)
     }
 
     private func binding(_ name: String) -> Binding<String> {
@@ -243,7 +261,11 @@ struct HGAccountItemsView: View {
                     Task { await load() }
                 }
                 .frame(minHeight: 320)
-            } else if loaded, items.isEmpty {
+            } else if !loaded {
+                LoadingView(message: "正在加载…")
+                    .frame(minHeight: 320)
+                    .accessibilityLabel("正在加载")
+            } else if items.isEmpty {
                 EmptyStateView(title: "暂无内容", message: "登录账号下还没有记录。",
                                systemImage: "tray")
                     .frame(minHeight: 320)
@@ -255,6 +277,7 @@ struct HGAccountItemsView: View {
             }
         }
         .mmPageBackground()
+        .dynamicTypeSize(...DynamicTypeSize.accessibility3)
         .navigationTitle(title)
         .mmNavigationBar()
         .task { await load() }
@@ -289,7 +312,9 @@ struct HGTopicsView: View {
                     }
                     .frame(minHeight: 320)
                 } else if !loaded {
-                    ProgressView().frame(maxWidth: .infinity, minHeight: 280)
+                    LoadingView(message: "正在加载…")
+                        .frame(maxWidth: .infinity, minHeight: 280)
+                        .accessibilityLabel("正在加载")
                 } else if topics.isEmpty {
                     EmptyStateView(title: "暂无专题", systemImage: "square.stack.3d.up")
                         .frame(minHeight: 320)
@@ -305,37 +330,43 @@ struct HGTopicsView: View {
                                 .clipped()
                             VStack(alignment: .leading, spacing: 5) {
                                 Text(topic.title)
-                                    .font(.system(size: 16, weight: .semibold))
+                                    .font(.system(.callout, weight: .semibold))
                                     .foregroundColor(MMDesign.textPrimary)
+                                    .lineLimit(2)
                                     .multilineTextAlignment(.leading)
                                 if !topic.intro.isEmpty {
                                     Text(topic.intro)
-                                        .font(.system(size: 13))
+                                        .font(.system(.footnote))
                                         .foregroundColor(MMDesign.textSecondary)
                                         .lineLimit(2)
                                         .multilineTextAlignment(.leading)
                                 }
                                 if topic.videoCount > 0 {
                                     Text("\(topic.videoCount) 部作品")
-                                        .font(.system(size: 12.5))
-                                        .foregroundColor(MMDesign.textTertiary)
+                                        .font(.system(.caption))
+                                        .foregroundColor(MMDesign.textSecondary)
                                 }
                             }
                             Spacer(minLength: 0)
                             Image(systemName: "chevron.right")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundColor(MMDesign.textTertiary.opacity(0.7))
+                                .font(.system(.footnote, weight: .semibold))
+                                .foregroundColor(MMDesign.textSecondary)
                         }
                         .padding(14)
                         .mmCard()
                     }
                     .buttonStyle(MMPressStyle(scale: 0.99))
+                    .accessibilityLabel(topic.videoCount > 0
+                                        ? "\(topic.title)，\(topic.videoCount) 部作品"
+                                        : topic.title)
+                    .accessibilityHint("打开这个专题")
                 }
             }
             .padding(.horizontal, MMDesign.Space.page)
             .padding(.vertical, 12)
         }
         .mmPageBackground()
+        .dynamicTypeSize(...DynamicTypeSize.accessibility3)
         .navigationTitle("专题合集")
         .mmNavigationBar()
         .task { await load() }
@@ -361,8 +392,9 @@ struct HGTopicDetailView: View {
             VStack(alignment: .leading, spacing: 14) {
                 if !topic.intro.isEmpty {
                     Text(topic.intro)
-                        .font(.system(size: 14))
+                        .font(.system(.subheadline))
                         .foregroundColor(MMDesign.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
                         .padding(.horizontal, MMDesign.Space.page)
                 }
                 if let errorMessage {
@@ -371,7 +403,11 @@ struct HGTopicDetailView: View {
                         Task { await load() }
                     }
                     .frame(minHeight: 280)
-                } else if loaded, items.isEmpty {
+                } else if !loaded {
+                    LoadingView(message: "正在加载作品…")
+                        .frame(minHeight: 280)
+                        .accessibilityLabel("正在加载作品")
+                } else if items.isEmpty {
                     EmptyStateView(title: "专题暂无作品", systemImage: "film")
                         .frame(minHeight: 280)
                 } else {
@@ -383,6 +419,7 @@ struct HGTopicDetailView: View {
             .padding(.top, 12)
         }
         .mmPageBackground()
+        .dynamicTypeSize(...DynamicTypeSize.accessibility3)
         .navigationTitle(topic.title)
         .mmNavigationBar()
         .task { await load() }
@@ -415,7 +452,9 @@ struct HGAuthorsView: View {
                     }
                     .frame(minHeight: 280)
                 } else if !loaded {
-                    ProgressView().frame(maxWidth: .infinity, minHeight: 280)
+                    LoadingView(message: "正在加载…")
+                        .frame(maxWidth: .infinity, minHeight: 280)
+                        .accessibilityLabel("正在加载")
                 } else if authors.isEmpty {
                     EmptyStateView(title: "暂无作者", systemImage: "person.2")
                         .frame(minHeight: 280)
@@ -429,9 +468,12 @@ struct HGAuthorsView: View {
                         authorRow(author)
                     }
                     .buttonStyle(MMRowPressStyle())
+                    .accessibilityLabel("\(author.displayName)，\(authorSubtitle(author))")
+                    .accessibilityHint("打开作者页")
                 }
             }
         }
+        .dynamicTypeSize(...DynamicTypeSize.accessibility3)
         .navigationTitle("热门作者")
         .mmNavigationBar()
         .task { await load() }
@@ -442,16 +484,19 @@ struct HGAuthorsView: View {
             avatarCircle(name: author.displayName)
             VStack(alignment: .leading, spacing: 2) {
                 Text(author.displayName)
-                    .font(.system(size: 15.5, weight: .semibold))
+                    .font(.system(.subheadline, weight: .semibold))
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
                 Text(authorSubtitle(author))
-                    .font(.system(size: 13))
+                    .font(.system(.footnote))
                     .foregroundColor(MMDesign.textSecondary)
-                    .lineLimit(1)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
             }
             Spacer(minLength: 0)
             Image(systemName: "chevron.right")
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundColor(MMDesign.textTertiary.opacity(0.7))
+                .font(.system(.footnote, weight: .semibold))
+                .foregroundColor(MMDesign.textSecondary)
         }
         .mmFormRow()
         .padding(.vertical, 6)
@@ -485,6 +530,7 @@ struct HGAuthorView: View {
     @State private var errorMessage: String?
     @State private var following = false
     @State private var followError: String?
+    @State private var loaded = false
 
     var body: some View {
         ScrollView {
@@ -494,37 +540,50 @@ struct HGAuthorView: View {
                         .scaleEffect(1.25)
                     VStack(alignment: .leading, spacing: 4) {
                         Text(author?.displayName ?? fallbackName)
-                            .font(.system(size: 20, weight: .bold))
+                            .font(.system(.title3, weight: .bold))
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                            .accessibilityAddTraits(.isHeader)
                         if let author {
                             Text(authorSubtitle(author))
-                                .font(.system(size: 13))
+                                .font(.system(.footnote))
                                 .foregroundColor(MMDesign.textSecondary)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
                             if !author.sign.isEmpty {
                                 Text(author.sign)
-                                    .font(.system(size: 13))
+                                    .font(.system(.footnote))
                                     .foregroundColor(MMDesign.textSecondary)
                                     .lineLimit(2)
                             }
                         }
                     }
                     Spacer(minLength: 0)
-                    Button(following ? "已关注" : "关注") {
+                    Button {
                         Task { await toggleFollow() }
+                    } label: {
+                        Text(following ? "已关注" : "关注")
+                            .font(.system(.subheadline, weight: .semibold))
+                            .foregroundColor(following ? MMDesign.textPrimary : MMDesign.onInk)
+                            .padding(.horizontal, 18)
+                            .frame(minHeight: 44)
+                            .background(following ? MMDesign.bgSubtle : MMDesign.ink)
+                            .clipShape(Capsule())
+                            .contentShape(Capsule())
                     }
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundColor(following ? MMDesign.textPrimary : MMDesign.onInk)
-                    .padding(.horizontal, 18)
-                    .frame(height: 38)
-                    .background(following ? MMDesign.bgSubtle : MMDesign.ink)
-                    .clipShape(Capsule())
                     .buttonStyle(MMPressStyle())
+                    .accessibilityLabel(following ? "已关注作者" : "关注作者")
+                    .accessibilityHint(following ? "取消关注" : "关注这个作者")
+                    .accessibilityAddTraits(following ? [.isButton, .isSelected] : [.isButton])
                 }
                 .padding(.horizontal, MMDesign.Space.page)
                 if let followError {
                     Text(followError)
-                        .font(.system(size: 13))
+                        .font(.system(.footnote))
                         .foregroundColor(MMDesign.danger)
+                        .fixedSize(horizontal: false, vertical: true)
                         .padding(.horizontal, MMDesign.Space.page)
+                        .accessibilityLabel("关注失败，\(followError)")
                 }
                 if let errorMessage {
                     EmptyStateView(title: "作品加载失败", message: errorMessage,
@@ -532,6 +591,13 @@ struct HGAuthorView: View {
                         Task { await load() }
                     }
                     .frame(minHeight: 260)
+                } else if !loaded {
+                    LoadingView(message: "正在加载作品…")
+                        .frame(minHeight: 260)
+                        .accessibilityLabel("正在加载作品")
+                } else if items.isEmpty {
+                    EmptyStateView(title: "暂无作品", systemImage: "film")
+                        .frame(minHeight: 260)
                 } else {
                     MediaGrid(items: items) { item in
                         DetailView(item: item, source: source)
@@ -542,6 +608,7 @@ struct HGAuthorView: View {
             .padding(.bottom, 40)
         }
         .mmPageBackground()
+        .dynamicTypeSize(...DynamicTypeSize.accessibility3)
         .navigationTitle("作者")
         .mmNavigationBar()
         .task { await load() }
@@ -554,6 +621,7 @@ struct HGAuthorView: View {
             items = try await HGPluginService.shared.authorVideos(
                 config: source, id: authorId, page: 1)
         } catch { errorMessage = error.localizedDescription }
+        loaded = true
     }
 
     private func toggleFollow() async {
@@ -599,7 +667,11 @@ struct HGCommentsView: View {
                                 Task { await load() }
                             }
                             .frame(minHeight: 260)
-                        } else if loaded, comments.isEmpty {
+                        } else if !loaded {
+                            LoadingView(message: "正在加载评论…")
+                                .frame(minHeight: 260)
+                                .accessibilityLabel("正在加载评论")
+                        } else if comments.isEmpty {
                             EmptyStateView(title: "暂无评论", message: "来发表第一条评论。",
                                            systemImage: "text.bubble")
                                 .frame(minHeight: 260)
@@ -607,7 +679,7 @@ struct HGCommentsView: View {
                         ForEach(comments) { comment in
                             HStack(alignment: .top, spacing: 10) {
                                 Text(String(comment.nickname.prefix(1)))
-                                    .font(.system(size: 14, weight: .semibold))
+                                    .font(.system(.subheadline, weight: .semibold))
                                     .foregroundColor(MMDesign.onInk)
                                     .frame(width: 34, height: 34)
                                     .background(MMDesign.ink)
@@ -615,24 +687,27 @@ struct HGCommentsView: View {
                                 VStack(alignment: .leading, spacing: 3) {
                                     HStack(spacing: 8) {
                                         Text(comment.nickname)
-                                            .font(.system(size: 13.5, weight: .semibold))
+                                            .font(.system(.footnote, weight: .semibold))
+                                            .lineLimit(2)
                                         if !comment.time.isEmpty {
                                             Text(comment.time)
-                                                .font(.system(size: 12))
-                                                .foregroundColor(MMDesign.textTertiary)
+                                                .font(.system(.caption))
+                                                .foregroundColor(MMDesign.textSecondary)
                                         }
                                         if comment.likes > 0 {
-                                            Text("♥ \(comment.likes)")
-                                                .font(.system(size: 12))
-                                                .foregroundColor(MMDesign.textTertiary)
+                                            Label("\(comment.likes)", systemImage: "heart.fill")
+                                                .font(.system(.caption))
+                                                .foregroundColor(MMDesign.textSecondary)
                                         }
                                     }
                                     Text(comment.text)
-                                        .font(.system(size: 14.5))
+                                        .font(.system(.subheadline))
                                         .fixedSize(horizontal: false, vertical: true)
                                 }
                                 Spacer(minLength: 0)
                             }
+                            .accessibilityElement(children: .ignore)
+                            .accessibilityLabel(commentAccessibilityLabel(comment))
                         }
                     }
                     .padding(.horizontal, MMDesign.Space.page)
@@ -642,9 +717,11 @@ struct HGCommentsView: View {
                 VStack(spacing: 8) {
                     if let sendError {
                         Text(sendError)
-                            .font(.system(size: 13))
+                            .font(.system(.footnote))
                             .foregroundColor(MMDesign.danger)
+                            .fixedSize(horizontal: false, vertical: true)
                             .frame(maxWidth: .infinity, alignment: .leading)
+                            .accessibilityLabel("评论发送失败，\(sendError)")
                     }
                     HStack(spacing: 10) {
                         TextField(loggedIn ? "写评论…" : "登录后可发表评论",
@@ -653,26 +730,40 @@ struct HGCommentsView: View {
                             .padding(.horizontal, 14)
                             .padding(.vertical, 10)
                             .background(MMDesign.bgSubtle)
+                            .frame(minHeight: 44)
                             .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
                             .disabled(!loggedIn || sending)
-                        Button(sending ? "发送中" : "发送") {
+                            .accessibilityLabel("写评论")
+                            .accessibilityHint(loggedIn ? "输入评论内容" : "登录后可发表评论")
+                        Button {
                             Task { await send() }
+                        } label: {
+                            Text(sending ? "发送中" : "发送")
+                                .font(.system(.subheadline, weight: .semibold))
+                                .foregroundColor(MMDesign.onInk)
+                                .padding(.horizontal, 16)
+                                .frame(minWidth: 64, minHeight: 44)
+                                .background(MMDesign.ink)
+                                .clipShape(Capsule())
+                                .contentShape(Capsule())
                         }
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundColor(MMDesign.onInk)
-                        .padding(.horizontal, 16)
-                        .frame(height: 40)
-                        .background(MMDesign.ink)
-                        .clipShape(Capsule())
                         .disabled(!loggedIn || sending
                                   || draft.trimmingCharacters(in: .whitespaces).isEmpty)
-                        .opacity(loggedIn ? 1 : 0.4)
+                        .opacity(!loggedIn
+                                 || draft.trimmingCharacters(in: .whitespaces).isEmpty
+                                 ? 0.52 : 1)
+                        .accessibilityLabel(sending ? "正在发送评论" : "发送评论")
+                        .accessibilityHint(!loggedIn
+                                           ? "登录后可发表评论"
+                                           : (draft.trimmingCharacters(in: .whitespaces).isEmpty
+                                              ? "先输入评论" : "发表这条评论"))
                     }
                 }
                 .padding(.horizontal, MMDesign.Space.page)
                 .padding(.vertical, 10)
             }
             .mmPageBackground()
+            .dynamicTypeSize(...DynamicTypeSize.accessibility3)
             .navigationTitle("评论 · \(title)")
             .mmNavigationBar()
             .toolbar {
@@ -682,6 +773,14 @@ struct HGCommentsView: View {
             }
             .task { await load() }
         }
+    }
+
+    private func commentAccessibilityLabel(_ comment: HGComment) -> String {
+        var parts = [comment.nickname]
+        if !comment.time.isEmpty { parts.append(comment.time) }
+        if comment.likes > 0 { parts.append("\(comment.likes) 个赞") }
+        parts.append(comment.text)
+        return parts.joined(separator: "，")
     }
 
     private func load() async {

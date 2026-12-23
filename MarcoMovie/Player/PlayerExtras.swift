@@ -257,8 +257,16 @@ struct SubtitleOverlay: View {
     @ObservedObject var timeline: PlaybackTimeline
     var offset: Double = 0
     var fontSize: CGFloat = 17
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.mmAccessibilityRevision) private var accessibilityRevision
+
+    private var backgroundOpacity: Double {
+        if UIAccessibility.isReduceTransparencyEnabled { return 0.92 }
+        return colorSchemeContrast == .increased ? 0.82 : 0.55
+    }
 
     var body: some View {
+        let _ = accessibilityRevision
         VStack {
             Spacer()
             if let cue = SubtitleParser.cue(at: timeline.currentTime + offset, in: cues) {
@@ -266,11 +274,23 @@ struct SubtitleOverlay: View {
                     .font(.system(size: fontSize, weight: .medium))
                     .foregroundColor(.white)
                     .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
                     .padding(.horizontal, 14)
                     .padding(.vertical, 7)
-                    .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 10))
-                    .padding(.horizontal, 32)
+                    .background(.black.opacity(backgroundOpacity),
+                                in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(Color.white.opacity(
+                                colorSchemeContrast == .increased ? 0.55 : 0.12),
+                                          lineWidth: colorSchemeContrast == .increased ? 1 : 0.5)
+                    )
+                    .frame(maxWidth: 760)
+                    .padding(.horizontal, MMDesign.Space.page)
                     .padding(.bottom, 96)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("字幕：\(cue.text)")
+                    .accessibilityAddTraits(.updatesFrequently)
             }
         }
         .allowsHitTesting(false)

@@ -13,6 +13,7 @@ struct DownloadsView: View {
     @State private var addError: String? = nil
     @State private var noticeMessage: String? = nil
     @State private var presentation: LocalPresentation? = nil
+    @State private var showDownloadNotes = false
 
     private struct LocalPresentation: Identifiable {
         let id = UUID()
@@ -26,27 +27,32 @@ struct DownloadsView: View {
                 MMRootHeader(title: "下载") {
                     Button { showAddSheet = true } label: {
                         Image(systemName: "plus")
-                            .font(.system(size: 17, weight: .medium))
+                            .font(.headline.weight(.medium))
                             .foregroundColor(MMDesign.textPrimary)
-                            .frame(width: 42, height: 42)
-                            .mmGlass(radius: 21)
+                            .frame(width: 44, height: 44)
+                            .mmGlass(radius: 22)
+                            .contentShape(Circle())
                     }
                     .buttonStyle(MMPressStyle(scale: 0.92))
                     .accessibilityLabel("添加下载")
+                    .accessibilityHint("添加直链或磁力下载")
                 }
             Group {
                 if store.downloads.isEmpty {
                     ScrollView {
                         VStack(spacing: Theme.spacingL) {
                             EmptyStateView(title: "暂无下载",
-                                           message: "点右上角 + 粘贴直链下载，或在详情页长按剧集下载。",
-                                           systemImage: "arrow.down.circle")
-                                .frame(minHeight: 260)
-                            phaseNotes
+                                           message: "添加直链或磁力链接，或在详情页长按剧集下载。",
+                                           systemImage: "arrow.down.circle",
+                                           actionTitle: "添加下载") {
+                                showAddSheet = true
+                            }
+                            .frame(minHeight: 320)
+                            downloadNotesDisclosure
                                 .padding(.horizontal, MMDesign.Space.page)
                         }
                         .padding(.top, Theme.spacingL)
-                        .padding(.bottom, 120)
+                        .padding(.bottom, MMDesign.Layout.pageBottomInset)
                     }
                 } else {
                     ScrollView {
@@ -63,11 +69,13 @@ struct DownloadsView: View {
                         }
                         .padding(.horizontal, MMDesign.Space.page)
                         .padding(.top, 12)
-                        .padding(.bottom, 120)
+                        .padding(.bottom, MMDesign.Layout.pageBottomInset)
                     }
                 }
             }
             }
+            .mmReadableContentWidth(regularMaxWidth: MMDesign.Layout.formContentMaxWidth)
+            .background(MMDesign.bgCanvas.ignoresSafeArea())
             .mmAnimation(MMDesign.Motion.spring, value: store.downloads.isEmpty)
             .navigationBarHidden(true)
             .mmPageBackground()
@@ -114,23 +122,29 @@ struct DownloadsView: View {
 
     private var addSheet: some View {
         NavigationStack {
-            MMFormPage(bottomInset: 32) {
+            MMFormPage(bottomInset: MMDesign.Layout.sheetBottomInset) {
                 MMSegmented(options: [(0, "直链"), (1, "磁力")], selection: $addKind)
+                    .accessibilityLabel("下载类型")
                 MMFormSection {
-                    MMTextFieldRow(placeholder: "标题（可空）", text: $newTitle)
+                    MMLabeledFieldRow(label: "标题（可空）",
+                                            placeholder: "不填则使用文件名",
+                                            text: $newTitle)
                     MMFormDivider()
-                    MMTextFieldRow(placeholder: addKind == 1 ? "magnet:?xt=urn:btih:…" : "直链 URL（mp4/mkv 等）",
-                                   text: $newURL, keyboard: .URL)
+                    MMLabeledFieldRow(label: addKind == 1 ? "磁力链接" : "直链地址",
+                                            placeholder: addKind == 1 ? "magnet:?xt=urn:btih:…" : "https://…/video.mp4",
+                                            text: $newURL, keyboard: .URL)
                 }
                 if addKind == 1, !TorrentManager.isEngineAvailable {
                     Text("BT 引擎未编入此构建，磁力下载不可用。")
-                        .font(.system(size: 13))
+                        .font(.footnote)
                         .foregroundColor(MMDesign.danger)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 if let addError {
                     Text(addError)
-                        .font(.system(size: 13))
+                        .font(.footnote)
                         .foregroundColor(MMDesign.danger)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
             .onChange(of: newURL) { _ in addError = nil }
@@ -180,16 +194,18 @@ struct DownloadsView: View {
                 }
             }
         }
-        .presentationDetents([.medium])
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
     }
 
     private func downloadRow(_ record: DownloadRecord) -> some View {
         VStack(alignment: .leading, spacing: Theme.spacingS) {
             HStack {
                 Text(record.title)
-                    .font(Theme.cardTitleFont)
-                    .foregroundColor(Theme.primaryText)
-                    .lineLimit(1)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundColor(MMDesign.textPrimary)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
                 Spacer()
                 actionButtons(record)
                 Menu {
@@ -198,47 +214,40 @@ struct DownloadsView: View {
                     }
                 } label: {
                     Image(systemName: "ellipsis")
-                        .font(.system(size: 16, weight: .semibold))
+                        .font(.callout.weight(.semibold))
                         .foregroundColor(MMDesign.textSecondary)
-                        .frame(width: 36, height: 36)
+                        .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
                 }
-                .accessibilityLabel("更多操作")
+                .accessibilityLabel("\(record.title)的更多操作")
+                .accessibilityHint("包含删除下载")
             }
             if record.state == "downloading" || record.state == "paused" || record.state == "pending" {
                 ProgressView(value: min(max(record.progress, 0), 1))
-                    .tint(Theme.accent)
+                    .tint(MMDesign.ink)
+                    .accessibilityLabel("\(record.title)下载进度")
+                    .accessibilityValue("\(Int(min(max(record.progress, 0), 1) * 100))%")
             }
-            HStack(spacing: Theme.spacingS) {
-                Text(stateText(record))
-                if let downloaded = record.downloadedBytes {
-                    Text(sizeText(downloaded, total: record.totalBytes))
-                }
-                if record.state == "downloading", let speed = manager.speeds[record.id], speed > 0 {
-                    Text("\(byteString(Int64(speed)))/s")
-                }
-                if record.isTorrent, let live = torrents.liveInfo[record.id] {
-                    if live.downloadRate > 0 {
-                        Text("\(byteString(live.downloadRate))/s")
-                    }
-                    Text("Peers \(live.peers) · Seeds \(live.seeds)")
-                }
-                Spacer()
+            HStack(alignment: .top, spacing: Theme.spacingS) {
+                Text(metadataText(record))
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 8)
                 if record.state != "completed" {
                     Text("\(Int(min(max(record.progress, 0), 1) * 100))%")
+                        .monospacedDigit()
                 }
             }
-            .font(Theme.captionFont)
-            .foregroundColor(Theme.secondaryText)
+            .font(.caption)
+            .foregroundColor(MMDesign.textSecondary)
             if let notice = record.notice, !notice.isEmpty {
                 Text(notice)
-                    .font(Theme.captionFont)
-                    .foregroundColor(Theme.secondaryText)
-                    .lineLimit(2)
+                    .font(.caption)
+                    .foregroundColor(MMDesign.textSecondary)
+                    .lineLimit(3)
             }
             if record.state == "failed", let message = record.errorMessage {
                 Text(message)
-                    .font(Theme.captionFont)
+                    .font(.caption)
                     .foregroundColor(MMDesign.danger)
                     .lineLimit(2)
             }
@@ -268,32 +277,32 @@ struct DownloadsView: View {
                     }
                 } label: {
                     Image(systemName: "play.circle.fill")
-                        .font(.system(size: 20))
-                        .foregroundColor(canStream ? Theme.accent : MMDesign.textTertiary)
-                        .frame(width: 34, height: 34)
+                        .font(.title3)
+                        .foregroundColor(canStream ? MMDesign.textPrimary : MMDesign.textTertiary)
+                        .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
                 }
-                .accessibilityLabel(canStream ? "边下边播" : "等待元数据")
+                .accessibilityLabel(canStream ? "边下边播 \(record.title)" : "等待 \(record.title) 的元数据")
             }
             Button {
                 manager.pause(record)
             } label: {
                 Image(systemName: "pause.circle")
-                    .font(.system(size: 20))
-                    .frame(width: 34, height: 34)
+                    .font(.title3)
+                    .frame(width: 44, height: 44)
                     .contentShape(Rectangle())
             }
-            .accessibilityLabel("暂停")
+            .accessibilityLabel("暂停下载 \(record.title)")
         case "paused", "failed":
             Button {
                 manager.resume(record)
             } label: {
                 Image(systemName: "play.circle")
-                    .font(.system(size: 20))
-                    .frame(width: 34, height: 34)
+                    .font(.title3)
+                    .frame(width: 44, height: 44)
                     .contentShape(Rectangle())
             }
-            .accessibilityLabel("继续")
+            .accessibilityLabel("继续下载 \(record.title)")
         case "completed":
             if record.fileName != nil {
                 Button {
@@ -306,16 +315,33 @@ struct DownloadsView: View {
                     }
                 } label: {
                     Image(systemName: "play.circle.fill")
-                        .font(.system(size: 20))
-                        .foregroundColor(Theme.accent)
-                        .frame(width: 34, height: 34)
+                        .font(.title3)
+                        .foregroundColor(MMDesign.textPrimary)
+                        .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
                 }
-                .accessibilityLabel("播放")
+                .accessibilityLabel("播放 \(record.title)")
             }
         default:
             EmptyView()
         }
+    }
+
+    private func metadataText(_ record: DownloadRecord) -> String {
+        var parts = [stateText(record)]
+        if let downloaded = record.downloadedBytes {
+            parts.append(sizeText(downloaded, total: record.totalBytes))
+        }
+        if record.state == "downloading", let speed = manager.speeds[record.id], speed > 0 {
+            parts.append("\(byteString(Int64(speed)))/s")
+        }
+        if record.isTorrent, let live = torrents.liveInfo[record.id] {
+            if live.downloadRate > 0 {
+                parts.append("\(byteString(live.downloadRate))/s")
+            }
+            parts.append("Peers \(live.peers) · Seeds \(live.seeds)")
+        }
+        return parts.joined(separator: " · ")
     }
 
     private func stateText(_ record: DownloadRecord) -> String {
@@ -340,22 +366,64 @@ struct DownloadsView: View {
         ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
     }
 
+    private var downloadNotesDisclosure: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                withMMAnimation(MMDesign.Motion.spring) { showDownloadNotes.toggle() }
+            } label: {
+                HStack(spacing: 10) {
+                    Text("下载说明")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(MMDesign.textPrimary)
+                    Spacer(minLength: 0)
+                    Image(systemName: "chevron.down")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(MMDesign.textSecondary)
+                        .rotationEffect(.degrees(showDownloadNotes ? 180 : 0))
+                        .accessibilityHidden(true)
+                }
+                .padding(.horizontal, 16)
+                .frame(minHeight: 54)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(MMRowPressStyle())
+            .accessibilityLabel("下载说明")
+            .accessibilityValue(showDownloadNotes ? "已展开" : "已折叠")
+            .accessibilityHint(showDownloadNotes ? "收起说明" : "展开说明")
+            if showDownloadNotes {
+                MMFormDivider()
+                phaseNotesBody
+                    .padding(16)
+            }
+        }
+        .background(MMDesign.bgCard)
+        .clipShape(RoundedRectangle(cornerRadius: MMDesign.Radius.card, style: .continuous))
+    }
+
     private var phaseNotes: some View {
         VStack(alignment: .leading, spacing: Theme.spacingS) {
             Text("下载说明")
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundColor(Theme.primaryText)
+                .font(.subheadline.weight(.semibold))
+                .foregroundColor(MMDesign.textPrimary)
+                .accessibilityAddTraits(.isHeader)
+            phaseNotesBody
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(16)
+        .background(MMDesign.bgCard)
+        .clipShape(RoundedRectangle(cornerRadius: MMDesign.Radius.card, style: .continuous))
+    }
+
+    private var phaseNotesBody: some View {
+        VStack(alignment: .leading, spacing: Theme.spacingS) {
             Text("• HTTP 直链后台下载，支持暂停/断点续传；开启设置里的后台保活后，下载中自动静音保活。")
             Text("• m3u8 分片下载：分片落盘合并为本地播放列表，支持暂停/续传；直播流与不支持的加密会明确报错。")
             Text("• 完成文件保存在 Documents/Downloads，可在本页直接播放。")
             Text("• 磁力/BT 经 libtorrent 本地下载，支持边下边播（顺序下载+首尾片优先）；点播放按钮即播，缓冲不足时自动等待。")
             Text("• BT 下载中同样自动静音保活（需设置开启）；做种在下载完成后继续，删除任务即停止。")
         }
-        .font(Theme.captionFont)
-        .foregroundColor(Theme.secondaryText)
+        .font(.caption)
+        .foregroundColor(MMDesign.textSecondary)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(16)
-        .background(MMDesign.bgCard)
-        .clipShape(RoundedRectangle(cornerRadius: MMDesign.Radius.card))
     }
 }

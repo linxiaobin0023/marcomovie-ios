@@ -6,6 +6,7 @@ struct SearchView: View {
     /// 推入版（首页/AI/榜单跳入）：不自带 NavigationStack，显示系统返回。
     var embedded: Bool = false
     @EnvironmentObject private var store: AppStore
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     @State private var keyword = ""
     @State private var scope = 1 // 0 当前源 / 1 全部源
@@ -189,6 +190,8 @@ struct SearchView: View {
                 }
                 content
             }
+            .mmReadableContentWidth(regularMaxWidth: MMDesign.Layout.readableContentMaxWidth)
+            .background(MMDesign.bgCanvas.ignoresSafeArea())
             .navigationBarHidden(!embedded)
             .navigationTitle(embedded ? "搜索" : "")
             .toolbarBackground(embedded ? .visible : .hidden, for: .navigationBar)
@@ -249,23 +252,30 @@ struct SearchView: View {
     private var searchField: some View {
         HStack(spacing: 8) {
             Image(systemName: "magnifyingglass")
-                .font(.system(size: 15, weight: .medium))
-                .foregroundColor(MMDesign.textTertiary)
+                .font(.subheadline.weight(.medium))
+                .foregroundColor(MMDesign.textSecondary)
+                .accessibilityHidden(true)
             TextField("输入关键词", text: $keyword)
-                .font(.system(size: 15))
+                .font(.subheadline)
                 .foregroundColor(MMDesign.textPrimary)
                 .submitLabel(.search)
                 .onSubmit { triggerSearch() }
+                .accessibilityLabel("搜索关键词")
+                .accessibilityHint(scope == 1 ? "在全部源中搜索" : "在当前源中搜索")
             if !keyword.isEmpty {
                 Button { clearSearch() } label: {
                     Image(systemName: "xmark.circle.fill")
-                        .foregroundColor(MMDesign.textTertiary)
+                        .font(.headline)
+                        .foregroundColor(MMDesign.textSecondary)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
-                .accessibilityLabel("清空")
+                .accessibilityLabel("清空搜索关键词")
             }
         }
-        .padding(.horizontal, 18)
-        .frame(height: 50)
+        .padding(.leading, 18)
+        .padding(.trailing, keyword.isEmpty ? 18 : 4)
+        .frame(minHeight: 50)
         .mmGlass(radius: 25)
         .padding(.horizontal, MMDesign.Space.page)
         .padding(.bottom, 4)
@@ -284,23 +294,28 @@ struct SearchView: View {
                             ProgressView().scaleEffect(0.8)
                         } else {
                             Image(systemName: "sparkles")
-                                .font(.system(size: 13, weight: .medium))
+                                .font(.footnote.weight(.medium))
+                                .accessibilityHidden(true)
                         }
                         Text(aiLoading ? "AI 理解中…" : "AI 理解这句话")
-                            .font(.system(size: 13, weight: .semibold))
+                            .font(.footnote.weight(.semibold))
                     }
                     .foregroundColor(MMDesign.textPrimary)
-                    .frame(height: 34)
                     .padding(.horizontal, 14)
-                    .mmGlass(radius: 17)
+                    .padding(.vertical, 8)
+                    .frame(minHeight: 44)
+                    .mmGlass(radius: 22)
+                    .contentShape(Capsule())
                 }
                 .buttonStyle(MMPressStyle())
                 .disabled(aiLoading || keyword.trimmingCharacters(in: .whitespaces).isEmpty)
                 .opacity(keyword.trimmingCharacters(in: .whitespaces).isEmpty ? 0.45 : 1)
+                .accessibilityLabel(aiLoading ? "AI 正在理解搜索内容" : "用 AI 理解这句话")
+                .accessibilityHint("把自然语言描述转换成可搜索的关键词")
                 Text("如：想看诺兰那种烧脑的")
-                    .font(.system(size: 12.5))
-                    .foregroundColor(MMDesign.textTertiary)
-                    .lineLimit(1)
+                    .font(.caption)
+                    .foregroundColor(MMDesign.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
             }
             if !aiKeywords.isEmpty {
@@ -393,7 +408,7 @@ struct SearchView: View {
                     }
                 }
                 .padding(.top, Theme.spacingS)
-                .padding(.bottom, embedded ? 24 : 110)
+                .padding(.bottom, embedded ? MMDesign.Layout.sheetBottomInset : MMDesign.Layout.pageBottomInset)
             }
             .refreshable { await search() }
         }
@@ -423,19 +438,22 @@ struct SearchView: View {
                         HStack(spacing: Theme.spacingS) {
                             ProgressView()
                             Text("正在搜索 \(aggregateTotalSources) 个源…已出 \(aggregateCards.count) 条")
-                                .font(Theme.captionFont)
-                                .foregroundColor(Theme.secondaryText)
+                                .font(.caption)
+                                .foregroundColor(MMDesign.textSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .accessibilityLabel("正在搜索 \(aggregateTotalSources) 个源，已出 \(aggregateCards.count) 条结果")
                         }
                         .padding(.horizontal, Theme.spacingL)
                     } else if let notice = aggregateSummary.userNotice {
                         Text(notice)
-                            .font(Theme.captionFont)
-                            .foregroundColor(Theme.secondaryText)
+                            .font(.caption)
+                            .foregroundColor(MMDesign.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
                             .padding(.horizontal, Theme.spacingL)
                     }
                     LazyVGrid(columns: Array(
                         repeating: GridItem(.flexible(), spacing: MMDesign.Space.grid),
-                        count: 3),
+                        count: horizontalSizeClass == .regular ? 5 : 3),
                               spacing: 20) {
                         ForEach(aggregateCards) { card in
                             aggregateCardView(card)
@@ -451,7 +469,7 @@ struct SearchView: View {
                     }
                 }
                 .padding(.top, Theme.spacingM)
-                .padding(.bottom, embedded ? 24 : 110)
+                .padding(.bottom, embedded ? MMDesign.Layout.sheetBottomInset : MMDesign.Layout.pageBottomInset)
             }
             .refreshable { await search(forceRefresh: true) }
         }
@@ -472,23 +490,44 @@ struct SearchView: View {
                 MediaCard(item: displayItem)
             }
             .buttonStyle(MMPressStyle(scale: 0.97))
+            .accessibilityLabel(aggregateAccessibilityLabel(card: card, item: displayItem, sourceCount: sourceCount))
+            .accessibilityHint("打开详情")
             if card.entries.count > 1 {
                 Button {
                     sourcePickerCard = card
                 } label: {
                     Text(sourceCount > 1 ? "\(sourceCount) 个源" : "\(card.entries.count) 条")
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.caption2.weight(.semibold))
                         .foregroundColor(MMDesign.textPrimary)
+                        .lineLimit(1)
                         .padding(.horizontal, 8)
-                        .frame(height: 22)
-                        .background(MMDesign.bgCard.opacity(0.92), in: Capsule())
+                        .padding(.vertical, 4)
+                        .frame(minHeight: 22)
+                        .background(MMDesign.bgCard.opacity(0.96), in: Capsule())
                         .overlay(Capsule().stroke(MMDesign.hairline, lineWidth: 0.5))
+                        .frame(minWidth: 44, minHeight: 44, alignment: .topTrailing)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(MMPressStyle())
-                .padding(6)
+                .padding(2)
                 .accessibilityLabel("选择来源，共 \(card.entries.count) 个入口")
+                .accessibilityHint("同一部剧在多个源都有，打开来源列表")
             }
         }
+    }
+
+    private func aggregateAccessibilityLabel(card: AggregatedSearchCard,
+                                             item: MediaItem,
+                                             sourceCount: Int) -> String {
+        var parts = [card.title]
+        parts += [item.year, item.area, item.typeName, item.remarks]
+            .compactMap { $0 }.filter { !$0.isEmpty }
+        if sourceCount > 1 {
+            parts.append("\(sourceCount) 个源")
+        } else if card.entries.count > 1 {
+            parts.append("\(card.entries.count) 条入口")
+        }
+        return parts.joined(separator: "，")
     }
 
     private func entryPickerLabel(_ entry: AggregatedSearchCard.Entry) -> String {

@@ -10,6 +10,8 @@ struct DetailView: View {
 
     @EnvironmentObject private var store: AppStore
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     @State private var detail: MediaDetail? = nil
     @State private var detailLoadError: String? = nil
@@ -193,41 +195,52 @@ struct DetailView: View {
     /// 插件源增量入口：作者页 + 评论区（仅 hgPlugin 源）。
     @ViewBuilder
     private func hgPluginSection(_ detail: MediaDetail) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 14) {
             Text("插件源")
-                .font(.system(size: 17, weight: .semibold))
+                .font(.system(.headline, weight: .semibold))
                 .foregroundColor(.white)
-            HStack(spacing: 10) {
+                .accessibilityAddTraits(.isHeader)
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 132), spacing: 10)],
+                      alignment: .leading, spacing: 10) {
                 if let authorId = detail.authorId {
                     NavigationLink {
                         HGAuthorView(source: source, authorId: authorId,
                                      fallbackName: detail.authorName ?? "作者")
                     } label: {
                         Label(detail.authorName ?? "作者", systemImage: "person.crop.circle")
-                            .font(.system(size: 14, weight: .medium))
+                            .font(.system(.subheadline, weight: .medium))
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
                             .foregroundColor(.white)
                             .padding(.horizontal, 16)
-                            .frame(height: 42)
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                             .background(Color.white.opacity(0.14))
                             .clipShape(Capsule())
+                            .contentShape(Capsule())
                     }
                     .buttonStyle(MMPressStyle())
+                    .accessibilityLabel("作者 \(detail.authorName ?? "作者")")
+                    .accessibilityHint("打开作者页")
                 }
                 Button {
                     showHGComments = true
                 } label: {
                     Label("评论", systemImage: "text.bubble")
-                        .font(.system(size: 14, weight: .medium))
+                        .font(.system(.subheadline, weight: .medium))
                         .foregroundColor(.white)
                         .padding(.horizontal, 16)
-                        .frame(height: 42)
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                         .background(Color.white.opacity(0.14))
                         .clipShape(Capsule())
+                        .contentShape(Capsule())
                 }
                 .buttonStyle(MMPressStyle())
+                .accessibilityLabel("评论")
+                .accessibilityHint("打开评论区")
             }
         }
         .padding(.horizontal, MMDesign.Space.page)
+        .padding(.top, MMDesign.Space.section)
     }
 
     private var displayItem: MediaItem { detail?.item ?? item }
@@ -236,7 +249,9 @@ struct DetailView: View {
     var body: some View {
         ZStack(alignment: .topLeading) {
             ScrollView {
-                VStack(alignment: .leading, spacing: Theme.spacingL) {
+                // 分区只由各 section 的 30pt 顶距计一次，避免外层 spacing
+                // 与 section padding 双重计数（旧实际 50/50/42）。
+                VStack(alignment: .leading, spacing: 0) {
                     header
                     if let tmdb = tmdb {
                         tmdbSection(tmdb)
@@ -244,12 +259,15 @@ struct DetailView: View {
                     if isLoading && detail == nil {
                         LoadingView(message: "加载详情…")
                             .frame(minHeight: 200)
+                            .padding(.top, MMDesign.Space.section)
+                            .accessibilityLabel("正在加载详情")
                     } else if let detail = detail {
                         if detail.lines.isEmpty {
                             EmptyStateView(title: "暂无播放线路",
                                            message: "该条目没有返回可播放的线路。",
                                            systemImage: "play.slash")
                                 .frame(minHeight: 200)
+                                .padding(.top, MMDesign.Space.section)
                         } else {
                             linesPicker(detail)
                             if detail.lines.indices.contains(selectedLineIndex) {
@@ -272,6 +290,7 @@ struct DetailView: View {
                             Task { await retryDetailAndAutoPlay(autoplay: false) }
                         }
                         .frame(minHeight: 220)
+                        .padding(.top, MMDesign.Space.section)
                     }
                 }
                 .padding(.bottom, 48)
@@ -292,7 +311,7 @@ struct DetailView: View {
                 .opacity(backButtonObscured ? 0 : 1)
                 .allowsHitTesting(!backButtonObscured)
                 .accessibilityHidden(backButtonObscured)
-                .animation(.easeOut(duration: 0.18), value: backButtonObscured)
+                .mmAnimation(.easeOut(duration: 0.18), value: backButtonObscured)
                 .padding(.leading, MMDesign.Space.page)
                 .padding(.top, 6)
         }
@@ -319,9 +338,12 @@ struct DetailView: View {
             }
         }
         // 浮层出现零延迟：此前 0.28s fade 淡入，用户感知「没第一时间显示」。
-        .animation(.easeOut(duration: 0.1), value: resolvingEpisodeId)
-        .animation(.easeOut(duration: 0.1), value: isLoading)
+        .mmAnimation(.easeOut(duration: 0.1), value: resolvingEpisodeId)
+        .mmAnimation(.easeOut(duration: 0.1), value: isLoading)
         .preferredColorScheme(.dark)
+        // 详情核心文字随 Dynamic Type 缩放；上限 AX3，避免 Hero/小窗
+        // 在极端字号下互相遮挡。VoiceOver 标签不受此上限影响。
+        .dynamicTypeSize(...DynamicTypeSize.accessibility3)
         .alert("出错了", isPresented: errorBinding) {
             if let retry = quarantinedRetry {
                 Button("解除隔离并重试") {
@@ -639,7 +661,7 @@ struct DetailView: View {
     private var backButton: some View {
         Button { dismiss() } label: {
             Image(systemName: "chevron.left")
-                .font(.system(size: 17, weight: .semibold))
+                .font(.system(.headline, weight: .semibold))
                 .foregroundColor(.white)
                 .frame(width: 44, height: 44)
                 .mmPlayerGlass(radius: 22)
@@ -664,7 +686,7 @@ struct DetailView: View {
                 .init(color: .black, location: 1),
             ],
             startPoint: .top, endPoint: .bottom)
-            .animation(.easeInOut(duration: 0.6), value: posterDominantKey)
+            .mmAnimation(.easeInOut(duration: 0.6), value: posterDominantKey)
     }
 
     /// Hero 底部收尾色，与背景渐变中段同色，海报下沿融入背景。
@@ -678,7 +700,7 @@ struct DetailView: View {
         Task {
             guard let color = await PosterColorExtractor.dominantColorAsync(for: image, cacheKey: cacheKey)
             else { return }
-            withAnimation(.easeInOut(duration: 0.6)) {
+            withMMAnimation(.easeInOut(duration: 0.6)) {
                 posterDominant = color
                 posterDominantKey = cacheKey
             }
@@ -726,7 +748,7 @@ struct DetailView: View {
                                startPoint: .top, endPoint: .bottom)
                     .frame(height: inline == nil ? 430 : 330)
                     .allowsHitTesting(false)
-                    .animation(.easeInOut(duration: 0.6), value: posterDominantKey)
+                    .mmAnimation(.easeInOut(duration: 0.6), value: posterDominantKey)
                 if let inline {
                     InlineMiniPlayer(
                         session: playerSession,
@@ -807,7 +829,11 @@ struct DetailView: View {
                     // onAppear，参数必为当前集；全屏返回同步沿用同一 id，
                     // 不重建、不断播。
                     .id(inline.id)
-                    .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .center)).combined(with: .offset(y: 10)))
+                    // 小窗控件字号上限 AX1，避免遮挡画面；标签/热区仍完整。
+                    .dynamicTypeSize(...DynamicTypeSize.accessibility1)
+                    .transition(reduceMotion
+                                ? .opacity
+                                : .opacity.combined(with: .scale(scale: 0.94, anchor: .center)).combined(with: .offset(y: 10)))
                 }
             }
 
@@ -817,54 +843,30 @@ struct DetailView: View {
                     DoubanRatingBadge(title: displayItem.title, year: displayItem.year)
                     if let tmdb, tmdb.rating > 0 {
                         HStack(spacing: 5) {
-                            Text("TMDB").font(.system(size: 11.5, weight: .bold))
-                            Image(systemName: "star.fill").font(.system(size: 11))
+                            Text("TMDB").font(.system(.caption2, weight: .bold))
+                            Image(systemName: "star.fill").font(.system(.caption2))
                             Text(String(format: "%.1f", tmdb.rating))
-                                .font(.system(size: 14, weight: .bold)).monospacedDigit()
+                                .font(.system(.subheadline, weight: .bold)).monospacedDigit()
                         }
                         .foregroundColor(.white)
-                        .padding(.horizontal, 10).frame(height: 26)
+                        .padding(.horizontal, 10).frame(minHeight: 28)
                         .background(.white.opacity(0.16), in: Capsule())
                     }
                 }
                 Text(displayItem.title)
-                    .font(.system(size: 36, weight: .bold)).tracking(-0.6)
+                    .font(.system(.largeTitle, weight: .bold)).tracking(-0.6)
                     .foregroundColor(.white)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityAddTraits(.isHeader)
                     .padding(.top, 12)
-                HStack(spacing: 10) {
-                    // 源下拉收进元信息行：切换线路不占版面。
-                    if let detail, detail.lines.count > 1,
-                       detail.lines.indices.contains(selectedLineIndex) {
-                        Menu {
-                            ForEach(Array(detail.lines.enumerated()), id: \.offset) { index, line in
-                                Button {
-                                    selectLineByUser(at: index)
-                                } label: {
-                                    if index == selectedLineIndex {
-                                        Label(line.name, systemImage: "checkmark")
-                                    } else {
-                                        Text(line.name)
-                                    }
-                                }
-                            }
-                        } label: {
-                            HStack(spacing: 4) {
-                                Text(detail.lines[selectedLineIndex].name)
-                                    .lineLimit(1)
-                                Image(systemName: "chevron.down")
-                                    .font(.system(size: 10, weight: .bold))
-                            }
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 11).frame(height: 28)
-                            .background(.white.opacity(0.16), in: Capsule())
-                        }
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 10) {
+                        detailSourceMenu
+                        detailMetaText
                     }
-                    if let meta = metaLine {
-                        Text(meta)
-                            .font(.system(size: 13.5, weight: .medium))
-                            .foregroundColor(.white.opacity(0.65))
-                            .lineLimit(1)
+                    VStack(alignment: .leading, spacing: 8) {
+                        detailSourceMenu
+                        detailMetaText
                     }
                 }
                 .padding(.top, 10)
@@ -892,22 +894,36 @@ struct DetailView: View {
                                     .tint(.black)
                                     .frame(width: 20, height: 20)
                             } else { Image(systemName: "play.fill") }
-                            Text(historyRecord.map(continueLabel) ?? "播放").lineLimit(1)
+                            Text(historyRecord.map(continueLabel) ?? "播放")
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
                         }
-                        .font(.system(size: 16, weight: .semibold))
+                        .font(.system(.callout, weight: .semibold))
                         .foregroundColor(.black)
-                        .frame(maxWidth: .infinity).frame(height: 54)
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 10)
+                        .frame(maxWidth: .infinity, minHeight: 54)
                         .background(.white).clipShape(Capsule())
                     }
                     .buttonStyle(MMPressStyle())
-                    glassIcon(isFavorite ? "heart.fill" : "heart", label: "收藏") {
+                    .accessibilityLabel(isContinueLoading
+                                        ? "正在准备播放"
+                                        : (historyRecord.map(continueLabel) ?? "播放"))
+                    .accessibilityHint("在详情小窗中播放")
+                    glassIcon(isFavorite ? "heart.fill" : "heart",
+                              label: isFavorite ? "取消收藏" : "收藏",
+                              hint: isFavorite ? "从收藏中移除" : "加入收藏",
+                              isSelected: isFavorite) {
                         store.toggleFavorite(item: displayItem, source: source)
                     }
                 }
                 .padding(.top, 22)
-                // 小圆钮组：换源 / 下载 / 追更（+ AI 问答）
-                HStack(spacing: 10) {
-                    smallAction("arrow.triangle.2.circlepath", "换源") {
+                // 小圆钮组：换源 / 下载 / 追更（+ AI 问答）；大字体自动换行。
+                LazyVGrid(columns: [GridItem(.adaptive(
+                    minimum: dynamicTypeSize.isAccessibilitySize ? 150 : 104,
+                    maximum: dynamicTypeSize.isAccessibilitySize ? 200 : 150), spacing: 10)],
+                          alignment: .leading, spacing: 10) {
+                    smallAction("arrow.triangle.2.circlepath", "换源", hint: "切换到下一条线路") {
                         guard let detail, detail.lines.count > 1 else {
                             noticeMessage = detail == nil
                                 ? "详情还没加载完，稍后再换源。"
@@ -918,7 +934,8 @@ struct DetailView: View {
                         selectLineByUser(at: nextIndex, showNoticeIfIdle: true)
                     }
                     smallAction("arrow.down.circle",
-                                downloadingEpisodeId != nil ? "解析中…" : "下载") {
+                                downloadingEpisodeId != nil ? "解析中…" : "下载",
+                                hint: "下载当前剧集") {
                         guard downloadingEpisodeId == nil else { return }
                         if let episode = currentEpisode() {
                             Task { await download(episode) }
@@ -929,7 +946,9 @@ struct DetailView: View {
                         }
                     }
                     smallAction(followReminder ? "bell.fill" : "bell",
-                                followReminder ? "已追更" : "追更") {
+                                followReminder ? "已追更" : "追更",
+                                hint: followReminder ? "取消追更提醒" : "有新集时提醒",
+                                isSelected: followReminder) {
                         followReminder.toggle()
                         UserDefaults.standard.set(followReminder, forKey: followKey)
                         if followReminder {
@@ -952,9 +971,8 @@ struct DetailView: View {
                         }
                     }
                     if AIService.isEnabled {
-                        smallAction("sparkles", "AI问答") { showAIQA = true }
+                        smallAction("sparkles", "AI问答", hint: "询问剧情相关问题") { showAIQA = true }
                     }
-                    Spacer()
                 }
                 .padding(.top, 12)
                 .onAppear {
@@ -963,8 +981,8 @@ struct DetailView: View {
                 if let description = displayItem.description ?? tmdb?.overview,
                    !description.isEmpty {
                     Text(description)
-                        .font(.system(size: 14.5)).lineSpacing(5)
-                        .foregroundColor(.white.opacity(0.72))
+                        .font(.system(.subheadline)).lineSpacing(5)
+                        .foregroundColor(.white.opacity(0.82))
                         .lineLimit(4)
                         .padding(.top, 20)
                 }
@@ -974,34 +992,94 @@ struct DetailView: View {
         }
     }
 
-    private func glassIcon(_ icon: String, label: String = "", action: @escaping () -> Void) -> some View {
+    @ViewBuilder
+    private var detailSourceMenu: some View {
+        if let detail, detail.lines.count > 1,
+           detail.lines.indices.contains(selectedLineIndex) {
+            Menu {
+                ForEach(Array(detail.lines.enumerated()), id: \.offset) { index, line in
+                    Button {
+                        selectLineByUser(at: index)
+                    } label: {
+                        if index == selectedLineIndex {
+                            Label(line.name, systemImage: "checkmark")
+                        } else {
+                            Text(line.name)
+                        }
+                    }
+                    .accessibilityLabel(line.name)
+                    .accessibilityAddTraits(index == selectedLineIndex
+                                            ? [.isButton, .isSelected] : [.isButton])
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Text(detail.lines[selectedLineIndex].name)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                    Image(systemName: "chevron.down")
+                        .font(.system(.caption2, weight: .bold))
+                }
+                .font(.system(.footnote, weight: .semibold))
+                .foregroundColor(.white)
+                .padding(.horizontal, 11)
+                .frame(minHeight: 44)
+                .background(.white.opacity(0.16), in: Capsule())
+                .contentShape(Capsule())
+            }
+            .accessibilityLabel("当前线路 \(detail.lines[selectedLineIndex].name)")
+            .accessibilityHint("打开线路选择")
+        }
+    }
+
+    @ViewBuilder
+    private var detailMetaText: some View {
+        if let meta = metaLine {
+            Text(meta)
+                .font(.system(.footnote, weight: .medium))
+                .foregroundColor(.white.opacity(0.78))
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func glassIcon(_ icon: String, label: String = "", hint: String? = nil,
+                           isSelected: Bool = false,
+                           action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: icon)
-                .font(.system(size: 18, weight: .medium))
+                .font(.system(.headline, weight: .medium))
                 .foregroundColor(.white)
                 .frame(width: 54, height: 54)
                 .mmPlayerGlass(radius: 27)
         }
         .buttonStyle(MMPressStyle(scale: 0.92))
         .accessibilityLabel(label)
+        .accessibilityHint(hint ?? "")
+        .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : [.isButton])
     }
 
     private var followKey: String { "mm.follow.\(source.id.uuidString).\(item.id)" }
 
     private func smallAction(_ icon: String, _ title: String,
+                             hint: String? = nil, isSelected: Bool = false,
                              action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 6) {
-                Image(systemName: icon).font(.system(size: 14, weight: .medium))
-                Text(title).font(.system(size: 13, weight: .semibold))
+                Image(systemName: icon).font(.system(.subheadline, weight: .medium))
+                Text(title)
+                    .font(.system(.footnote, weight: .semibold))
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
             }
             .foregroundColor(.white)
-            .padding(.horizontal, 14).frame(height: 40)
-            .mmPlayerGlass(radius: 20)
+            .padding(.horizontal, 14)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .mmPlayerGlass(radius: 22)
             .contentShape(Capsule())
         }
         .buttonStyle(MMPressStyle(scale: 0.95))
         .accessibilityLabel(title)
+        .accessibilityHint(hint ?? "")
+        .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : [.isButton])
     }
 
     /// 当前集：小窗在播 > 历史集 > 当前线路首集（下载按钮用）。
@@ -1024,26 +1102,26 @@ struct DetailView: View {
         }
     }
 
-    /// 清晰度分级颜色：优先以实测解码分辨率为准，未播放前按源站线路名做参考着色。
+    /// 推荐徽章中性灰阶：不以颜色冒充线路可用状态。
     private static func tierColor(_ name: String, verified: VideoStreamInfo? = nil) -> Color {
         if let verified, verified.hasResolution {
             switch verified.resolutionTier {
-            case 4...: return Color(red: 0.90, green: 0.72, blue: 0.25) // 真 4K/8K 金
-            case 2...3: return Color(red: 0.45, green: 0.68, blue: 0.92) // 2K/1080P 蓝
-            case 1: return Color.white.opacity(0.55)                     // 720P 灰
-            default: return Color.white.opacity(0.38)
+            case 4...: return Color.white
+            case 2...3: return Color.white.opacity(0.82)
+            case 1: return Color.white.opacity(0.68)
+            default: return Color.white.opacity(0.52)
             }
         }
         let upper = name.uppercased()
         if upper.contains("杜比") || upper.contains("臻彩") || upper.contains("HDR")
             || upper.contains("4K") || upper.contains("2160") || upper.contains("蓝光") {
-            return Color(red: 0.85, green: 0.68, blue: 0.25)
+            return Color.white
         }
         if upper.contains("2K") || upper.contains("1440") || upper.contains("1080") || upper.contains("超清") {
-            return Color(red: 0.45, green: 0.62, blue: 0.85)
+            return Color.white.opacity(0.82)
         }
-        if upper.contains("720") || upper.contains("高清") { return Color.white.opacity(0.55) }
-        return MMDesign.success
+        if upper.contains("720") || upper.contains("高清") { return Color.white.opacity(0.68) }
+        return Color.white.opacity(0.52)
     }
 
     /// 推荐线路：清晰度最高者（杜比/臻彩/HDR/4K > 2K/1080 > 720 > 高清 > 首条）。
@@ -1060,10 +1138,31 @@ struct DetailView: View {
         return lines.indices.max(by: { score(lines[$0].name) < score(lines[$1].name) }) ?? 0
     }
 
+    private func lineAccessibilityLabel(line: PlayLine, index: Int,
+                                        recommended: Bool) -> String {
+        var parts = [line.name]
+        if selectedLineIndex == index { parts.append("当前线路") }
+        if recommended { parts.append("推荐") }
+        if let verified = verifiedStreamInfoByLine[line.name],
+           let resolution = verified.resolutionLabel {
+            let range = verified.dynamicRangeBadge(lineHint: line.name)
+            parts.append("实测 \(resolution)\(range.map { " \($0)" } ?? "")")
+        }
+        if let probe = lineSpeeds[line.name] {
+            switch probe {
+            case .reachable(let ms): parts.append("响应 \(ms) 毫秒")
+            case .failed(let code):
+                parts.append(code.map { "响应失败，状态码 \($0)" } ?? "响应超时")
+            }
+        }
+        return parts.joined(separator: "，")
+    }
+
     private func linesPicker(_ detail: MediaDetail) -> some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text("清晰度 / 线路").font(.system(size: 17, weight: .semibold)).foregroundColor(.white)
+                Text("清晰度 / 线路").font(.system(.headline, weight: .semibold)).foregroundColor(.white)
+                    .accessibilityAddTraits(.isHeader)
                 Spacer()
                 if detail.lines.count > 1 {
                     Button {
@@ -1073,18 +1172,19 @@ struct DetailView: View {
                             if isTestingLineSpeeds {
                                 ProgressView().tint(.white).scaleEffect(0.65)
                             } else {
-                                Image(systemName: "speedometer").font(.system(size: 12, weight: .semibold))
+                                Image(systemName: "speedometer").font(.system(.caption, weight: .semibold))
                             }
                             Text(isTestingLineSpeeds ? "检测中…" : (lineSpeeds.isEmpty ? "测响应" : "重测"))
-                                .font(.system(size: 12, weight: .semibold))
+                                .font(.system(.caption, weight: .semibold))
                         }
                         .foregroundColor(.white.opacity(0.88))
-                        .padding(.horizontal, 10).frame(height: 28)
+                        .padding(.horizontal, 12).frame(minHeight: 44)
                         .background(.white.opacity(0.12), in: Capsule())
                     }
                     .buttonStyle(MMPressStyle(scale: 0.95))
                     .disabled(isTestingLineSpeeds)
-                    .accessibilityLabel("测试各线路首包响应延迟")
+                    .accessibilityLabel(isTestingLineSpeeds ? "正在测试各线路响应" : "测试各线路首包响应延迟")
+                    .accessibilityHint("结果会显示在每条线路上")
                 }
             }
             .padding(.horizontal, MMDesign.Space.page)
@@ -1098,55 +1198,54 @@ struct DetailView: View {
                             } label: {
                                 HStack(spacing: 7) {
                                     let verified = verifiedStreamInfoByLine[line.name]
-                                    if selectedLineIndex != index {
-                                        Circle().fill(Self.tierColor(line.name, verified: verified))
-                                            .frame(width: 6, height: 6)
-                                    }
+                                    // 不放状态点：没有真实可用状态时不冒充，
+                                    // 选中/未选也不因点出现消失改变宽度。
                                     Text(line.name)
-                                        .font(.system(size: 13, weight: .semibold))
+                                        .font(.system(.footnote, weight: .semibold))
                                     if let verified, let res = verified.resolutionLabel {
                                         let dr = verified.dynamicRangeBadge(lineHint: line.name)
                                         let tag = dr.map { "\(res) \($0)" } ?? res
                                         Text(tag)
-                                            .font(.system(size: 10.5, weight: .heavy))
-                                            .foregroundColor(
-                                                selectedLineIndex == index
-                                                    ? .white
-                                                    : (verified.isReal4KOrAbove ? .black : .white.opacity(0.92))
-                                            )
-                                            .padding(.horizontal, 6).frame(height: 18)
-                                            .background(
-                                                selectedLineIndex == index
-                                                    ? Color.black.opacity(0.82)
-                                                    : (verified.isReal4KOrAbove
-                                                       ? Color(red: 0.94, green: 0.76, blue: 0.30)
-                                                       : Color.white.opacity(0.20)),
-                                                in: Capsule()
-                                            )
+                                            .font(.system(.caption2, weight: .heavy))
+                                            .foregroundColor(selectedLineIndex == index
+                                                             ? .white : .black)
+                                            .padding(.horizontal, 6).frame(minHeight: 22)
+                                            .background(selectedLineIndex == index
+                                                        ? Color.black.opacity(0.82)
+                                                        : Color.white.opacity(0.88),
+                                                        in: Capsule())
                                     }
                                     if let probe = lineSpeeds[line.name] {
                                         speedBadge(probe, selected: selectedLineIndex == index)
                                     }
                                     if index == recommendedIdx {
                                         Text("推荐")
-                                            .font(.system(size: 10.5, weight: .heavy))
+                                            .font(.system(.caption2, weight: .heavy))
                                             .foregroundColor(selectedLineIndex == index
                                                              ? .white : .black)
-                                            .padding(.horizontal, 6).frame(height: 18)
+                                            .padding(.horizontal, 6).frame(minHeight: 22)
                                             .background(selectedLineIndex == index
                                                         ? Color.black : Self.tierColor(line.name, verified: verified),
                                                         in: Capsule())
                                     }
                                 }
                                 .foregroundColor(selectedLineIndex == index
-                                                 ? .black : .white.opacity(0.8))
-                                .frame(height: 38)
+                                                 ? .black : .white.opacity(0.88))
                                 .padding(.horizontal, 16)
+                                .frame(minHeight: 44)
+                                .contentShape(Capsule())
                                 .background(selectedLineIndex == index ? Color.white : Color.white.opacity(0.12))
                                 .clipShape(Capsule())
                                 .modifier(LineGlass(isSelected: selectedLineIndex == index))
                             }
                             .buttonStyle(MMPressStyle())
+                            .accessibilityLabel(lineAccessibilityLabel(
+                                line: line, index: index,
+                                recommended: index == recommendedIdx))
+                            .accessibilityHint(selectedLineIndex == index
+                                               ? "当前线路" : "切换到这条线路")
+                            .accessibilityAddTraits(selectedLineIndex == index
+                                                    ? [.isButton, .isSelected] : [.isButton])
                             .id(index)
                         }
                     }
@@ -1179,38 +1278,29 @@ struct DetailView: View {
     // MARK: - TMDB 元数据
 
     private func tmdbSection(_ tmdb: TMDBMetadata) -> some View {
-        VStack(alignment: .leading, spacing: Theme.spacingS) {
-            HStack(spacing: Theme.spacingS) {
-                Text("TMDB")
-                    .font(Theme.captionFont.weight(.bold))
-                    .foregroundColor(.white)
-                if tmdb.rating > 0 {
-                    Label(String(format: "%.1f", tmdb.rating), systemImage: "star.fill")
-                        .font(Theme.captionFont)
-                        .foregroundColor(Theme.primaryText)
-                    Text("(\(tmdb.voteCount) 票)")
-                        .font(Theme.captionFont)
-                        .foregroundColor(Theme.secondaryText)
-                }
-                if let date = tmdb.releaseDate, !date.isEmpty {
-                    Text(date)
-                        .font(Theme.captionFont)
-                        .foregroundColor(Theme.secondaryText)
-                }
-                Text(tmdb.mediaType == "tv" ? "剧集" : "电影")
-                    .font(Theme.captionFont)
-                    .foregroundColor(Theme.secondaryText)
-            }
+        var parts = ["TMDB"]
+        if tmdb.rating > 0 {
+            parts.append(String(format: "%.1f 分", tmdb.rating))
+            parts.append("\(tmdb.voteCount) 票")
+        }
+        if let date = tmdb.releaseDate, !date.isEmpty { parts.append(date) }
+        parts.append(tmdb.mediaType == "tv" ? "剧集" : "电影")
+        return VStack(alignment: .leading, spacing: 8) {
+            Text(parts.joined(separator: " · "))
+                .font(.system(.caption, weight: .semibold))
+                .foregroundColor(.white.opacity(0.82))
+                .fixedSize(horizontal: false, vertical: true)
             if !tmdb.overview.isEmpty,
                (displayItem.description ?? "").isEmpty {
                 Text(tmdb.overview)
-                    .font(Theme.bodyFont)
-                    .foregroundColor(Theme.primaryText)
+                    .font(.system(.subheadline))
+                    .foregroundColor(.white.opacity(0.82))
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, MMDesign.Space.page)
-        .padding(.top, 22)
+        .padding(.top, MMDesign.Space.section)
     }
 
     private var metaLine: String? {
@@ -1226,31 +1316,38 @@ struct DetailView: View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 Text("剧集 · \(line.episodes.count)")
-                    .font(.system(size: 17, weight: .semibold)).foregroundColor(.white)
+                    .font(.system(.headline, weight: .semibold)).foregroundColor(.white)
+                    .accessibilityAddTraits(.isHeader)
                 Spacer()
                 if line.episodes.count > 1 {
                     Button {
                         episodeGrid.toggle()
                     } label: {
                         Image(systemName: episodeGrid ? "list.bullet" : "square.grid.2x2")
-                            .font(.system(size: 13, weight: .semibold)).foregroundColor(.white.opacity(0.8))
-                            .frame(width: 34, height: 34).mmPlayerGlass(radius: 17)
+                            .font(.system(.footnote, weight: .semibold)).foregroundColor(.white.opacity(0.8))
+                            .frame(width: 44, height: 44).mmPlayerGlass(radius: 22)
+                            .contentShape(Circle())
                     }
-                    .accessibilityLabel(episodeGrid ? "横滑列表" : "网格视图")
+                    .accessibilityLabel(episodeGrid ? "切换为横滑列表" : "切换为网格视图")
+                    .accessibilityValue(episodeGrid ? "当前网格视图" : "当前横滑列表")
+                    .accessibilityHint("改变剧集排列方式")
                     Button {
                         reversedEpisodes.toggle()
                     } label: {
                         Image(systemName: "arrow.up.arrow.down")
-                            .font(.system(size: 13, weight: .semibold)).foregroundColor(.white.opacity(0.8))
-                            .frame(width: 34, height: 34).mmPlayerGlass(radius: 17)
+                            .font(.system(.footnote, weight: .semibold)).foregroundColor(.white.opacity(0.8))
+                            .frame(width: 44, height: 44).mmPlayerGlass(radius: 22)
+                            .contentShape(Circle())
                     }
-                    .accessibilityLabel(reversedEpisodes ? "正序" : "倒序")
+                    .accessibilityLabel(reversedEpisodes ? "切换为正序" : "切换为倒序")
+                    .accessibilityValue(reversedEpisodes ? "当前倒序" : "当前正序")
+                    .accessibilityHint("改变剧集顺序")
                 }
             }
             .padding(.horizontal, MMDesign.Space.page)
             let orderedEpisodes = reversedEpisodes ? Array(line.episodes.reversed()) : line.episodes
             if episodeGrid {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 64), spacing: 10)],
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 76), spacing: 10)],
                           spacing: 10) {
                     ForEach(Array(orderedEpisodes.enumerated()),
                             id: \.element.id) { index, episode in
@@ -1261,19 +1358,43 @@ struct DetailView: View {
                                 if resolvingEpisodeId == episode.id {
                                     ProgressView()
                                         .tint(inline?.episode.id == episode.id ? .black : .white)
-                                        .frame(height: 20)
+                                        .frame(minHeight: 24)
                                 } else {
-                                    Text("\(reversedEpisodes ? line.episodes.count - index : index + 1)")
-                                        .font(.system(size: 16, weight: .bold).monospacedDigit())
+                                    HStack(spacing: 4) {
+                                        Text("\(reversedEpisodes ? line.episodes.count - index : index + 1)")
+                                            .font(.system(.callout, weight: .bold).monospacedDigit())
+                                        if isWatched(episode, in: line) {
+                                            Image(systemName: "checkmark")
+                                                .font(.system(.caption2, weight: .bold))
+                                        }
+                                    }
                                 }
                                 Text(episode.title)
-                                    .font(.system(size: 10.5)).lineLimit(1)
+                                    .font(.system(.caption2))
+                                    .lineLimit(2)
+                                    .multilineTextAlignment(.center)
                             }
-                            .foregroundColor(inline?.episode.id == episode.id ? .black : .white.opacity(0.9))
-                            .frame(maxWidth: .infinity).frame(height: 56)
+                            .foregroundColor(inline?.episode.id == episode.id
+                                             ? .black
+                                             : .white.opacity(isWatched(episode, in: line) ? 0.62 : 0.92))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 8)
+                            .frame(maxWidth: .infinity, minHeight: 64)
                             .background(inline?.episode.id == episode.id
                                         ? Color.white : Color.white.opacity(0.12),
                                         in: RoundedRectangle(cornerRadius: 14))
+                            .overlay(alignment: .bottom) {
+                                if let fraction = episodeProgressFraction(episode, in: line) {
+                                    Capsule()
+                                        .fill(inline?.episode.id == episode.id
+                                              ? Color.black.opacity(0.72) : Color.white.opacity(0.88))
+                                        .frame(height: 3)
+                                        .scaleEffect(x: fraction, y: 1, anchor: .leading)
+                                        .padding(.horizontal, 10)
+                                        .padding(.bottom, 6)
+                                }
+                            }
+                            .contentShape(RoundedRectangle(cornerRadius: 14))
                         }
                         .buttonStyle(MMPressStyle(scale: 0.96))
                         .contextMenu {
@@ -1282,6 +1403,15 @@ struct DetailView: View {
                             } label: {
                                 Label("下载这一集", systemImage: "arrow.down.circle")
                             }
+                        }
+                        .accessibilityLabel(episodeAccessibilityLabel(
+                            episode, in: line,
+                            number: reversedEpisodes ? line.episodes.count - index : index + 1))
+                        .accessibilityHint("播放这一集")
+                        .accessibilityAddTraits(inline?.episode.id == episode.id
+                                                ? [.isButton, .isSelected] : [.isButton])
+                        .accessibilityAction(named: "下载这一集") {
+                            Task { await download(episode) }
                         }
                         // 解析中不禁用：连点切集由 playGeneration 接管，
                         // 此前禁用导致解析慢时点选集/播放全无反应。
@@ -1302,11 +1432,14 @@ struct DetailView: View {
                                     Image(systemName: "scope")
                                     Text("定位当前集")
                                 }
-                                .font(.system(size: 12.5, weight: .semibold))
+                                .font(.system(.caption, weight: .semibold))
                                 .foregroundColor(.white.opacity(0.85))
-                                .padding(.horizontal, 12).frame(height: 30)
-                                .mmPlayerGlass(radius: 15)
+                                .padding(.horizontal, 14).frame(minHeight: 44)
+                                .mmPlayerGlass(radius: 22)
+                                .contentShape(Capsule())
                             }
+                            .accessibilityLabel("定位当前集")
+                            .accessibilityHint("滚动到正在播放或上次观看的剧集")
                             .padding(.horizontal, MMDesign.Space.page)
                         }
             ScrollView(.horizontal, showsIndicators: false) {
@@ -1321,6 +1454,7 @@ struct DetailView: View {
                                     PosterView(urlString: displayItem.posterURL ?? tmdb?.posterURL,
                                                fillFrame: true, maxPixel: 240)
                                         .frame(width: 108, height: 162)
+                                        .opacity(isWatched(episode, in: line) ? 0.68 : 1)
                                         .clipShape(RoundedRectangle(cornerRadius: 12))
                                     LinearGradient(colors: [.clear, .black.opacity(0.75)],
                                                    startPoint: .center, endPoint: .bottom)
@@ -1328,21 +1462,24 @@ struct DetailView: View {
                                         .clipShape(RoundedRectangle(cornerRadius: 12))
                                     HStack {
                                         Text("\(reversedEpisodes ? line.episodes.count - index : index + 1)")
-                                            .font(.system(size: 12, weight: .bold)).foregroundColor(.white)
+                                            .font(.system(.caption, weight: .bold)).foregroundColor(.white)
                                         Spacer()
                                         if resolvingEpisodeId == episode.id {
                                             ProgressView().tint(.white).scaleEffect(0.75)
                                         } else if inline?.episode.id == episode.id {
                                             Image(systemName: "speaker.wave.2.fill")
-                                                .font(.system(size: 11)).foregroundColor(.white)
+                                                .font(.system(.caption2)).foregroundColor(.white)
+                                        } else if isWatched(episode, in: line) {
+                                            Image(systemName: "checkmark.circle.fill")
+                                                .font(.system(.footnote, weight: .semibold))
+                                                .foregroundColor(.white)
                                         }
                                     }
                                     .padding(8)
-                                    if isLastWatched(episode), let record = historyRecord,
-                                       record.durationSeconds > 0 {
+                                    if let fraction = episodeProgressFraction(episode, in: line) {
                                         GeometryReader { geo in
                                             Capsule().fill(.white)
-                                                .frame(width: geo.size.width * min(record.positionSeconds / record.durationSeconds, 1),
+                                                .frame(width: geo.size.width * fraction,
                                                        height: 3)
                                                 .frame(maxHeight: .infinity, alignment: .bottom)
                                         }
@@ -1353,15 +1490,26 @@ struct DetailView: View {
                                     .stroke(inline?.episode.id == episode.id ? Color.white : Color.white.opacity(0.14),
                                             lineWidth: inline?.episode.id == episode.id ? 1.6 : 0.6))
                                 Text(episode.title)
-                                    .font(.system(size: 13, weight: .medium))
-                                    .foregroundColor(.white.opacity(0.9)).lineLimit(1)
+                                    .font(.system(.footnote, weight: .medium))
+                                    .foregroundColor(.white.opacity(isWatched(episode, in: line) ? 0.62 : 0.92))
+                                    .lineLimit(2)
+                                    .frame(minHeight: 38, alignment: .topLeading)
                                 Text(String(format: "%02d", reversedEpisodes ? line.episodes.count - index : index + 1))
-                                    .font(.system(size: 11.5)).monospacedDigit()
-                                    .foregroundColor(.white.opacity(0.45))
+                                    .font(.system(.caption2)).monospacedDigit()
+                                    .foregroundColor(.white.opacity(0.68))
                             }
                             .frame(width: 108, alignment: .leading)
                         }
                         .buttonStyle(MMPressStyle(scale: 0.98))
+                        .accessibilityLabel(episodeAccessibilityLabel(
+                            episode, in: line,
+                            number: reversedEpisodes ? line.episodes.count - index : index + 1))
+                        .accessibilityHint("播放这一集")
+                        .accessibilityAddTraits(inline?.episode.id == episode.id
+                                                ? [.isButton, .isSelected] : [.isButton])
+                        .accessibilityAction(named: "下载这一集") {
+                            Task { await download(episode) }
+                        }
                         // 解析中不禁用（理由同网格视图）：新点击立即接管。
                         .id(episode.id)
                         .contextMenu {
@@ -1389,6 +1537,30 @@ struct DetailView: View {
               let last = line.episodes.firstIndex(where: { $0.title == record.episodeTitle })
         else { return false }
         return idx < last
+    }
+
+    private func episodeProgressFraction(_ episode: PlayEpisode,
+                                         in line: PlayLine) -> CGFloat? {
+        if isWatched(episode, in: line) { return 1 }
+        guard isLastWatched(episode), let record = historyRecord,
+              record.durationSeconds > 0 else { return nil }
+        return CGFloat(min(max(record.positionSeconds / record.durationSeconds, 0), 1))
+    }
+
+    private func episodeAccessibilityLabel(_ episode: PlayEpisode,
+                                           in line: PlayLine,
+                                           number: Int) -> String {
+        var parts = ["第 \(number) 集", episode.title]
+        if inline?.episode.id == episode.id {
+            parts.append("正在播放")
+        } else if resolvingEpisodeId == episode.id {
+            parts.append("正在解析")
+        } else if isWatched(episode, in: line) {
+            parts.append("已看")
+        } else if isLastWatched(episode) {
+            parts.append("上次看到这里")
+        }
+        return parts.joined(separator: "，")
     }
 
     // MARK: - 引擎调用
@@ -2124,18 +2296,18 @@ struct DetailView: View {
             let color: Color = ms < 600 ? MMDesign.success
                 : (ms < 1800 ? Color(red: 0.95, green: 0.72, blue: 0.22) : Color(red: 0.95, green: 0.42, blue: 0.38))
             Text("\(ms)ms")
-                .font(.system(size: 10.5, weight: .bold).monospacedDigit())
-                .foregroundColor(selected ? color : color)
-                .padding(.horizontal, 5).frame(height: 17)
-                .background(color.opacity(selected ? 0.16 : 0.18), in: Capsule())
+                .font(.system(.caption2, weight: .bold).monospacedDigit())
+                .foregroundColor(selected ? .black : .white)
+                .padding(.horizontal, 6).frame(minHeight: 22)
+                .background(color.opacity(selected ? 0.28 : 0.34), in: Capsule())
         case .failed(let code):
             let text = code.map { "\($0)" } ?? "超时"
             let red = Color(red: 0.95, green: 0.36, blue: 0.34)
             Text(text)
-                .font(.system(size: 10.5, weight: .bold).monospacedDigit())
-                .foregroundColor(red)
-                .padding(.horizontal, 5).frame(height: 17)
-                .background(red.opacity(0.18), in: Capsule())
+                .font(.system(.caption2, weight: .bold).monospacedDigit())
+                .foregroundColor(selected ? .black : .white)
+                .padding(.horizontal, 6).frame(minHeight: 22)
+                .background(red.opacity(selected ? 0.28 : 0.34), in: Capsule())
         }
     }
 
@@ -2970,10 +3142,10 @@ private struct InlineMiniPlayer: View {
             } else if let error = timeoutMessage ?? activeErrorMessage {
                 VStack(spacing: 10) {
                     Image(systemName: "exclamationmark.triangle")
-                        .font(.system(size: 24)).foregroundColor(.white.opacity(0.9))
-                    Text("播放失败").font(.system(size: 15, weight: .semibold))
+                        .font(.system(.title2)).foregroundColor(.white.opacity(0.9))
+                    Text("播放失败").font(.system(.subheadline, weight: .semibold))
                         .foregroundColor(.white)
-                    Text(error).font(.system(size: 12))
+                    Text(error).font(.system(.caption))
                         .foregroundColor(.white.opacity(0.7))
                         .lineLimit(2).multilineTextAlignment(.center)
                         .padding(.horizontal, 24)
@@ -2986,18 +3158,18 @@ private struct InlineMiniPlayer: View {
                             // 强制真重载：此前重试复用已卡死的 item，点了等于没点。
                             startPlayback(forceReload: true)
                         }
-                        .font(.system(size: 14, weight: .semibold))
+                        .font(.system(.subheadline, weight: .semibold))
                         .foregroundColor(.black)
-                        .padding(.horizontal, 22).frame(height: 36)
+                        .padding(.horizontal, 22).frame(minHeight: 44)
                         .background(.white, in: Capsule())
                         if let cloudLoginProvider, let onCloudLogin {
                             Button("扫码登录\(cloudLoginProvider.displayName)") {
                                 onCloudLogin(cloudLoginProvider)
                             }
-                            .font(.system(size: 14, weight: .semibold))
+                            .font(.system(.subheadline, weight: .semibold))
                             .foregroundColor(.white)
-                            .padding(.horizontal, 18).frame(height: 36)
-                            .mmPlayerGlass(radius: 18)
+                            .padding(.horizontal, 18).frame(minHeight: 44)
+                            .mmPlayerGlass(radius: 22)
                         }
                     }
                 }
@@ -3013,48 +3185,49 @@ private struct InlineMiniPlayer: View {
                 HStack(spacing: 6) {
                     if let resLabel = activeStreamInfo.resolutionLabel {
                         Text(resLabel)
-                            .font(.system(size: 11, weight: .heavy))
+                            .font(.system(.caption2, weight: .heavy))
                             .foregroundColor(.black)
-                            .padding(.horizontal, 7).frame(height: 20)
+                            .padding(.horizontal, 7).frame(minHeight: 22)
                             .background(
-                                activeStreamInfo.isReal4KOrAbove
-                                    ? Color(red: 0.94, green: 0.76, blue: 0.30)
-                                    : (activeStreamInfo.resolutionTier >= 2 ? Color.white : Color.white.opacity(0.82)),
+                                activeStreamInfo.resolutionTier >= 2
+                                    ? Color.white : Color.white.opacity(0.82),
                                 in: RoundedRectangle(cornerRadius: 5)
                             )
                     } else if let format = result.format, !format.isEmpty {
                         Text(format.uppercased())
-                            .font(.system(size: 10.5, weight: .bold))
+                            .font(.system(.caption2, weight: .bold))
                             .foregroundColor(.white.opacity(0.85))
-                            .padding(.horizontal, 6).frame(height: 18)
+                            .padding(.horizontal, 6).frame(minHeight: 22)
                             .background(.white.opacity(0.16), in: RoundedRectangle(cornerRadius: 5))
                     }
                     if let drBadge = activeStreamInfo.dynamicRangeBadge(lineHint: lineName) {
                         Text(drBadge)
-                            .font(.system(size: 10.5, weight: .heavy))
-                            .foregroundColor(Color(red: 1.0, green: 0.84, blue: 0.42))
-                            .padding(.horizontal, 6).frame(height: 18)
-                            .background(Color(red: 0.95, green: 0.70, blue: 0.20).opacity(0.24),
+                            .font(.system(.caption2, weight: .heavy))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 6).frame(minHeight: 22)
+                            .background(Color.white.opacity(0.22),
                                         in: RoundedRectangle(cornerRadius: 5))
                     }
                     ForEach(activeTechBadges, id: \.self) { badge in
                         Text(badge)
-                            .font(.system(size: 10.5, weight: .bold)).foregroundColor(.white.opacity(0.9))
-                            .padding(.horizontal, 6).frame(height: 18)
+                            .font(.system(.caption2, weight: .bold)).foregroundColor(.white.opacity(0.9))
+                            .padding(.horizontal, 6).frame(minHeight: 22)
                             .background(.white.opacity(0.18), in: RoundedRectangle(cornerRadius: 5))
                     }
                     Text(episodeTitle)
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(.system(.caption, weight: .semibold))
                         .foregroundColor(.white.opacity(0.9))
                         .lineLimit(1)
                         .shadow(color: .black.opacity(0.6), radius: 4, y: 1)
                     Spacer()
                     Button(action: onClose) {
                         Image(systemName: "xmark")
-                            .font(.system(size: 12, weight: .bold)).foregroundColor(.white)
-                            .frame(width: 30, height: 30).mmPlayerGlass(radius: 15)
+                            .font(.system(.caption, weight: .bold)).foregroundColor(.white)
+                            .frame(width: 44, height: 44).mmPlayerGlass(radius: 22)
+                            .contentShape(Circle())
                     }
                     .accessibilityLabel("关闭小窗")
+                    .accessibilityHint("停止小窗播放")
                 }
                 Spacer()
                 HStack(spacing: 12) {
@@ -3097,22 +3270,24 @@ private struct InlineMiniPlayer: View {
                         }
                     } label: {
                         Image(systemName: wantsToPlay ? "pause.fill" : "play.fill")
-                            .font(.system(size: 15, weight: .semibold)).foregroundColor(.white)
-                            .frame(width: 34, height: 34).contentShape(Circle())
+                            .font(.system(.subheadline, weight: .semibold)).foregroundColor(.white)
+                            .frame(width: 44, height: 44).contentShape(Circle())
                     }
                     .accessibilityLabel(wantsToPlay ? "暂停" : "播放")
+                    .accessibilityHint(wantsToPlay ? "暂停小窗播放" : "继续小窗播放")
                     InlineTimelineBar(timeline: activeTimeline)
                     Button {
                         onFullscreen(currentTime, expandLandscape)
                     } label: {
                         Image(systemName: "arrow.up.left.and.arrow.down.right")
-                            .font(.system(size: 14, weight: .semibold)).foregroundColor(.white)
-                            .frame(width: 34, height: 34).contentShape(Circle())
+                            .font(.system(.subheadline, weight: .semibold)).foregroundColor(.white)
+                            .frame(width: 44, height: 44).contentShape(Circle())
                     }
                     // 首帧前禁用（变暗）：分辨率未定不猜全屏方向。
                     .disabled(!canExpand)
                     .opacity(canExpand ? 1 : 0.3)
                     .accessibilityLabel(canExpand ? "全屏播放" : "加载中，全屏暂不可用")
+                    .accessibilityHint(canExpand ? "进入全屏" : "首帧出现后可用")
                 }
                 .padding(.horizontal, 12).padding(.vertical, 8)
                 .background(LinearGradient(colors: [.clear, .black.opacity(0.65)],
@@ -3447,7 +3622,7 @@ private struct InlineTimelineBar: View {
         let progress = duration > 0 ? min(max(current / duration, 0), 1) : 0
         HStack(spacing: 12) {
             Text(PlayerView.formatTime(current))
-                .font(.system(size: 12).monospacedDigit()).foregroundColor(.white)
+                .font(.system(.caption).monospacedDigit()).foregroundColor(.white)
             GeometryReader { geo in
                 ZStack(alignment: .leading) {
                     Capsule().fill(.white.opacity(0.3))
@@ -3457,7 +3632,10 @@ private struct InlineTimelineBar: View {
             }
             .frame(height: 4)
             Text(PlayerView.formatTime(duration))
-                .font(.system(size: 12).monospacedDigit()).foregroundColor(.white.opacity(0.85))
+                .font(.system(.caption).monospacedDigit()).foregroundColor(.white.opacity(0.85))
         }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("小窗播放进度")
+        .accessibilityValue("\(PlayerView.formatTime(current))，共 \(PlayerView.formatTime(duration))")
     }
 }

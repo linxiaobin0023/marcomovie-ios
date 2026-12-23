@@ -18,16 +18,14 @@ struct PluginImportView: View {
 
     var body: some View {
         NavigationStack {
-            MMFormPage(bottomInset: 32) {
+            MMFormPage(bottomInset: MMDesign.Layout.sheetBottomInset) {
                 MMFormSection(title: "插件包地址",
                               footer: "支持 HGhubX v1 源插件包（JSON / gzip）。获取预览只做静态校验，不执行插件代码；确认安装后插件在沙箱中运行，只能访问其声明的域名。") {
-                    TextField("https://…/source.json", text: $urlText, axis: .vertical)
-                        .textInputAutocapitalization(.never)
-                        .disableAutocorrection(true)
-                        .keyboardType(.URL)
-                        .lineLimit(1...3)
-                        .mmFormRow()
-                        .padding(.vertical, 6)
+                    MMLabeledFieldRow(label: "插件包 URL",
+                                      placeholder: "https://…/source.json",
+                                      text: $urlText,
+                                      keyboard: .URL,
+                                      multiline: true)
                     MMFormDivider()
                     MMActionRow(title: "从剪贴板粘贴", systemImage: "doc.on.clipboard") {
                         pasteFromClipboard()
@@ -45,19 +43,25 @@ struct PluginImportView: View {
                     Task { await fetchPreview() }
                 } label: {
                     HStack(spacing: 8) {
-                        if isWorking { ProgressView().tint(MMDesign.onInk) }
+                        if isWorking { ProgressView().tint(MMDesign.onInk).mmDecorative() }
                         Text(isWorking ? "获取中…" : "获取预览")
-                            .font(.system(size: 16, weight: .semibold))
+                            .font(MMDesign.Typography.scaled(size: 16, weight: .semibold, relativeTo: .body))
+                            .multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     .foregroundColor(MMDesign.onInk)
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 10)
                     .frame(maxWidth: .infinity)
-                    .frame(height: 52)
-                    .background(MMDesign.ink)
-                    .clipShape(Capsule())
+                    .frame(minHeight: MMDesign.Layout.primaryButtonHeight)
+                    .background(MMDesign.ink, in: Capsule())
+                    .contentShape(Capsule())
                     .opacity(isWorking || urlText.trimmingCharacters(in: .whitespaces).isEmpty ? 0.4 : 1)
                 }
                 .buttonStyle(MMPressStyle())
                 .disabled(isWorking || urlText.trimmingCharacters(in: .whitespaces).isEmpty)
+                .accessibilityLabel(isWorking ? "正在获取插件预览" : "获取插件预览")
+                .accessibilityValue(urlText.trimmingCharacters(in: .whitespaces).isEmpty ? "请先填写插件包 URL" : "")
             }
             .navigationTitle("导入插件包")
             .mmNavigationBar()
@@ -205,7 +209,7 @@ private struct PluginPreviewView: View {
 
     var body: some View {
         NavigationStack {
-            MMFormPage(bottomInset: 32) {
+            MMFormPage(bottomInset: MMDesign.Layout.sheetBottomInset) {
                 MMFormSection(title: "插件") {
                     row("名称", preview.name)
                     MMFormDivider()
@@ -218,7 +222,8 @@ private struct PluginPreviewView: View {
                     if !preview.description.isEmpty {
                         MMFormDivider()
                         Text(preview.description)
-                            .font(.system(size: 13.5))
+                            .font(MMDesign.Typography.scaled(size: 13.5, relativeTo: .subheadline))
+                            .fixedSize(horizontal: false, vertical: true)
                             .foregroundColor(MMDesign.textSecondary)
                             .mmFormRow()
                             .padding(.vertical, 6)
@@ -245,12 +250,16 @@ private struct PluginPreviewView: View {
                     onInstall()
                 } label: {
                     Text(preview.installedVersion == nil ? "确认安装" : "覆盖安装")
-                        .font(.system(size: 16, weight: .semibold))
+                        .font(MMDesign.Typography.scaled(size: 16, weight: .semibold, relativeTo: .body))
                         .foregroundColor(MMDesign.onInk)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 10)
                         .frame(maxWidth: .infinity)
-                        .frame(height: 52)
-                        .background(MMDesign.ink)
-                        .clipShape(Capsule())
+                        .frame(minHeight: MMDesign.Layout.primaryButtonHeight)
+                        .background(MMDesign.ink, in: Capsule())
+                        .contentShape(Capsule())
                 }
                 .buttonStyle(MMPressStyle())
             }
@@ -264,15 +273,32 @@ private struct PluginPreviewView: View {
         }
     }
 
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
     private func row(_ title: String, _ value: String) -> some View {
-        HStack(spacing: 12) {
-            Text(title)
-            Spacer(minLength: 12)
-            Text(value)
-                .foregroundColor(MMDesign.textSecondary)
-                .multilineTextAlignment(.trailing)
+        Group {
+            if dynamicTypeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(title)
+                        .font(MMDesign.Typography.scaled(size: 15, weight: .semibold, relativeTo: .subheadline))
+                    Text(value)
+                        .foregroundColor(MMDesign.textSecondary)
+                }
+            } else {
+                HStack(spacing: 12) {
+                    Text(title)
+                    Spacer(minLength: 12)
+                    Text(value)
+                        .foregroundColor(MMDesign.textSecondary)
+                        .multilineTextAlignment(.trailing)
+                }
+            }
         }
+        .fixedSize(horizontal: false, vertical: true)
         .mmFormRow()
         .padding(.vertical, 4)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(title)
+        .accessibilityValue(value)
     }
 }

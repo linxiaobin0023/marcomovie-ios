@@ -34,6 +34,12 @@ struct CloudHomeView: View {
                                 Label("删除账号", systemImage: "trash")
                             }
                         }
+                        .accessibilityLabel(accountAccessibilityLabel(account))
+                        .accessibilityHint(account.kind.supportsBrowse
+                                           ? "打开这个账号的文件" : "仅供源站复用 Cookie")
+                        .accessibilityAction(named: "删除账号") {
+                            store.deleteCloudAccount(id: account.id)
+                        }
                     }
                 }
                 Button {
@@ -43,14 +49,16 @@ struct CloudHomeView: View {
                         Image(systemName: "plus")
                         Text("添加网盘 / 媒体库")
                     }
-                    .font(.system(size: 15, weight: .semibold))
+                    .font(.system(.subheadline, weight: .semibold))
                     .foregroundColor(MMDesign.onInk)
                     .frame(maxWidth: .infinity)
-                    .frame(height: 52)
+                    .frame(minHeight: 54)
                     .background(MMDesign.ink)
                     .clipShape(Capsule())
                 }
                 .buttonStyle(MMPressStyle())
+                .accessibilityLabel("添加网盘或媒体库")
+                .accessibilityHint("打开添加账号页面")
             }
             .padding(.horizontal, MMDesign.Space.page)
             .padding(.vertical, 20)
@@ -59,6 +67,7 @@ struct CloudHomeView: View {
         .mmNavigationBar()
         .mmHideTabBar()
         .mmPageBackground()
+        .dynamicTypeSize(...DynamicTypeSize.accessibility3)
         .sheet(isPresented: $showAdd) {
             CloudAddAccountView()
                 .environmentObject(store)
@@ -68,10 +77,11 @@ struct CloudHomeView: View {
     private var emptyState: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("把你的片库接进来")
-                .font(MMDesign.Typography.title)
+                .font(.system(.title3, weight: .bold))
                 .foregroundColor(MMDesign.textPrimary)
+                .accessibilityAddTraits(.isHeader)
             Text("支持 Emby / Jellyfin / AList 媒体库，以及阿里云盘、百度网盘、夸克、UC、115 扫码登录（UC 仅存 Cookie 供源站复用）。凭据只加密保存在本机。")
-                .font(MMDesign.Typography.body)
+                .font(.system(.subheadline))
                 .foregroundColor(MMDesign.textSecondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -82,35 +92,59 @@ struct CloudHomeView: View {
 
     private func accountRow(_ account: CloudAccount) -> some View {
         HStack(spacing: 14) {
-            Image(systemName: account.kind.systemImage)
-                .font(.system(size: 20, weight: .medium))
+            Image(systemName: cloudKindIcon(account.kind))
+                .font(.system(.title3, weight: .medium))
                 .foregroundColor(MMDesign.textPrimary)
-                .frame(width: 48, height: 48)
+                .frame(width: 52, height: 52)
                 .mmGlass(radius: 16)
             VStack(alignment: .leading, spacing: 3) {
                 Text(account.name)
-                    .font(.system(size: 16, weight: .semibold))
+                    .font(.system(.callout, weight: .semibold))
                     .foregroundColor(MMDesign.textPrimary)
-                    .lineLimit(1)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
                 Text(account.kind.isMediaServer
                      ? "\(account.kind.displayName) · \(account.serverURL)"
                      : (account.kind.supportsBrowse
                         ? account.kind.displayName
                         : "\(account.kind.displayName) · 仅供源站复用 Cookie"))
-                    .font(MMDesign.Typography.caption)
+                    .font(.system(.caption))
                     .foregroundColor(MMDesign.textSecondary)
-                    .lineLimit(1)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
             }
-            Spacer()
+            Spacer(minLength: 8)
             if account.kind.supportsBrowse {
                 Image(systemName: "chevron.right")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundColor(MMDesign.textTertiary)
+                    .font(.system(.footnote, weight: .semibold))
+                    .foregroundColor(MMDesign.textSecondary)
             }
         }
         .padding(16)
         .mmCard()
     }
+}
+
+private func cloudKindIcon(_ kind: CloudProviderKind) -> String {
+    switch kind {
+    case .emby: return "play.rectangle"
+    case .jellyfin: return "tv"
+    case .alist: return "list.bullet.rectangle"
+    case .aliyun: return "a.circle"
+    case .baidu: return "b.circle"
+    case .quark: return "q.circle"
+    case .uc: return "u.circle"
+    case .pan115: return "number.circle"
+    }
+}
+
+private func accountAccessibilityLabel(_ account: CloudAccount) -> String {
+    if account.kind.isMediaServer {
+        return "\(account.name)，\(account.kind.displayName)，\(account.serverURL)"
+    }
+    return account.kind.supportsBrowse
+        ? "\(account.name)，\(account.kind.displayName)，可浏览"
+        : "\(account.name)，\(account.kind.displayName)，仅供源站复用 Cookie"
 }
 
 // MARK: - 添加账号
@@ -145,14 +179,16 @@ struct CloudAddAccountView: View {
                     }
                     if let errorText {
                         Text(errorText)
-                            .font(MMDesign.Typography.caption)
+                            .font(.system(.caption))
                             .foregroundColor(MMDesign.danger)
                             .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityLabel("添加失败，\(errorText)")
                     }
                 }
                 .padding(.horizontal, MMDesign.Space.page)
                 .padding(.vertical, 20)
             }
+            .dynamicTypeSize(...DynamicTypeSize.accessibility3)
             .navigationTitle("添加账号")
             .mmNavigationBar()
             .mmPageBackground()
@@ -184,40 +220,60 @@ struct CloudAddAccountView: View {
     private var kindPicker: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("类型")
-                .font(.system(size: 15, weight: .semibold))
+                .font(.system(.subheadline, weight: .semibold))
                 .foregroundColor(MMDesign.textPrimary)
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: 3),
-                      spacing: 12) {
+                .accessibilityAddTraits(.isHeader)
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 10), count: 4),
+                      spacing: 10) {
                 ForEach(CloudProviderKind.allCases) { candidate in
                     Button {
                         kind = candidate
                         errorText = nil
                     } label: {
                         VStack(spacing: 8) {
-                            Image(systemName: candidate.systemImage)
-                                .font(.system(size: 20, weight: .medium))
+                            Image(systemName: cloudKindIcon(candidate))
+                                .font(.system(.title3, weight: .medium))
                             Text(candidate.displayName)
-                                .font(.system(size: 13, weight: .semibold))
-                                .lineLimit(1)
+                                .font(.system(.footnote, weight: .semibold))
+                                .lineLimit(2)
+                                .multilineTextAlignment(.center)
                         }
                         .foregroundColor(kind == candidate ? MMDesign.onInk : MMDesign.textPrimary)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 76)
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 10)
+                        .frame(maxWidth: .infinity, minHeight: 84)
                         .background(kind == candidate ? MMDesign.ink : MMDesign.bgCard)
                         .clipShape(RoundedRectangle(cornerRadius: 20))
                     }
                     .buttonStyle(MMPressStyle())
+                    .accessibilityLabel(candidate.displayName)
+                    .accessibilityHint(kind == candidate ? "当前类型" : "选择这个类型")
+                    .accessibilityAddTraits(kind == candidate
+                                            ? [.isButton, .isSelected] : [.isButton])
                 }
             }
         }
     }
 
+    private func fieldGroup<Content: View>(
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            content()
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 4)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .mmCard(radius: 22)
+    }
+
     private func field(_ title: String, text: Binding<String>,
                        placeholder: String, secure: Bool = false) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 4) {
             Text(title)
-                .font(MMDesign.Typography.caption)
+                .font(.system(.caption, weight: .semibold))
                 .foregroundColor(MMDesign.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
             Group {
                 if secure {
                     SecureField(placeholder, text: text)
@@ -227,73 +283,89 @@ struct CloudAddAccountView: View {
                         .autocorrectionDisabled()
                 }
             }
-            .font(.system(size: 15))
+            .font(.system(.subheadline))
             .foregroundColor(MMDesign.textPrimary)
-            .padding(.horizontal, 16)
-            .frame(height: 52)
-            .mmCard(radius: 18)
+            .frame(minHeight: 44)
+            .accessibilityLabel(title)
+            .accessibilityHint(placeholder)
         }
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var mediaServerForm: some View {
         VStack(alignment: .leading, spacing: 16) {
-            field("名称（可选）", text: $name, placeholder: kind.displayName)
-            field("服务器地址", text: $serverURL, placeholder: "http://192.168.1.10:8096")
-            field(kind == .alist ? "用户名（游客留空）" : "用户名",
-                  text: $username, placeholder: "用户名")
-            field("密码", text: $password, placeholder: "密码", secure: true)
+            fieldGroup {
+                field("名称（可选）", text: $name, placeholder: kind.displayName)
+                Divider()
+                field("服务器地址", text: $serverURL, placeholder: "http://192.168.1.10:8096")
+                Divider()
+                field(kind == .alist ? "用户名（游客留空）" : "用户名",
+                      text: $username, placeholder: "用户名")
+                Divider()
+                field("密码", text: $password, placeholder: "密码", secure: true)
+            }
             primaryButton(title: busy ? "连接中…" : "连接并添加", disabled: busy || serverURL.isEmpty) {
                 Task { await loginMediaServer() }
             }
             Text("密码只用于换取登录令牌，不会保存；令牌加密保存在本机。")
-                .font(MMDesign.Typography.caption)
-                .foregroundColor(MMDesign.textTertiary)
+                .font(.system(.caption))
+                .foregroundColor(MMDesign.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
     private var panForm: some View {
         VStack(alignment: .leading, spacing: 16) {
-            field("名称（可选）", text: $name, placeholder: kind.displayName)
+            fieldGroup {
+                field("名称（可选）", text: $name, placeholder: kind.displayName)
+            }
             primaryButton(title: "扫码登录", disabled: false) {
                 showQR = true
             }
             Text("用\(kind.displayName) App 扫码确认。登录凭据加密保存在本机，不经过任何服务器中转。")
-                .font(MMDesign.Typography.caption)
-                .foregroundColor(MMDesign.textTertiary)
+                .font(.system(.caption))
+                .foregroundColor(MMDesign.textSecondary)
                 .fixedSize(horizontal: false, vertical: true)
             Divider()
-            field("手动凭据（扫码不可用时）", text: $manualCredential,
-                  placeholder: kind.manualCredentialHint)
+            fieldGroup {
+                field("手动凭据（扫码不可用时）", text: $manualCredential,
+                      placeholder: kind.manualCredentialHint)
+            }
             let manualDisabled = manualCredential.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             Button {
                 addManualPan()
             } label: {
                 Text("用手动凭据添加")
-                    .font(.system(size: 15, weight: .semibold))
+                    .font(.system(.subheadline, weight: .semibold))
                     .foregroundColor(MMDesign.textPrimary)
                     .frame(maxWidth: .infinity)
-                    .frame(height: 52)
+                    .frame(minHeight: 54)
                     .mmGlass(radius: 26)
-                    .opacity(manualDisabled ? 0.4 : 1)
+                    .opacity(manualDisabled ? 0.52 : 1)
             }
             .buttonStyle(MMPressStyle())
             .disabled(manualDisabled)
+            .accessibilityLabel("用手动凭据添加")
+            .accessibilityHint(manualDisabled ? "先粘贴手动凭据" : "保存这个账号")
         }
     }
 
     private func primaryButton(title: String, disabled: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(title)
-                .font(.system(size: 15, weight: .semibold))
+                .font(.system(.subheadline, weight: .semibold))
                 .foregroundColor(MMDesign.onInk)
                 .frame(maxWidth: .infinity)
-                .frame(height: 52)
+                .frame(minHeight: 54)
                 .background(MMDesign.ink)
                 .clipShape(Capsule())
-                .opacity(disabled ? 0.4 : 1)
+                .opacity(disabled ? 0.52 : 1)
         }
         .buttonStyle(MMPressStyle())
         .disabled(disabled)
+        .accessibilityLabel(title)
+        .accessibilityHint(disabled ? "当前不可用" : "继续")
     }
 
     private func loginMediaServer() async {
@@ -388,11 +460,11 @@ struct CloudQRLoginView: View {
                                 .frame(width: 240, height: 240)
                             VStack(spacing: 10) {
                                 Image(systemName: "arrow.clockwise.circle.fill")
-                                    .font(.system(size: 44, weight: .medium))
+                                    .font(.system(.largeTitle, weight: .medium))
                                     .foregroundColor(.white)
                                 Text(state == .cancelled ? "已取消，点击刷新"
                                      : "二维码已过期，点击刷新")
-                                    .font(.system(size: 15, weight: .semibold))
+                                    .font(.system(.subheadline, weight: .semibold))
                                     .foregroundColor(.white)
                             }
                         }
@@ -403,7 +475,7 @@ struct CloudQRLoginView: View {
                             VStack(spacing: 10) {
                                 ProgressView().tint(.white)
                                 Text("登录成功，正在保存…")
-                                    .font(.system(size: 15, weight: .semibold))
+                                    .font(.system(.subheadline, weight: .semibold))
                                     .foregroundColor(.white)
                             }
                         }
@@ -413,10 +485,10 @@ struct CloudQRLoginView: View {
                                 .frame(width: 240, height: 240)
                             VStack(spacing: 10) {
                                 Image(systemName: "checkmark.circle.fill")
-                                    .font(.system(size: 44, weight: .medium))
+                                    .font(.system(.largeTitle, weight: .medium))
                                     .foregroundColor(.white)
                                 Text("登录成功")
-                                    .font(.system(size: 15, weight: .semibold))
+                                    .font(.system(.subheadline, weight: .semibold))
                                     .foregroundColor(.white)
                             }
                         }
@@ -427,16 +499,21 @@ struct CloudQRLoginView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(saving || succeeded)
-                .accessibilityLabel(isRefreshable ? "二维码已过期，点击刷新" : "二维码，点击刷新")
+                .accessibilityLabel(qrAccessibilityLabel)
+                .accessibilityHint(saving || succeeded ? "请等待自动完成" : "点按重新生成二维码")
                 Text(statusText)
-                    .font(.system(size: 16, weight: .semibold))
+                    .font(.system(.callout, weight: .semibold))
                     .foregroundColor(MMDesign.textPrimary)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityLabel("扫码状态，\(statusText)")
                 if let errorText {
                     Text(errorText)
-                        .font(MMDesign.Typography.caption)
+                        .font(.system(.caption))
                         .foregroundColor(MMDesign.danger)
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, MMDesign.Space.page)
+                        .accessibilityLabel("扫码失败，\(errorText)")
                 }
                 if session != nil && !succeeded {
                     // 同机扫码配套：二维码在本机屏幕上没法用本机网盘 App 扫，
@@ -446,84 +523,97 @@ struct CloudQRLoginView: View {
                             Task { await saveQRToAlbum() }
                         } label: {
                             Label("保存到相册", systemImage: "square.and.arrow.down")
-                                .font(.system(size: 14, weight: .semibold))
+                                .font(.system(.subheadline, weight: .semibold))
                                 .foregroundColor(MMDesign.textPrimary)
-                                .padding(.horizontal, 18).frame(height: 44)
+                                .padding(.horizontal, 18).frame(minHeight: 48)
                                 .mmGlass(radius: 22)
                         }
                         .buttonStyle(MMPressStyle())
                         .disabled(isRefreshable || saving)
-                        .opacity(isRefreshable || saving ? 0.4 : 1)
+                        .opacity(isRefreshable || saving ? 0.52 : 1)
+                        .accessibilityLabel("保存二维码到相册")
+                        .accessibilityHint(isRefreshable ? "二维码已失效，先刷新" : "保存后在网盘 App 里用相册扫码")
                         if let content = session?.qrContent, content.hasPrefix("http") {
                             Button {
                                 UIPasteboard.general.string = content
                                 actionFeedback = "登录链接已复制"
                             } label: {
                                 Label("复制登录链接", systemImage: "link")
-                                    .font(.system(size: 14, weight: .semibold))
+                                    .font(.system(.subheadline, weight: .semibold))
                                     .foregroundColor(MMDesign.textPrimary)
-                                    .padding(.horizontal, 18).frame(height: 44)
+                                    .padding(.horizontal, 18).frame(minHeight: 48)
                                     .mmGlass(radius: 22)
                             }
                             .buttonStyle(MMPressStyle())
                             .disabled(isRefreshable || saving)
-                            .opacity(isRefreshable || saving ? 0.4 : 1)
+                            .opacity(isRefreshable || saving ? 0.52 : 1)
+                            .accessibilityLabel("复制登录链接")
+                            .accessibilityHint(isRefreshable ? "二维码已失效，先刷新" : "复制后到浏览器打开确认")
                         }
                     }
                     if let actionFeedback {
                         Text(actionFeedback)
-                            .font(MMDesign.Typography.caption)
+                            .font(.system(.caption))
                             .foregroundColor(MMDesign.textSecondary)
+                            .accessibilityLabel(actionFeedback)
                     }
                     Text("本机扫码：保存到相册后，打开\(kind.displayName) App 用相册扫码确认。")
-                        .font(MMDesign.Typography.caption)
-                        .foregroundColor(MMDesign.textTertiary)
+                        .font(.system(.caption))
+                        .foregroundColor(MMDesign.textSecondary)
                         .multilineTextAlignment(.center)
                 }
                 if isRefreshable {
                     Button("刷新二维码") {
                         restartLogin()
                     }
-                    .font(.system(size: 15, weight: .semibold))
+                    .font(.system(.subheadline, weight: .semibold))
                     .foregroundColor(MMDesign.onInk)
                     .padding(.horizontal, 28)
-                    .frame(height: 48)
+                    .frame(minHeight: 48)
                     .background(MMDesign.ink)
                     .clipShape(Capsule())
+                    .accessibilityLabel("刷新二维码")
+                    .accessibilityHint("重新生成二维码并继续等待扫码")
                     // 二维码生成失败时手动粘贴入口必须可见，
                     // 播放弹窗场景没有添加账号页可退回去填。
                     VStack(alignment: .leading, spacing: 10) {
                         Text("或手动粘贴凭据")
-                            .font(MMDesign.Typography.caption)
+                            .font(.system(.caption, weight: .semibold))
                             .foregroundColor(MMDesign.textSecondary)
                         TextField(kind.manualCredentialHint, text: $manualCredential)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
-                            .font(.system(size: 15))
+                            .font(.system(.subheadline))
                             .foregroundColor(MMDesign.textPrimary)
                             .padding(.horizontal, 16)
-                            .frame(height: 52)
-                            .mmCard(radius: 18)
+                            .frame(minHeight: 52)
+                            .background(MMDesign.bgSubtle)
+                            .clipShape(RoundedRectangle(cornerRadius: 18))
+                            .accessibilityLabel("手动凭据")
+                            .accessibilityHint(kind.manualCredentialHint)
                         let manualDisabled = manualCredential
                             .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                         Button {
                             submitManualCredential()
                         } label: {
                             Text("用手动凭据登录")
-                                .font(.system(size: 15, weight: .semibold))
+                                .font(.system(.subheadline, weight: .semibold))
                                 .foregroundColor(MMDesign.textPrimary)
                                 .frame(maxWidth: .infinity)
-                                .frame(height: 48)
+                                .frame(minHeight: 48)
                                 .mmGlass(radius: 24)
-                                .opacity(manualDisabled ? 0.4 : 1)
+                                .opacity(manualDisabled ? 0.52 : 1)
                         }
                         .buttonStyle(MMPressStyle())
                         .disabled(manualDisabled || saving)
+                        .accessibilityLabel("用手动凭据登录")
+                        .accessibilityHint(manualDisabled ? "先粘贴手动凭据" : "保存凭据并完成登录")
                     }
                 }
                 Spacer()
             }
             .padding(.horizontal, MMDesign.Space.page)
+            .dynamicTypeSize(...DynamicTypeSize.accessibility3)
             .navigationTitle("\(kind.displayName)扫码登录")
             .mmNavigationBar()
             .mmPageBackground()
@@ -583,6 +673,21 @@ struct CloudQRLoginView: View {
         }
     }
 
+    private var qrAccessibilityLabel: String {
+        if succeeded { return "登录成功，即将自动退出" }
+        if saving { return "登录成功，正在保存" }
+        if session == nil && errorText == nil { return "正在获取二维码" }
+        if qrImageFailed { return "二维码加载失败，点按刷新" }
+        if errorText != nil { return "二维码获取失败，点按刷新" }
+        switch state {
+        case .waiting: return "\(kind.displayName)二维码，等待扫码"
+        case .scanned: return "已扫码，请在手机上确认"
+        case .confirmed: return "登录成功"
+        case .expired: return "二维码已过期，点按刷新"
+        case .cancelled: return "已取消登录，点按重新扫码"
+        }
+    }
+
     private var statusText: String {
         if succeeded { return "登录成功" }
         if saving { return "登录成功，正在保存…" }
@@ -608,10 +713,10 @@ struct CloudQRLoginView: View {
                     case .failure:
                         VStack(spacing: 8) {
                             Image(systemName: "exclamationmark.triangle")
-                                .font(.system(size: 28, weight: .light))
+                                .font(.system(.title, weight: .light))
                                 .foregroundColor(MMDesign.danger)
                             Text("二维码加载失败")
-                                .font(MMDesign.Typography.caption)
+                                .font(.system(.caption))
                                 .foregroundColor(MMDesign.textSecondary)
                         }
                         .onAppear { qrImageFailed = true }
@@ -841,29 +946,29 @@ struct CloudBrowseView: View {
         ScrollView {
             LazyVStack(spacing: 12) {
                 if loading {
-                    ProgressView()
+                    LoadingView(message: "正在加载文件…")
                         .padding(.top, 60)
+                        .accessibilityLabel("正在加载文件")
                 } else if let errorText {
-                    VStack(spacing: 14) {
-                        Text(errorText)
-                            .font(MMDesign.Typography.body)
-                            .foregroundColor(MMDesign.textSecondary)
-                            .multilineTextAlignment(.center)
-                        Button("重试") { Task { await load(forceRefresh: true) } }
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundColor(MMDesign.onInk)
-                            .padding(.horizontal, 28)
-                            .frame(height: 48)
-                            .background(MMDesign.ink)
-                            .clipShape(Capsule())
+                    EmptyStateView(
+                        title: "加载失败",
+                        message: errorText,
+                        systemImage: "exclamationmark.triangle",
+                        actionTitle: "重试"
+                    ) {
+                        Task { await load(forceRefresh: true) }
                     }
                     .padding(.top, 60)
                     .padding(.horizontal, MMDesign.Space.page)
+                    .accessibilityLabel("加载失败，\(errorText)")
                 } else if items.isEmpty {
-                    Text("这里是空的")
-                        .font(MMDesign.Typography.body)
-                        .foregroundColor(MMDesign.textSecondary)
-                        .padding(.top, 60)
+                    EmptyStateView(
+                        title: "这里是空的",
+                        message: "这个文件夹里暂时没有可显示的文件。",
+                        systemImage: "folder"
+                    )
+                    .padding(.top, 60)
+                    .padding(.horizontal, MMDesign.Space.page)
                 } else {
                     ForEach(items) { item in
                         row(item)
@@ -873,6 +978,7 @@ struct CloudBrowseView: View {
             .padding(.horizontal, MMDesign.Space.page)
             .padding(.vertical, 16)
         }
+        .dynamicTypeSize(...DynamicTypeSize.accessibility3)
         .navigationTitle(title)
         .mmNavigationBar()
         .mmHideTabBar()
@@ -900,6 +1006,8 @@ struct CloudBrowseView: View {
                 rowContent(item)
             }
             .buttonStyle(MMPressStyle())
+            .accessibilityLabel(rowAccessibilityLabel(item))
+            .accessibilityHint("打开这个文件夹")
         } else {
             Button {
                 Task { await play(item) }
@@ -908,6 +1016,10 @@ struct CloudBrowseView: View {
             }
             .buttonStyle(MMPressStyle())
             .disabled(resolvingId != nil)
+            .accessibilityLabel(rowAccessibilityLabel(item))
+            .accessibilityHint(item.isVideo
+                               ? (resolvingId == item.id ? "正在解析播放地址" : "播放这个视频")
+                               : "这个文件不能直接播放")
         }
     }
 
@@ -921,42 +1033,57 @@ struct CloudBrowseView: View {
             thumb(item)
             VStack(alignment: .leading, spacing: 3) {
                 Text(item.name)
-                    .font(.system(size: 15, weight: .medium))
+                    .font(.system(.callout, weight: .semibold))
                     .foregroundColor(MMDesign.textPrimary)
                     .lineLimit(2)
                     .multilineTextAlignment(.leading)
                 if let subtitle = subtitle(item) {
                     Text(subtitle)
-                        .font(MMDesign.Typography.caption)
+                        .font(.system(.caption))
                         .foregroundColor(MMDesign.textSecondary)
-                        .lineLimit(1)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
                 }
             }
-            Spacer()
+            Spacer(minLength: 8)
             if resolvingId == item.id {
                 ProgressView()
+                    .accessibilityLabel("正在解析")
             } else {
                 Image(systemName: item.isFolder ? "chevron.right" : (item.isVideo ? "play.circle.fill" : "doc.text"))
-                    .font(.system(size: item.isFolder ? 13 : (item.isVideo ? 26 : 18), weight: .semibold))
-                    .foregroundColor(item.isFolder || !item.isVideo ? MMDesign.textTertiary : MMDesign.textPrimary)
+                    .font(.system(item.isFolder ? .footnote : (item.isVideo ? .title2 : .headline), weight: .semibold))
+                    .foregroundColor(item.isFolder || !item.isVideo ? MMDesign.textSecondary : MMDesign.textPrimary)
             }
         }
-        .padding(14)
-        .mmCard(radius: 22)
+        .padding(16)
+        .mmCard()
     }
 
     @ViewBuilder
     private func thumb(_ item: CloudItem) -> some View {
         if let thumb = item.thumbnailURL, URL(string: thumb) != nil {
-            PosterView(urlString: thumb, fillFrame: true, cornerRadius: 14)
+            PosterView(urlString: thumb, fillFrame: true, cornerRadius: 16)
                 .frame(width: 52, height: 52)
         } else {
             Image(systemName: item.isFolder ? "folder.fill" : (item.isVideo ? "film" : "doc"))
-                .font(.system(size: 20, weight: .medium))
+                .font(.system(.title3, weight: .medium))
                 .foregroundColor(MMDesign.textPrimary)
                 .frame(width: 52, height: 52)
-                .mmGlass(radius: 14)
+                .mmGlass(radius: 16)
         }
+    }
+
+    private func rowAccessibilityLabel(_ item: CloudItem) -> String {
+        var parts = [item.name]
+        if item.isFolder {
+            parts.append("文件夹")
+        } else if item.isVideo {
+            parts.append(resolvingId == item.id ? "视频，正在解析" : "视频")
+        } else {
+            parts.append("文件")
+        }
+        if let subtitle = subtitle(item) { parts.append(subtitle) }
+        return parts.joined(separator: "，")
     }
 
     private func subtitle(_ item: CloudItem) -> String? {

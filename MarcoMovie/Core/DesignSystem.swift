@@ -19,15 +19,34 @@ enum MMDesign {
     static let bgCanvas = dynamic(dark: 0x0B0B0C, light: 0xF5F3F0)
     static let bgCard = dynamic(dark: 0x1B1B1D, light: 0xFBF9F6)
     static let bgSheet = dynamic(dark: 0x1B1B1D, light: 0xFAF8F5)
-    static let bgSubtle = dynamic(dark: 0x262628, light: 0xECE8E1)
-    static let bgPressed = dynamic(dark: 0x2E2E30, light: 0xE2DDD4)
-    static let textPrimary = dynamic(dark: 0xF5F5F4, light: 0x141414)
-    static let textSecondary = dynamic(dark: 0xC9C9CC, light: 0x55555A)
-    static let textTertiary = dynamic(dark: 0x8E8E93, light: 0x76767E)
+    static let bgSubtle = dynamic(dark: 0x262628, light: 0xECE8E1,
+                                  darkHighContrast: 0x303033, lightHighContrast: 0xE0DAD0)
+    static let bgPressed = dynamic(dark: 0x2E2E30, light: 0xE2DDD4,
+                                   darkHighContrast: 0x3A3A3C, lightHighContrast: 0xD5CFC4)
+    static let textPrimary = dynamic(dark: 0xF5F5F4, light: 0x141414,
+                                     darkHighContrast: 0xFFFFFF, lightHighContrast: 0x000000)
+    static let textSecondary = dynamic(dark: 0xC9C9CC, light: 0x55555A,
+                                       darkHighContrast: 0xE6E6E9, lightHighContrast: 0x3F3F45)
+    static let textTertiary = dynamic(dark: 0x8E8E93, light: 0x76767E,
+                                      darkHighContrast: 0xC2C2C8, lightHighContrast: 0x55555A)
+    /// 骨架占位专用色：旧 bgSubtle 在暖灰底上对比约 1.10，近乎消失；
+    /// 这里只加深骨架本身，不改变普通 subtle 表面与默认页面观感。
+    static let skeletonFill = dynamic(dark: 0x2E2E30, light: 0xDDD6CB,
+                                      darkHighContrast: 0x48484A, lightHighContrast: 0xCFC6B8)
+    /// 卡片描边：深色下阴影几乎不可见，必须靠细描边分层；浅色保持极淡。
+    static let cardBorder = Color(uiColor: UIColor { trait in
+        let highContrast = trait.accessibilityContrast == .high
+        if trait.userInterfaceStyle == .dark {
+            return UIColor.white.withAlphaComponent(highContrast ? 0.34 : 0.12)
+        }
+        return UIColor.black.withAlphaComponent(highContrast ? 0.28 : 0.045)
+    })
     static let hairline = Color(uiColor: UIColor { trait in
-        trait.userInterfaceStyle == .dark
-            ? UIColor.white.withAlphaComponent(0.10)
-            : UIColor.black.withAlphaComponent(0.06)
+        let highContrast = trait.accessibilityContrast == .high
+        if trait.userInterfaceStyle == .dark {
+            return UIColor.white.withAlphaComponent(highContrast ? 0.30 : 0.10)
+        }
+        return UIColor.black.withAlphaComponent(highContrast ? 0.24 : 0.06)
     })
     /// 墨色：主按钮/选中态填充（浅色黑、深色白）。
     static let ink = dynamic(dark: 0xFFFFFF, light: 0x141414)
@@ -52,9 +71,15 @@ enum MMDesign {
     static let accentPresets: [AccentPreset] = [.init(id: 0, name: "黑白", hex: 0x141414)]
     static let accentDefaultsKey = "mm.accentPreset"
 
-    private static func dynamic(dark: UInt32, light: UInt32) -> Color {
+    private static func dynamic(dark: UInt32, light: UInt32,
+                                darkHighContrast: UInt32? = nil,
+                                lightHighContrast: UInt32? = nil) -> Color {
         Color(uiColor: UIColor { trait in
-            UIColor(hex: trait.userInterfaceStyle == .dark ? dark : light)
+            let highContrast = trait.accessibilityContrast == .high
+            if trait.userInterfaceStyle == .dark {
+                return UIColor(hex: highContrast ? (darkHighContrast ?? dark) : dark)
+            }
+            return UIColor(hex: highContrast ? (lightHighContrast ?? light) : light)
         })
     }
 
@@ -77,18 +102,83 @@ enum MMDesign {
         static let row: CGFloat = 12
     }
 
+    /// 跨页面统一的布局 token。默认值刻意保持 D4 现状；大字体只允许
+    /// 控件增高/换行，regular width 只限制内容最大宽度，不重构导航。
+    enum Layout {
+        static let minimumTouchTarget: CGFloat = 44
+        static let primaryButtonHeight: CGFloat = 54
+        static let rootHeaderMinHeight: CGFloat = 52
+        static let pageBottomInset: CGFloat = 120
+        static let sheetBottomInset: CGFloat = 32
+        static let emptyStateIconDiameter: CGFloat = 72
+        static let readableContentMaxWidth: CGFloat = 920
+        static let formContentMaxWidth: CGFloat = 760
+        static let onboardingContentMaxWidth: CGFloat = 640
+        static let emptyStateContentMaxWidth: CGFloat = 560
+        static let dockMaxWidth: CGFloat = 560
+
+        /// 视觉尺寸可以小于 44，但有效热区不得小于 44。
+        static func touchTargetSize(visual: CGFloat) -> CGFloat {
+            max(visual, minimumTouchTarget)
+        }
+
+        /// compact 不限制（保持手机全宽）；regular 居中限制，避免 iPad 无限拉宽。
+        static func contentMaxWidth(isRegularWidth: Bool,
+                                    regularMaxWidth: CGFloat = readableContentMaxWidth) -> CGFloat {
+            isRegularWidth ? regularMaxWidth : .infinity
+        }
+
+        /// 海报网格列数：手机默认 3 列不变；无障碍大字体降为 2 列保标题可读；
+        /// iPad regular 增至 5 列，避免海报被拉得过大。
+        static func mediaGridColumnCount(isRegularWidth: Bool,
+                                         isAccessibilitySize: Bool) -> Int {
+            if isRegularWidth { return isAccessibilitySize ? 4 : 5 }
+            return isAccessibilitySize ? 2 : 3
+        }
+
+        /// 分段控件在大字体或选项较多时改纵向，避免文字被压扁截断。
+        static func shouldStackSegmented(isAccessibilitySize: Bool,
+                                         optionCount: Int) -> Bool {
+            isAccessibilitySize || optionCount > 3
+        }
+    }
+
     // MARK: 字体层级（D4 稿数值，字距收紧）
 
     enum Typography {
-        static let greeting = Font.system(size: 28, weight: .bold)
-        static let largeTitle = Font.system(size: 28, weight: .bold)
-        static let detailTitle = Font.system(size: 38, weight: .bold)
-        static let title = Font.system(size: 20, weight: .bold)
-        static let sectionTitle = Font.system(size: 20, weight: .bold)
-        static let body = Font.system(size: 15)
-        static let cardTitle = Font.system(size: 13.5, weight: .semibold)
-        static let caption = Font.system(size: 12.5)
-        static let badge = Font.system(size: 10, weight: .semibold)
+        /// 以 D4 默认字号为基准、相对系统文本样式缩放。默认 Dynamic Type
+        /// 下与旧固定字号完全一致；用户调大字体时才等比放大。
+        static func scaled(size: CGFloat,
+                           weight: Font.Weight = .regular,
+                           relativeTo textStyle: Font.TextStyle) -> Font {
+            let uiStyle: UIFont.TextStyle
+            switch textStyle {
+            case .largeTitle: uiStyle = .largeTitle
+            case .title: uiStyle = .title1
+            case .title2: uiStyle = .title2
+            case .title3: uiStyle = .title3
+            case .headline: uiStyle = .headline
+            case .subheadline: uiStyle = .subheadline
+            case .body: uiStyle = .body
+            case .callout: uiStyle = .callout
+            case .footnote: uiStyle = .footnote
+            case .caption: uiStyle = .caption1
+            case .caption2: uiStyle = .caption2
+            @unknown default: uiStyle = .body
+            }
+            let scaledSize = UIFontMetrics(forTextStyle: uiStyle).scaledValue(for: size)
+            return .system(size: scaledSize, weight: weight)
+        }
+
+        static var greeting: Font { scaled(size: 28, weight: .bold, relativeTo: .largeTitle) }
+        static var largeTitle: Font { scaled(size: 28, weight: .bold, relativeTo: .largeTitle) }
+        static var detailTitle: Font { scaled(size: 38, weight: .bold, relativeTo: .largeTitle) }
+        static var title: Font { scaled(size: 20, weight: .bold, relativeTo: .title3) }
+        static var sectionTitle: Font { scaled(size: 20, weight: .bold, relativeTo: .title3) }
+        static var body: Font { scaled(size: 15, relativeTo: .body) }
+        static var cardTitle: Font { scaled(size: 13.5, weight: .semibold, relativeTo: .subheadline) }
+        static var caption: Font { scaled(size: 12.5, relativeTo: .caption) }
+        static var badge: Font { scaled(size: 10, weight: .semibold, relativeTo: .caption2) }
     }
 
     /// 导航栏外观：bgCanvas 底 + textPrimary 字（动态色随浅/深自动切换），
@@ -107,11 +197,13 @@ enum MMDesign {
         appearance.shadowColor = .clear
         appearance.titleTextAttributes = [
             .foregroundColor: fg,
-            .font: UIFont.systemFont(ofSize: 17, weight: .semibold),
+            .font: UIFontMetrics(forTextStyle: .headline).scaledFont(
+                for: UIFont.systemFont(ofSize: 17, weight: .semibold)),
         ]
         appearance.largeTitleTextAttributes = [
             .foregroundColor: fg,
-            .font: UIFont.systemFont(ofSize: 28, weight: .bold),
+            .font: UIFontMetrics(forTextStyle: .largeTitle).scaledFont(
+                for: UIFont.systemFont(ofSize: 28, weight: .bold)),
         ]
         // 返回按钮/工具栏图标跟随墨色（浅黑深白）。
         UINavigationBar.appearance().tintColor = UIColor { trait in
@@ -182,12 +274,42 @@ struct MMGlassModifier: ViewModifier {
     var radius: CGFloat
     var dark: Bool = false
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.mmAccessibilityRevision) private var accessibilityRevision
     /// 显式 dark（播放器压视频）或当前深色模式时走深色玻璃。
     private var effectiveDark: Bool { dark || colorScheme == .dark }
+    private var increasedContrast: Bool { colorSchemeContrast == .increased }
+    /// SwiftUI 对应 environment key 在旧系统不可用，统一读 UIKit 状态；
+    /// 设置变更后下一次视图刷新即生效，材质本身不依赖动画。
+    private var reduceTransparency: Bool { UIAccessibility.isReduceTransparencyEnabled }
 
+    @ViewBuilder
     func body(content: Content) -> some View {
-        if #available(iOS 26.0, *) {
-            content.glassEffect(.regular, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
+        let _ = accessibilityRevision
+        if reduceTransparency {
+            // 减少透明度：完全不用玻璃/材质，改实心暖灰或深灰 + 清晰描边。
+            content
+                .background(
+                    RoundedRectangle(cornerRadius: radius, style: .continuous)
+                        .fill(effectiveDark ? Color(hex: 0x1B1B1D) : MMDesign.bgCard)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: radius, style: .continuous)
+                        .strokeBorder(effectiveDark ? Color.white.opacity(0.34) : Color.black.opacity(0.18),
+                                      lineWidth: increasedContrast ? 1 : 0.75)
+                )
+                .shadow(color: .black.opacity(effectiveDark ? 0.30 : 0.08), radius: 14, x: 0, y: 8)
+        } else if #available(iOS 26.0, *) {
+            content
+                .glassEffect(.regular, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
+                .overlay {
+                    if increasedContrast {
+                        RoundedRectangle(cornerRadius: radius, style: .continuous)
+                            .strokeBorder(effectiveDark ? Color.white.opacity(0.42) : Color.black.opacity(0.24),
+                                          lineWidth: 1)
+                    }
+                }
         } else {
             content
                 .background(.ultraThinMaterial)
@@ -201,8 +323,11 @@ struct MMGlassModifier: ViewModifier {
                 .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: radius, style: .continuous)
-                        .stroke(effectiveDark ? Color.white.opacity(0.26) : Color.black.opacity(0.06),
-                                lineWidth: 0.5)
+                        .strokeBorder(
+                            effectiveDark
+                                ? Color.white.opacity(increasedContrast ? 0.42 : 0.26)
+                                : Color.black.opacity(increasedContrast ? 0.24 : 0.06),
+                            lineWidth: increasedContrast ? 1 : 0.5)
                 )
                 .shadow(color: .black.opacity(effectiveDark ? 0.35 : 0.10), radius: 18, x: 0, y: 10)
                 .shadow(color: .black.opacity(0.04), radius: 4, x: 0, y: 2)
@@ -259,6 +384,50 @@ extension View {
                     .fill(MMDesign.bgCard)
                     .shadow(color: .black.opacity(0.07), radius: 12, x: 0, y: 6)
             )
+            .overlay(
+                RoundedRectangle(cornerRadius: radius, style: .continuous)
+                    .strokeBorder(MMDesign.cardBorder, lineWidth: 0.75)
+            )
+    }
+
+    /// 保证有效触控热区至少 44×44；视觉元素本身可保持 34/42 等克制尺寸，
+    /// 调用方把本修饰符放在 Button label 外层即可。
+    func mmMinimumTouchTarget(width: CGFloat = MMDesign.Layout.minimumTouchTarget,
+                              height: CGFloat = MMDesign.Layout.minimumTouchTarget) -> some View {
+        frame(minWidth: MMDesign.Layout.touchTargetSize(visual: width),
+              minHeight: MMDesign.Layout.touchTargetSize(visual: height))
+            .contentShape(Rectangle())
+    }
+
+    /// iPad regular width 下限制并居中内容；compact 完全保持原布局。
+    /// 不应用于 Hero/播放器等应全幅出血的表面。
+    func mmReadableContentWidth(
+        regularMaxWidth: CGFloat = MMDesign.Layout.readableContentMaxWidth
+    ) -> some View {
+        modifier(MMReadableContentWidthModifier(regularMaxWidth: regularMaxWidth))
+    }
+
+    /// 装饰性图标/分隔线/骨架块不进入 VoiceOver 顺序。
+    func mmDecorative() -> some View {
+        accessibilityHidden(true)
+    }
+
+    /// 分区/页面标题语义，供 VoiceOver 标题导航使用。
+    func mmAccessibilityHeader() -> some View {
+        accessibilityAddTraits(.isHeader)
+    }
+}
+
+private struct MMReadableContentWidthModifier: ViewModifier {
+    let regularMaxWidth: CGFloat
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+
+    func body(content: Content) -> some View {
+        content
+            .frame(maxWidth: MMDesign.Layout.contentMaxWidth(
+                isRegularWidth: horizontalSizeClass == .regular,
+                regularMaxWidth: regularMaxWidth))
+            .frame(maxWidth: .infinity, alignment: .center)
     }
 }
 
@@ -279,6 +448,13 @@ private struct OpenHistoryActionKey: EnvironmentKey {
     static let defaultValue: (() -> Void)? = nil
 }
 
+/// 系统无障碍开关（Reduce Transparency / Reduce Motion / Increase Contrast）
+/// 变化时由 RootView 递增。直接读 UIAccessibility 的材质修饰符订阅它，
+/// 避免用户在系统设置切换后还要重启 App 才刷新玻璃/微光。
+struct MMAccessibilityRevisionKey: EnvironmentKey {
+    static let defaultValue: Int = 0
+}
+
 extension EnvironmentValues {
     var legacyDockState: LegacyDockState? {
         get { self[LegacyDockStateKey.self] }
@@ -288,6 +464,11 @@ extension EnvironmentValues {
     var mmOpenHistory: (() -> Void)? {
         get { self[OpenHistoryActionKey.self] }
         set { self[OpenHistoryActionKey.self] = newValue }
+    }
+
+    var mmAccessibilityRevision: Int {
+        get { self[MMAccessibilityRevisionKey.self] }
+        set { self[MMAccessibilityRevisionKey.self] = newValue }
     }
 }
 
@@ -459,16 +640,23 @@ func withMMAnimation(_ animation: Animation = MMDesign.Motion.spring,
 
 extension AnyTransition {
     /// 右侧抽屉：从右滑入/向右滑出 + 淡入（选集/设置面板共用）。
+    /// Reduce Motion 时只淡入淡出，不做位移动画。
     static var mmDrawer: AnyTransition {
-        .move(edge: .trailing).combined(with: .opacity)
+        MMDesign.Motion.reduceMotion
+            ? .opacity
+            : .move(edge: .trailing).combined(with: .opacity)
     }
-    /// 空/加载/内容状态切换：淡入 + 轻微上浮缩放。
+    /// 空/加载/内容状态切换：淡入 + 轻微上浮缩放；Reduce Motion 只淡入。
     static var mmStateSwap: AnyTransition {
-        .opacity.combined(with: .scale(scale: 0.985)).combined(with: .offset(y: 6))
+        MMDesign.Motion.reduceMotion
+            ? .opacity
+            : .opacity.combined(with: .scale(scale: 0.985)).combined(with: .offset(y: 6))
     }
-    /// 浮层/toast：自下轻浮现。
+    /// 浮层/toast：自下轻浮现；Reduce Motion 只淡入。
     static var mmFloatUp: AnyTransition {
-        .opacity.combined(with: .offset(y: 12))
+        MMDesign.Motion.reduceMotion
+            ? .opacity
+            : .opacity.combined(with: .offset(y: 12))
     }
 }
 
@@ -532,21 +720,34 @@ struct MMChip: View {
     var body: some View {
         Button(action: action) {
             Text(title)
-                .font(.system(size: 13.5, weight: isSelected ? .semibold : .medium))
+                .font(MMDesign.Typography.scaled(
+                    size: 13.5,
+                    weight: isSelected ? .semibold : .medium,
+                    relativeTo: .subheadline))
                 .foregroundColor(isSelected ? MMDesign.onInk : MMDesign.textSecondary)
-                .frame(height: 34)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+                // 视觉胶囊仍为 34pt 起步；外层补足 44pt 有效热区，
+                // 大字体时胶囊随文字增高而不是截断。
+                .frame(minHeight: 34)
                 .padding(.horizontal, 15)
                 .background(isSelected ? MMDesign.ink : Color.clear)
                 .clipShape(Capsule())
                 .modifier(ChipGlass(isSelected: isSelected))
+                .mmMinimumTouchTarget()
         }
         .buttonStyle(MMPressStyle())
         .mmAnimation(MMDesign.Motion.snappy, value: isSelected)
+        .accessibilityLabel(title)
+        .accessibilityValue(isSelected ? "已选中" : "未选中")
+        .accessibilityAddTraits(isSelected ? [.isSelected] : [])
     }
 
     private struct ChipGlass: ViewModifier {
         let isSelected: Bool
+        @Environment(\.mmAccessibilityRevision) private var accessibilityRevision
         func body(content: Content) -> some View {
+            let _ = accessibilityRevision
             if isSelected {
                 content.background(
                     Capsule()
@@ -555,9 +756,12 @@ struct MMChip: View {
                 )
             } else {
                 // 横滑分类栏可能有 15–20 个 chip 并存，使用轻量半透明底 + 0.5pt 细描边替代实时玻璃采样，避免滚动 GPU 过载。
+                // 减少透明度时改实心底；描边走动态 hairline，增加对比时自动加深。
                 content
-                    .background(MMDesign.bgCard.opacity(0.88), in: Capsule())
-                    .overlay(Capsule().stroke(MMDesign.hairline, lineWidth: 0.5))
+                    .background(
+                        MMDesign.bgCard.opacity(UIAccessibility.isReduceTransparencyEnabled ? 1 : 0.88),
+                        in: Capsule())
+                    .overlay(Capsule().strokeBorder(MMDesign.hairline, lineWidth: 0.75))
             }
         }
     }
@@ -567,77 +771,104 @@ struct MMChip: View {
 
 struct MMGlassCircleButton: View {
     let systemImage: String
+    /// 图标按钮必须由调用方给出动作名称，禁止 VoiceOver 只读出符号名。
+    let accessibilityLabel: String
+    var accessibilityHint: String? = nil
     var dark: Bool = false
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
             Image(systemName: systemImage)
-                .font(.system(size: 17, weight: .medium))
+                .font(MMDesign.Typography.scaled(size: 17, weight: .medium, relativeTo: .body))
                 .foregroundColor(dark ? .white : MMDesign.textPrimary)
                 .frame(width: 42, height: 42)
                 .mmGlass(radius: 21, dark: dark)
+                .mmDecorative()
+                // 视觉圆钮保持 42pt，有效热区补足到 44pt。
+                .mmMinimumTouchTarget()
         }
         .buttonStyle(MMPressStyle(scale: 0.92))
+        .accessibilityLabel(accessibilityLabel)
+        .accessibilityHint(accessibilityHint ?? "")
     }
 }
 
 // MARK: - 骨架屏
 
 struct MMSkeletonCard: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var shimmer = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
             RoundedRectangle(cornerRadius: MMDesign.Radius.poster)
-                .fill(MMDesign.bgSubtle)
+                .fill(MMDesign.skeletonFill)
                 .aspectRatio(2.0 / 3.0, contentMode: .fit)
             RoundedRectangle(cornerRadius: 4)
-                .fill(MMDesign.bgSubtle)
+                .fill(MMDesign.skeletonFill)
                 .frame(height: 12)
                 .padding(.trailing, 24)
             RoundedRectangle(cornerRadius: 4)
-                .fill(MMDesign.bgSubtle)
+                .fill(MMDesign.skeletonFill)
                 .frame(height: 10)
                 .padding(.trailing, 56)
         }
-        .opacity(shimmer ? 0.45 : 0.9)
-        .animation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true), value: shimmer)
-        .onAppear { shimmer = true }
+        // Reduce Motion 时保持静态可见，不做无限呼吸动画。
+        .opacity(reduceMotion ? 0.9 : (shimmer ? 0.55 : 0.95))
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.9).repeatForever(autoreverses: true),
+                   value: shimmer)
+        .onAppear { if !reduceMotion { shimmer = true } }
+        .mmDecorative()
     }
 }
 
 struct MMSkeletonGrid: View {
     var count: Int = 9
+    var voiceOverLabel: String = "正在加载内容"
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
     var body: some View {
+        let columns = MMDesign.Layout.mediaGridColumnCount(
+            isRegularWidth: horizontalSizeClass == .regular,
+            isAccessibilitySize: dynamicTypeSize.isAccessibilitySize)
         LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: MMDesign.Space.grid),
-                                 count: 3),
+                                 count: columns),
                   spacing: 20) {
             ForEach(0..<count, id: \.self) { _ in MMSkeletonCard() }
         }
         .padding(.horizontal, MMDesign.Space.page)
+        .mmReadableContentWidth()
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(voiceOverLabel)
+        .accessibilityAddTraits(.updatesFrequently)
     }
 }
 
 
 /// 五个根 Tab 统一自绘页眉：系统导航栏全部隐藏，避免
 /// hidden/large/inline 三种形态切换时高度变化造成抖动。
-/// 页眉高度恒定 52（标题 28pt + 上下留白），五页完全一致。
+/// 默认字号下最小高度 52（标题 28pt + 上下留白）；大字体允许增高换行，
+/// 不再用固定高度截断。首页 Hero 贴顶是独立需求，本组件不触碰。
 struct MMRootHeader<Trailing: View>: View {
     let title: String
     @ViewBuilder var trailing: () -> Trailing
     var body: some View {
-        HStack(alignment: .center) {
+        HStack(alignment: .center, spacing: 12) {
             Text(title)
                 .font(MMDesign.Typography.largeTitle)
                 .tracking(-0.6)
                 .foregroundColor(MMDesign.textPrimary)
-                .lineLimit(1)
+                .fixedSize(horizontal: false, vertical: true)
+                .mmAccessibilityHeader()
             Spacer(minLength: 0)
             trailing()
         }
         .padding(.horizontal, MMDesign.Space.page)
-        .frame(height: 52)
+        .padding(.vertical, 6)
+        .frame(minHeight: MMDesign.Layout.rootHeaderMinHeight)
+        .mmReadableContentWidth()
     }
 }
 

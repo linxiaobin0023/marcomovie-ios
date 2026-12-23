@@ -70,8 +70,13 @@ struct FavoritesView: View {
                 MMRootHeader(title: segment == 0 ? "收藏" : "历史") {
                     if segment == 1 && !store.history.isEmpty {
                         Button("清空") { showClearHistoryConfirm = true }
-                            .font(.system(size: 14, weight: .medium))
+                            .font(.subheadline.weight(.medium))
                             .foregroundColor(MMDesign.danger)
+                            .padding(.horizontal, 8)
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                            .accessibilityLabel("清空全部观看历史")
+                            .accessibilityHint("清空前会再次确认")
                     }
                 }
                 MMSegmented(options: [(0, "收藏"), (1, "历史")], selection: segmentBinding)
@@ -90,6 +95,8 @@ struct FavoritesView: View {
                 .mmAnimation(MMDesign.Motion.spring, value: store.favorites.isEmpty)
                 .mmAnimation(MMDesign.Motion.spring, value: store.history.isEmpty)
             }
+            .mmReadableContentWidth(regularMaxWidth: MMDesign.Layout.formContentMaxWidth)
+            .background(MMDesign.bgCanvas.ignoresSafeArea())
             .navigationBarHidden(true)
             .mmPageBackground()
             .background {
@@ -182,7 +189,8 @@ struct FavoritesView: View {
                                 decision: CrossSourceLibrary.openDecision(
                                     for: record,
                                     existingSourceIds: existingSourceIds,
-                                    currentSourceId: store.currentSource?.id))
+                                    currentSourceId: store.currentSource?.id),
+                                deleteAction: { store.deleteFavorite(id: record.id) })
                             .listRowBackground(Color.clear)
                             .listRowInsets(EdgeInsets(top: 4, leading: 20, bottom: 4, trailing: 20))
                             .listRowSeparatorTint(MMDesign.hairline)
@@ -196,6 +204,9 @@ struct FavoritesView: View {
                     }
                     .listStyle(.plain)
                     .scrollContentBackground(.hidden)
+                    .safeAreaInset(edge: .bottom) {
+                        Color.clear.frame(height: MMDesign.Layout.pageBottomInset)
+                    }
                 }
             }
         }
@@ -226,7 +237,8 @@ struct FavoritesView: View {
                                 decision: CrossSourceLibrary.openDecision(
                                     for: record,
                                     existingSourceIds: existingSourceIds,
-                                    currentSourceId: store.currentSource?.id))
+                                    currentSourceId: store.currentSource?.id),
+                                deleteAction: { store.deleteHistory(id: record.id) })
                             .listRowBackground(Color.clear)
                             .listRowInsets(EdgeInsets(top: 4, leading: 20, bottom: 4, trailing: 20))
                             .listRowSeparatorTint(MMDesign.hairline)
@@ -240,6 +252,9 @@ struct FavoritesView: View {
                     }
                     .listStyle(.plain)
                     .scrollContentBackground(.hidden)
+                    .safeAreaInset(edge: .bottom) {
+                        Color.clear.frame(height: MMDesign.Layout.pageBottomInset)
+                    }
                 }
             }
         }
@@ -269,8 +284,17 @@ struct FavoritesView: View {
         }
     }
 
+    private func rowAccessibilityLabel(item: MediaItem, sourceName: String,
+                                       subtitle: String?, isOrphan: Bool) -> String {
+        var parts = [item.title]
+        if let subtitle, !subtitle.isEmpty { parts.append(subtitle) }
+        parts.append(isOrphan ? "\(sourceName)，源已失效" : sourceName)
+        return parts.joined(separator: "，")
+    }
+
     private func row(item: MediaItem, sourceName: String, subtitle: String?,
-                     decision: CrossSourceOpenDecision) -> some View {
+                     decision: CrossSourceOpenDecision,
+                     deleteAction: @escaping () -> Void) -> some View {
         let isOrphan: Bool
         if case .orphanFallback = decision { isOrphan = true } else { isOrphan = false }
         return Button {
@@ -279,40 +303,49 @@ struct FavoritesView: View {
             HStack(spacing: Theme.spacingM) {
                 PosterView(urlString: item.posterURL, maxPixel: 180)
                     .frame(width: 52)
+                    .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: Theme.spacingXS) {
                     Text(item.title)
-                        .font(Theme.cardTitleFont)
-                        .foregroundColor(Theme.primaryText)
-                        .lineLimit(1)
+                        .font(.footnote.weight(.semibold))
+                        .foregroundColor(MMDesign.textPrimary)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
                     if let subtitle = subtitle, !subtitle.isEmpty {
                         Text(subtitle)
-                            .font(Theme.captionFont)
-                            .foregroundColor(Theme.secondaryText)
-                            .lineLimit(1)
+                            .font(.caption)
+                            .foregroundColor(MMDesign.textSecondary)
+                            .lineLimit(2)
                     }
                     Text(isOrphan ? "\(sourceName)（源已失效）" : sourceName)
-                        .font(Theme.captionFont)
-                        .foregroundColor(isOrphan ? Theme.accent : Theme.secondaryText)
-                        .lineLimit(1)
+                        .font(.caption)
+                        .foregroundColor(isOrphan ? MMDesign.textPrimary : MMDesign.textSecondary)
+                        .lineLimit(2)
                 }
                 Spacer()
                 if isOrphan {
                     HStack(spacing: 4) {
                         Image(systemName: "magnifyingglass")
-                            .font(.system(size: 12, weight: .medium))
+                            .font(.caption.weight(.medium))
                         Text("找同名")
-                            .font(Theme.captionFont)
+                            .font(.caption)
                     }
-                    .foregroundColor(Theme.accent)
+                    .foregroundColor(MMDesign.textPrimary)
+                    .accessibilityHidden(true)
                 } else {
                     Image(systemName: "chevron.right")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(Theme.tertiaryText)
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(MMDesign.textTertiary)
+                        .accessibilityHidden(true)
                 }
             }
             .padding(.vertical, 6)
+            .frame(minHeight: 64)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(rowAccessibilityLabel(item: item, sourceName: sourceName,
+                                                  subtitle: subtitle, isOrphan: isOrphan))
+        .accessibilityHint(isOrphan ? "源已失效，打开聚合搜索找同名" : "打开详情")
+        .accessibilityAction(named: "删除") { deleteAction() }
     }
 }

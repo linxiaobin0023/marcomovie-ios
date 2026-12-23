@@ -45,21 +45,27 @@ struct ProfileView: View {
                         }
                     }
                     MMFormSection(title: "关于") {
-                        HStack {
+                        HStack(alignment: .firstTextBaseline) {
                             Text("缤果TV BingTV")
-                            Spacer()
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 12)
                             Text(versionText)
                                 .foregroundColor(MMDesign.textSecondary)
+                                .multilineTextAlignment(.trailing)
                         }
                         .mmFormRow()
+                        .accessibilityElement(children: .combine)
+                        .accessibilityLabel("缤果TV BingTV，版本 \(versionText)")
                         MMFormDivider()
-                        HStack {
+                        HStack(alignment: .firstTextBaseline) {
                             Text("作者")
-                            Spacer()
+                            Spacer(minLength: 12)
                             Text("Bing")
                                 .foregroundColor(MMDesign.textSecondary)
                         }
                         .mmFormRow()
+                        .accessibilityElement(children: .combine)
+                        .accessibilityLabel("作者，Bing")
                     }
                     MMFormSection(title: "作者声明") {
                         VStack(alignment: .leading, spacing: 14) {
@@ -78,6 +84,8 @@ struct ProfileView: View {
                     }
                 }
             }
+            .mmReadableContentWidth(regularMaxWidth: MMDesign.Layout.formContentMaxWidth)
+            .background(MMDesign.bgCanvas.ignoresSafeArea())
             .navigationBarHidden(true)
             .mmPageBackground()
         }
@@ -86,18 +94,20 @@ struct ProfileView: View {
     private func declarationBlock(title: String, body: String) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             Text(title)
-                .font(.system(size: 13, weight: .semibold))
+                .font(.footnote.weight(.semibold))
                 .foregroundColor(MMDesign.textPrimary)
+                .accessibilityAddTraits(.isHeader)
             declarationText(body)
         }
     }
 
     private func declarationText(_ text: String) -> some View {
         Text(text)
-            .font(.system(size: 13))
+            .font(.footnote)
             .foregroundColor(MMDesign.textSecondary)
             .lineSpacing(4)
             .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var versionText: String {

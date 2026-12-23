@@ -137,9 +137,17 @@ struct ScreenshotModeView: View {
                 NavigationStack { DetailView(item: item, source: source) }
             } else {
                 VStack(spacing: 12) {
-                    ProgressView()
-                    Text(error ?? "加载真实数据…").font(.footnote)
+                    if error == nil { ProgressView() }
+                    Text(error ?? "加载真实数据…")
+                        .font(.footnote)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
+                .padding(24)
+                .frame(maxWidth: 560)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .dynamicTypeSize(...DynamicTypeSize.accessibility3)
+                .mmPageBackground()
             }
         }
         .task { if mode == "detail" || mode == "player" { await load() } }

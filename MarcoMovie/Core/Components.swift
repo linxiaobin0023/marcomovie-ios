@@ -686,8 +686,9 @@ struct PosterView: View {
         ZStack {
             placeholderGradient
             Image(systemName: "film")
-                .font(.system(size: 26, weight: .light))
+                .font(MMDesign.Typography.scaled(size: 26, weight: .light, relativeTo: .title2))
                 .foregroundColor(MMDesign.textTertiary)
+                .mmDecorative()
         }
     }
 }
@@ -709,9 +710,11 @@ private struct PosterAspectModifier: ViewModifier {
 /// 海报墙卡片：海报（备注角标压左下渐变）+ 标题 + 年份/地区。
 struct MediaCard: View {
     let item: MediaItem
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @ScaledMetric(relativeTo: .subheadline) private var textSpacing: CGFloat = 9
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 9) {
+        VStack(alignment: .leading, spacing: textSpacing) {
             PosterView(urlString: item.posterURL, maxPixel: 420)
                 .overlay(alignment: .topLeading) {
                     DoubanRatingBadge(title: item.title, year: item.year, compact: true)
@@ -723,7 +726,8 @@ struct MediaCard: View {
                             Text(remarks)
                                 .font(MMDesign.Typography.badge)
                                 .foregroundColor(.white)
-                                .lineLimit(1)
+                                .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
+                                .fixedSize(horizontal: false, vertical: true)
                             Spacer()
                         }
                         .padding(.horizontal, 8)
@@ -741,15 +745,29 @@ struct MediaCard: View {
                         )
                     }
                 }
+                // 海报、评分角标和备注条是视觉层；朗读信息统一合并到卡片标签，
+                // 避免 VoiceOver 在同一条目上停留多次或读出占位图标。
+                .mmDecorative()
             Text(item.title)
                 .font(Theme.cardTitleFont)
                 .foregroundColor(Theme.primaryText)
-                .lineLimit(1)
+                .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
+                .fixedSize(horizontal: false, vertical: true)
             Text(subtitle)
                 .font(Theme.cardSubtitleFont)
                 .foregroundColor(Theme.tertiaryText)
-                .lineLimit(1)
+                .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
+                .fixedSize(horizontal: false, vertical: true)
         }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(voiceOverLabel)
+    }
+
+    private var voiceOverLabel: String {
+        [item.title, subtitle == " " ? nil : subtitle, item.remarks]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "，")
     }
 
     private var subtitle: String {
@@ -773,11 +791,20 @@ struct MediaGrid<Destination: View>: View {
     }
 
     @Namespace private var zoomNamespace
-    private let columns = Array(repeating: GridItem(.flexible(), spacing: MMDesign.Space.grid),
-                                count: 3)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @ScaledMetric(relativeTo: .body) private var rowSpacing: CGFloat = 20
+
+    private var columns: [GridItem] {
+        let count = MMDesign.Layout.mediaGridColumnCount(
+            isRegularWidth: horizontalSizeClass == .regular,
+            isAccessibilitySize: dynamicTypeSize.isAccessibilitySize)
+        return Array(repeating: GridItem(.flexible(), spacing: MMDesign.Space.grid),
+                     count: count)
+    }
 
     var body: some View {
-        LazyVGrid(columns: columns, spacing: 20) {
+        LazyVGrid(columns: columns, spacing: rowSpacing) {
             ForEach(items) { item in
                 NavigationLink {
                     destination(item)
@@ -787,9 +814,11 @@ struct MediaGrid<Destination: View>: View {
                         .mmZoomSource(id: item.id, namespace: zoomNamespace)
                 }
                 .buttonStyle(MMPressStyle(scale: 0.97))
+                .accessibilityHint("打开详情")
             }
         }
         .padding(.horizontal, MMDesign.Space.page)
+        .mmReadableContentWidth()
     }
 }
 
@@ -804,26 +833,43 @@ struct MMLoadMoreFooter: View {
 
     @State private var isNearViewport = false
 
+    private var voiceOverLabel: String {
+        if isLoadingMore { return "正在加载更多" }
+        if loadFailed { return "加载失败" }
+        if hasMore { return "加载更多" }
+        return endText
+    }
+
     var body: some View {
-        HStack(spacing: 8) {
-            if isLoadingMore {
-                ProgressView().scaleEffect(0.85)
-                Text("加载中…")
-            } else if loadFailed {
-                Image(systemName: "arrow.clockwise")
-                Text("加载失败，点按重试")
-            } else if hasMore {
-                Text("上拉加载更多")
-            } else {
-                Text(endText)
+        Button {
+            if hasMore && !isLoadingMore { action() }
+        } label: {
+            HStack(spacing: 8) {
+                if isLoadingMore {
+                    ProgressView().scaleEffect(0.85).mmDecorative()
+                    Text("加载中…")
+                } else if loadFailed {
+                    Image(systemName: "arrow.clockwise").mmDecorative()
+                    Text("加载失败，点按重试")
+                } else if hasMore {
+                    Text("上拉加载更多")
+                } else {
+                    Text(endText)
+                }
             }
+            .font(MMDesign.Typography.scaled(size: 13, weight: .medium, relativeTo: .footnote))
+            .foregroundColor(MMDesign.textTertiary)
+            .multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity)
+            .frame(minHeight: 52)
+            .contentShape(Rectangle())
         }
-        .font(.system(size: 13, weight: .medium))
-        .foregroundColor(MMDesign.textTertiary)
-        .frame(maxWidth: .infinity)
-        .frame(height: 52)
-        .contentShape(Rectangle())
-        .onTapGesture { if hasMore && !isLoadingMore { action() } }
+        .buttonStyle(MMPressStyle(scale: 0.99))
+        .disabled(isLoadingMore || !hasMore)
+        .accessibilityLabel(voiceOverLabel)
+        .accessibilityHint(loadFailed ? "轻点两下重新加载" : (hasMore && !isLoadingMore ? "轻点两下加载更多" : ""))
+        .accessibilityAddTraits(isLoadingMore ? [.updatesFrequently] : [])
         // 配合外层 LazyVStack：仅在页脚真正滚入视口附近时触发一次 onAppear，滚动全程零 GeometryReader 几何计算。
         .onAppear {
             isNearViewport = true
@@ -851,57 +897,83 @@ struct EmptyStateView: View {
     var systemImage: String = "tray"
     var actionTitle: String? = nil
     var action: (() -> Void)? = nil
+    @ScaledMetric(relativeTo: .body) private var stackSpacing: CGFloat = 14
+    @ScaledMetric(relativeTo: .body) private var iconDiameter: CGFloat = MMDesign.Layout.emptyStateIconDiameter
 
     var body: some View {
-        VStack(spacing: 14) {
+        VStack(spacing: stackSpacing) {
             ZStack {
                 Circle()
                     .fill(MMDesign.bgSubtle)
-                    .frame(width: 72, height: 72)
+                    .frame(width: min(iconDiameter, 96), height: min(iconDiameter, 96))
+                    .overlay(Circle().strokeBorder(MMDesign.cardBorder, lineWidth: 0.75))
                 Image(systemName: systemImage)
-                    .font(.system(size: 30, weight: .light))
-                    .foregroundColor(MMDesign.textTertiary)
+                    .font(MMDesign.Typography.scaled(size: 30, weight: .light, relativeTo: .title))
+                    .foregroundColor(MMDesign.textSecondary)
             }
+            .mmDecorative()
             Text(title)
                 .font(MMDesign.Typography.sectionTitle)
                 .foregroundColor(Theme.primaryText)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+                .mmAccessibilityHeader()
             if let message = message, !message.isEmpty {
                 Text(message)
-                    .font(Theme.captionFont)
-                    .foregroundColor(Theme.secondaryText)
+                    .font(MMDesign.Typography.body)
+                    .foregroundColor(MMDesign.textSecondary)
                     .multilineTextAlignment(.center)
                     .lineSpacing(3)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             if let actionTitle = actionTitle, let action = action {
-                Button(actionTitle, action: action)
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundColor(MMDesign.onInk)
-                    .frame(height: 46)
-                    .padding(.horizontal, 28)
-                    .background(MMDesign.ink)
-                    .clipShape(Capsule())
-                    .buttonStyle(MMPressStyle())
-                    .padding(.top, 4)
+                Button(action: action) {
+                    Text(actionTitle)
+                        .font(MMDesign.Typography.scaled(size: 15, weight: .semibold, relativeTo: .body))
+                        .foregroundColor(MMDesign.onInk)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(minWidth: MMDesign.Layout.minimumTouchTarget,
+                               minHeight: MMDesign.Layout.primaryButtonHeight)
+                        .padding(.horizontal, 28)
+                        .background(MMDesign.ink, in: Capsule())
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(MMPressStyle())
+                .padding(.top, 4)
+                .accessibilityLabel(actionTitle)
             }
         }
-        .padding(Theme.spacingXL)
+        .padding(.horizontal, MMDesign.Space.page)
+        .padding(.vertical, 24)
+        .frame(maxWidth: MMDesign.Layout.emptyStateContentMaxWidth)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
 struct LoadingView: View {
     var message: String = "加载中…"
+    @ScaledMetric(relativeTo: .body) private var stackSpacing: CGFloat = 14
 
     var body: some View {
-        VStack(spacing: 14) {
+        VStack(spacing: stackSpacing) {
             ProgressView()
                 .tint(MMDesign.textTertiary)
                 .scaleEffect(1.15)
+                .mmDecorative()
             Text(message)
-                .font(Theme.captionFont)
-                .foregroundColor(Theme.secondaryText)
+                .font(MMDesign.Typography.body)
+                .foregroundColor(MMDesign.textSecondary)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
         }
+        .padding(.horizontal, MMDesign.Space.page)
+        .padding(.vertical, 24)
+        .frame(maxWidth: MMDesign.Layout.emptyStateContentMaxWidth)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(message)
+        .accessibilityAddTraits(.updatesFrequently)
     }
 }
 
@@ -916,30 +988,39 @@ struct SectionHeader: View {
                 .font(MMDesign.Typography.sectionTitle)
                 .tracking(-0.5)
                 .foregroundColor(Theme.primaryText)
-            Spacer()
+                .fixedSize(horizontal: false, vertical: true)
+                .mmAccessibilityHeader()
+            Spacer(minLength: 8)
             if let subtitle = subtitle, !subtitle.isEmpty {
                 if let action {
                     Button(action: action) {
                         HStack(spacing: 3) {
                             Text(subtitle)
+                                .multilineTextAlignment(.trailing)
+                                .fixedSize(horizontal: false, vertical: true)
                             Image(systemName: "chevron.right")
-                                .font(.system(size: 11, weight: .semibold))
+                                .font(MMDesign.Typography.scaled(size: 11, weight: .semibold, relativeTo: .caption))
+                                .mmDecorative()
                         }
-                        .font(.system(size: 13, weight: .medium))
+                        .font(MMDesign.Typography.scaled(size: 13, weight: .medium, relativeTo: .footnote))
                         .foregroundColor(Theme.tertiaryText)
-                        .padding(.vertical, 4)
                         .padding(.leading, 8)
-                        .contentShape(Rectangle())
+                        .mmMinimumTouchTarget()
                     }
                     .buttonStyle(MMPressStyle(scale: 0.96))
+                    .accessibilityLabel(subtitle)
+                    .accessibilityHint(title)
                 } else {
                     Text(subtitle)
-                        .font(.system(size: 13, weight: .medium))
+                        .font(MMDesign.Typography.scaled(size: 13, weight: .medium, relativeTo: .footnote))
                         .foregroundColor(Theme.tertiaryText)
+                        .multilineTextAlignment(.trailing)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
         }
         .padding(.horizontal, MMDesign.Space.page)
+        .mmReadableContentWidth()
     }
 }
 

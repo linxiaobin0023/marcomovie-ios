@@ -20,3 +20,4 @@
 - 2026-12-22 · Mac GUI 自动化弹 Terminal 打扰用户且不可靠 → SSH 会话无屏幕/辅助权限，WebView 元素树为空 → 不远程操控用户桌面 GUI；对照实验走 Linux 版或用户手动截图。
 - 长期 · 并行模拟器冻结 Mac → 构建/测试串行限并发，跑完 shutdown。
 - 长期 · 批准卡 unseen 浪费时间 → 攒批推送、发起立刻提醒、优先无卡方法验证。
+- 2026-12-23 · Dynamic Type 整合首轮编译失败 + AX5 播放器错误卡遮满画面 → SwiftUI 无 Font.system(size:weight:relativeTo:) 重载、字号 token 用 static let 缓存、播放器 AX1 上限只加在控制层未覆盖根层错误卡/toast → 用 UIFontMetrics 缩放基准字号且 token 计算属性；字号上限加在页面根层并 AX5 截图复验，分段胶囊等固定高度视觉随字号缩放。
