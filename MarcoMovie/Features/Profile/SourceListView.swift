@@ -8,6 +8,8 @@ struct SourceListView: View {
     @State private var isAdding = false
     @State private var isImporting = false
     @State private var isImportingPlugin = false
+    @State private var isConvertingInterface = false
+    @State private var convertingSource: SourceConfig? = nil
     @State private var refreshingIds: Set<UUID> = []
     @State private var errorMessage: String? = nil
     @State private var noticeMessage: String? = nil
@@ -95,6 +97,11 @@ struct SourceListView: View {
                         Label("导入插件包", systemImage: "puzzlepiece.extension")
                     }
                     Button {
+                        isConvertingInterface = true
+                    } label: {
+                        Label("转换接口为插件源", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                    Button {
                         isAdding = true
                     } label: {
                         Label("手动添加源", systemImage: "plus")
@@ -105,7 +112,7 @@ struct SourceListView: View {
                         .contentShape(Rectangle())
                 }
                 .accessibilityLabel("添加源")
-                .accessibilityHint("导入订阅、导入插件包或手动添加源")
+                .accessibilityHint("导入订阅、导入插件包、转换接口为插件源或手动添加源")
             }
         }
         .sheet(isPresented: $isAdding) {
@@ -130,6 +137,18 @@ struct SourceListView: View {
             SourceEditView(source: source)
                 .environmentObject(store)
                 .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        }
+        .sheet(isPresented: $isConvertingInterface) {
+            InterfaceConvertView(source: nil)
+                .environmentObject(store)
+                .presentationDetents([.large])
+                .presentationDragIndicator(.visible)
+        }
+        .sheet(item: $convertingSource) { source in
+            InterfaceConvertView(source: source)
+                .environmentObject(store)
+                .presentationDetents([.large])
                 .presentationDragIndicator(.visible)
         }
         .alert("出错了", isPresented: errorBinding) {
@@ -315,6 +334,11 @@ struct SourceListView: View {
                         Label("设为当前", systemImage: "checkmark.circle")
                     }
                 }
+                if source.kind == .httpCms {
+                    Button { convertingSource = source } label: {
+                        Label("转换为插件源", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                }
                 Button { editingSource = source } label: {
                     Label("编辑", systemImage: "pencil")
                 }
@@ -329,7 +353,8 @@ struct SourceListView: View {
                     .contentShape(Rectangle())
             }
             .accessibilityLabel("源 \(source.name) 的更多操作")
-            .accessibilityHint("包含编辑和删除")
+            .accessibilityHint(source.kind == .httpCms
+                               ? "包含转换为插件源、编辑和删除" : "包含编辑和删除")
         }
         .mmFormRow()
         .padding(.vertical, 8)
@@ -339,6 +364,13 @@ struct SourceListView: View {
                     store.setCurrentSource(id: source.id)
                 } label: {
                     Label("设为当前", systemImage: "checkmark.circle")
+                }
+            }
+            if source.kind == .httpCms {
+                Button {
+                    convertingSource = source
+                } label: {
+                    Label("转换为插件源", systemImage: "arrow.triangle.2.circlepath")
                 }
             }
             Button {
@@ -622,5 +654,265 @@ private struct SourceEditView: View {
                                          enabled: enabled))
         }
         dismiss()
+    }
+}
+
+// MARK: - 接口转换
+
+/// 标准接口探测后在本机生成插件包：静态预览确认才安装，原源保留不变。
+private struct InterfaceConvertView: View {
+    let source: SourceConfig?
+
+    @EnvironmentObject private var store: AppStore
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    @State private var name = ""
+    @State private var api = ""
+    @State private var isWorking = false
+    @State private var conversion: MacCMSPluginConversion?
+    @State private var installedSourceId: UUID?
+    @State private var errorMessage: String?
+
+    private var canProbe: Bool {
+        !isWorking && !api.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var body: some View {
+        NavigationStack {
+            MMFormPage(bottomInset: MMDesign.Layout.sheetBottomInset) {
+                MMFormSection(
+                    title: "接口",
+                    footer: "先探测分类、列表、搜索和详情结构，符合标准形态才生成插件包。生成包只保存在本机，原源不会被替换或删除，可切换对比。") {
+                    MMLabeledFieldRow(label: "名称",
+                                      placeholder: "输入插件源名称（可空）",
+                                      text: $name)
+                    MMFormDivider()
+                    MMLabeledFieldRow(label: "接口地址",
+                                      placeholder: "https://…",
+                                      text: $api,
+                                      keyboard: .URL,
+                                      multiline: true)
+                }
+
+                primaryButton(
+                    title: isWorking ? "探测中…" : "探测并生成预览",
+                    isWorking: isWorking,
+                    disabled: !canProbe,
+                    accessibilityLabel: isWorking ? "正在探测接口" : "探测接口并生成插件预览"
+                ) {
+                    Task { await probe() }
+                }
+
+                if let conversion {
+                    previewSection(conversion)
+                    if let installedSourceId {
+                        MMFormSection(title: "安装完成",
+                                      footer: "插件源已与原源并存，当前源未自动切换。") {
+                            MMActionRow(title: "设为当前插件源",
+                                        systemImage: "checkmark.circle",
+                                        accessibilityHint: "切换到刚安装的插件源，原源仍保留") {
+                                store.setCurrentSource(id: installedSourceId)
+                                dismiss()
+                            }
+                            MMFormDivider()
+                            MMActionRow(title: "完成",
+                                        systemImage: "checkmark",
+                                        accessibilityHint: "关闭转换页，不切换当前源") {
+                                dismiss()
+                            }
+                        }
+                    } else {
+                        primaryButton(
+                            title: conversion.preview.installedVersion == nil
+                                ? "确认安装插件源" : "覆盖安装插件源",
+                            isWorking: false,
+                            disabled: false,
+                            accessibilityLabel: "确认安装转换生成的插件源"
+                        ) {
+                            install(conversion)
+                        }
+                    }
+                }
+            }
+            .mmReadableContentWidth(regularMaxWidth: MMDesign.Layout.formContentMaxWidth)
+            .background(MMDesign.bgCanvas.ignoresSafeArea())
+            .navigationTitle("转换接口")
+            .mmNavigationBar()
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button("关闭") { dismiss() }
+                        .frame(minWidth: 44, minHeight: 44)
+                        .accessibilityHint("关闭转换页，不安装插件源")
+                }
+            }
+            .onAppear {
+                if name.isEmpty, api.isEmpty, let source {
+                    name = source.name
+                    api = source.api
+                }
+            }
+            .onChange(of: name) { _ in resetPreview() }
+            .onChange(of: api) { _ in resetPreview() }
+            .alert("转换失败", isPresented: errorBinding) {
+                Button("好", role: .cancel) { errorMessage = nil }
+            } message: {
+                Text(errorMessage ?? "")
+            }
+        }
+    }
+
+    private var errorBinding: Binding<Bool> {
+        Binding(get: { errorMessage != nil },
+                set: { if !$0 { errorMessage = nil } })
+    }
+
+    private func resetPreview() {
+        conversion = nil
+        installedSourceId = nil
+    }
+
+    private func probe() async {
+        isWorking = true
+        conversion = nil
+        installedSourceId = nil
+        defer { isWorking = false }
+        do {
+            conversion = try await MacCMSPluginConverter.convert(
+                name: name,
+                api: api,
+                headers: source?.api == api ? (source?.headers ?? [:]) : [:])
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func install(_ conversion: MacCMSPluginConversion) {
+        do {
+            let config = try HGPluginStore.install(conversion.packageData)
+            if let existing = store.sources.first(where: {
+                $0.kind == .hgPlugin && $0.api == config.api
+            }) {
+                var updated = existing
+                updated.name = config.name
+                updated.enabled = true
+                store.updateSource(updated)
+                installedSourceId = existing.id
+            } else {
+                store.addSource(config)
+                installedSourceId = config.id
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    @ViewBuilder
+    private func previewSection(_ conversion: MacCMSPluginConversion) -> some View {
+        let preview = conversion.preview
+        MMFormSection(
+            title: "插件预览",
+            footer: "预览只做静态校验，未执行生成代码。插件在沙箱中运行，网络仅限声明的精确域名。") {
+            previewRow("名称", preview.name)
+            MMFormDivider()
+            previewRow("版本", preview.version.isEmpty ? "—" : preview.version
+                + (preview.installedVersion.map { "（已安装 \($0)，将覆盖）" } ?? ""))
+            MMFormDivider()
+            previewRow("能力", preview.capabilities.isEmpty
+                ? "—" : preview.capabilities.map(capabilityLabel).joined(separator: "、"))
+            MMFormDivider()
+            previewRow("分类", "\(preview.channels.count) 个")
+            MMFormDivider()
+            previewRow("接口域名", "\(preview.origins.count) 个")
+            MMFormDivider()
+            previewRow("媒体域名", "\(preview.mediaOrigins.count) 个")
+            MMFormDivider()
+            previewRow("代码大小", "\(preview.codeBytes / 1024) KB")
+        }
+        if !conversion.warnings.isEmpty {
+            MMFormSection(title: "提示") {
+                ForEach(Array(conversion.warnings.enumerated()), id: \.offset) { index, warning in
+                    if index > 0 { MMFormDivider() }
+                    Text(warning)
+                        .font(MMDesign.Typography.scaled(size: 13.5, relativeTo: .subheadline))
+                        .foregroundColor(MMDesign.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .mmFormRow()
+                        .padding(.vertical, 6)
+                        .accessibilityLabel("提示")
+                        .accessibilityValue(warning)
+                }
+            }
+        }
+    }
+
+    private func capabilityLabel(_ capability: String) -> String {
+        switch capability {
+        case "home": return "首页"
+        case "category": return "分类"
+        case "search": return "搜索"
+        case "detail": return "详情"
+        case "playback": return "播放"
+        default: return capability
+        }
+    }
+
+    private func previewRow(_ title: String, _ value: String) -> some View {
+        Group {
+            if dynamicTypeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(title)
+                        .font(MMDesign.Typography.scaled(
+                            size: 15, weight: .semibold, relativeTo: .subheadline))
+                    Text(value)
+                        .foregroundColor(MMDesign.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            } else {
+                HStack(spacing: 12) {
+                    Text(title)
+                    Spacer(minLength: 12)
+                    Text(value)
+                        .foregroundColor(MMDesign.textSecondary)
+                        .multilineTextAlignment(.trailing)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .mmFormRow()
+        .padding(.vertical, 4)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(title)
+        .accessibilityValue(value)
+    }
+
+    private func primaryButton(title: String,
+                               isWorking: Bool,
+                               disabled: Bool,
+                               accessibilityLabel: String,
+                               action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                if isWorking {
+                    ProgressView().tint(MMDesign.onInk).mmDecorative()
+                }
+                Text(title)
+                    .font(MMDesign.Typography.scaled(
+                        size: 16, weight: .semibold, relativeTo: .body))
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .foregroundColor(MMDesign.onInk)
+            .padding(.horizontal, 20)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity)
+            .frame(minHeight: MMDesign.Layout.primaryButtonHeight)
+            .background(MMDesign.ink, in: Capsule())
+            .contentShape(Capsule())
+            .opacity(disabled ? 0.4 : 1)
+        }
+        .buttonStyle(MMPressStyle())
+        .disabled(disabled)
+        .accessibilityLabel(accessibilityLabel)
     }
 }

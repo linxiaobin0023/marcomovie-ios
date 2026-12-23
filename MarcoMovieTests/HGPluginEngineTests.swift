@@ -1,7 +1,7 @@
 import XCTest
 @testable import MarcoMovie
 
-/// HGhubX v1 兼容运行时单测：全部合成包，不含任何真实源代码/地址。
+/// 源插件兼容运行时单测：全部合成包，不含任何真实源代码/地址。
 final class HGPluginEngineTests: XCTestCase {
 
     private func syntheticPackage(code: String) -> Data {

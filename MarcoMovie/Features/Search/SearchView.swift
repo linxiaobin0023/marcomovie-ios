@@ -3,13 +3,21 @@ import SwiftUI
 /// 搜索页：当前源搜索（可翻页）/ 全部源聚合搜索（并发、渐进出结果、按源分组）。
 struct SearchView: View {
     var initialKeyword: String = ""
+    /// 验收直达单源搜索（0 当前源 / 1 全部源），正常入口默认聚合。
+    var initialScope: Int = 1
     /// 推入版（首页/AI/榜单跳入）：不自带 NavigationStack，显示系统返回。
     var embedded: Bool = false
     @EnvironmentObject private var store: AppStore
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     @State private var keyword = ""
-    @State private var scope = 1 // 0 当前源 / 1 全部源
+    @State private var scope: Int
+    init(initialKeyword: String = "", initialScope: Int = 1, embedded: Bool = false) {
+        self.initialKeyword = initialKeyword
+        self.initialScope = initialScope
+        self.embedded = embedded
+        _scope = State(initialValue: initialScope)
+    }
     @State private var results: [MediaItem] = []
     @State private var page = 1
     @State private var groups: [SearchGroup] = []

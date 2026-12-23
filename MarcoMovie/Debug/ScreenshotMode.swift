@@ -79,6 +79,10 @@ struct ScreenshotModeView: View {
                 NavigationStack { DebugHomeView() }
             } else if mode == "import" {
                 SubscriptionImportView()
+            } else if mode == "convert-accept" {
+                PluginConvertAcceptanceView()
+            } else if mode == "update-accept" {
+                PluginUpdateAcceptanceView()
             } else if mode == "hg-import" {
                 PluginImportView()
             } else if mode.hasPrefix("hg-"), let src = store.currentSource,

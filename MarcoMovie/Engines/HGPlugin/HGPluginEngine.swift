@@ -4,7 +4,7 @@ import CryptoKit
 import Compression
 import CommonCrypto
 
-// MARK: - HGhubX v1 源插件兼容运行时（clean-room 原型）
+// MARK: - 源插件兼容运行时（clean-room 原型）
 //
 // 只实现格式兼容：包 = {schemaVersion:1, manifest:{...}, code:"JS"}。
 // 插件代码由用户自行导入、只存本机 Documents/HGPlugins，App 不内置任何源包。
@@ -13,6 +13,24 @@ import CommonCrypto
 // crypto ecdhP256·aes256Gcm·base64），fetch 强制 manifest origin 白名单
 // （含逐跳重定向校验），storage 按源隔离落盘。JavaScriptCore 无硬内存
 // 上限，靠超时 + 响应体上限 + 上下文销毁兜底，如实标注。
+
+/// manifest 声明的更新地址状态。只暴露 host，完整地址（含可能的
+/// ticket 查询参数）只留在本机包文件里，不进 UI、日志或报告。
+enum HGPluginUpdateAddressState: Equatable {
+    case none
+    case secure(host: String)
+    case insecure
+    case invalid
+
+    var displayText: String {
+        switch self {
+        case .none: return "无自动更新（插件包未声明更新地址）"
+        case .secure(let host): return "自动更新地址：\(host)"
+        case .insecure: return "更新地址不是 HTTPS，已禁用自动更新"
+        case .invalid: return "更新地址不合法，已禁用自动更新"
+        }
+    }
+}
 
 /// 静态导入预览（不执行插件代码）。
 struct HGPluginPreview: Identifiable {
@@ -28,6 +46,7 @@ struct HGPluginPreview: Identifiable {
     let channels: [(id: String, label: String)]
     let codeBytes: Int
     let hasImageDecrypt: Bool
+    let updateAddressState: HGPluginUpdateAddressState
     /// 已安装同 ID 的旧版本号（升级/同版/降级提示），未装为 nil。
     let installedVersion: String?
 }
@@ -63,7 +82,14 @@ enum HGPluginPackage {
     }
 
     static func preview(_ raw: Data) throws -> HGPluginPreview {
-        let (m, code, _) = try parse(raw)
+        let (manifest, code, _) = try parse(raw)
+        let id = manifest["id"] as? String ?? ""
+        return makePreview(manifest: manifest, code: code,
+                           installedVersion: HGPluginStore.installedVersion(id: id))
+    }
+
+    static func makePreview(manifest m: [String: Any], code: String,
+                            installedVersion: String?) -> HGPluginPreview {
         let network = m["network"] as? [String: Any] ?? [:]
         let origins = (network["origins"] as? [String]) ?? []
         let mediaOrigins = (network["mediaOrigins"] as? [String]) ?? []
@@ -86,14 +112,82 @@ enum HGPluginPackage {
         return HGPluginPreview(
             manifestId: id,
             name: m["name"] as? String ?? id,
-            version: m["version"] as? String ?? "",
+            version: manifestVersion(m),
             author: m["author"] as? String ?? "",
             description: m["description"] as? String ?? "",
             origins: origins, mediaOrigins: mediaOrigins,
             capabilities: caps, channels: channels,
             codeBytes: code.utf8.count,
             hasImageDecrypt: media["imageDecrypt"] != nil,
-            installedVersion: HGPluginStore.installedVersion(id: id))
+            updateAddressState: updateAddressState(manifest: m),
+            installedVersion: installedVersion)
+    }
+
+    static func manifestVersion(_ manifest: [String: Any]) -> String {
+        if let text = manifest["version"] as? String {
+            return text.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let number = manifest["version"] as? NSNumber {
+            return number.stringValue
+        }
+        return ""
+    }
+
+    /// 更新地址声明兼容形态：
+    /// `manifest.update.url`（首选）/ `updateUrl` / `updateURL` / `update_url`。
+    /// 自动检查只接受 HTTPS 且无 userinfo；若声明
+    /// `network.releaseOrigins`，更新地址 origin 必须在白名单内。
+    static func declaredUpdateURLString(manifest: [String: Any]) -> String? {
+        if let update = manifest["update"] as? [String: Any] {
+            for key in ["url", "packageUrl", "downloadUrl"] {
+                if let text = update[key] as? String,
+                   !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    return text.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+            }
+        }
+        for key in ["updateUrl", "updateURL", "update_url"] {
+            if let text = manifest[key] as? String,
+               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return text.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        return nil
+    }
+
+    static func releaseOrigins(manifest: [String: Any]) -> Set<String> {
+        let network = manifest["network"] as? [String: Any] ?? [:]
+        return Set(((network["releaseOrigins"] as? [String]) ?? [])
+            .compactMap(normalizedOrigin))
+    }
+
+    static func updateAddressState(manifest: [String: Any]) -> HGPluginUpdateAddressState {
+        guard let raw = declaredUpdateURLString(manifest: manifest) else { return .none }
+        guard let url = URL(string: raw), let scheme = url.scheme?.lowercased(),
+              let host = url.host, !host.isEmpty,
+              url.user == nil, url.password == nil else { return .invalid }
+        guard scheme == "https" else { return .insecure }
+        let allowed = releaseOrigins(manifest: manifest)
+        if !allowed.isEmpty, let origin = normalizedOrigin(raw),
+           !allowed.contains(origin) {
+            return .invalid
+        }
+        return .secure(host: host.lowercased())
+    }
+
+    static func declaredUpdateURL(manifest: [String: Any]) -> URL? {
+        guard case .secure = updateAddressState(manifest: manifest),
+              let raw = declaredUpdateURLString(manifest: manifest) else { return nil }
+        return URL(string: raw)
+    }
+
+    /// origin 归一化为 scheme://host[:port]，丢弃 path/query，避免把
+    /// 可能带凭证的完整地址带进预览 diff 或日志。
+    static func normalizedOrigin(_ raw: String) -> String? {
+        guard let url = URL(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let scheme = url.scheme?.lowercased(), !scheme.isEmpty,
+              let host = url.host, !host.isEmpty else { return nil }
+        return "\(scheme)://\(host.lowercased())" + (url.port.map { ":\($0)" } ?? "")
     }
 
     static func gunzipIfNeeded(_ data: Data) throws -> Data {
@@ -128,8 +222,232 @@ enum HGPluginPackage {
     }
 }
 
+/// 插件版本比较。
+///
+/// 规则：
+/// - 去空白与可选 `v` 前缀；空版本最低，候选为空永不算升级。
+/// - 数字段（`1.10.0`）逐段数值比较，缺段补 0，`1.2 == 1.2.0`。
+/// - SemVer 预发布（`1.0.0-alpha.2 < 1.0.0-alpha.10 < 1.0.0`）；
+///   `+build` 元数据不参与先后。
+/// - 非纯数字版本走自然排序兜底（数字块按数值、文字块不区分大小写）。
+enum HGPluginVersion {
+    static func isNewer(candidate: String, than current: String) -> Bool {
+        compare(candidate, current) == .orderedDescending
+    }
+
+    static func compare(_ lhs: String, _ rhs: String) -> ComparisonResult {
+        let left = normalize(lhs)
+        let right = normalize(rhs)
+        if left.isEmpty || right.isEmpty {
+            if left.isEmpty && right.isEmpty { return .orderedSame }
+            return left.isEmpty ? .orderedAscending : .orderedDescending
+        }
+        if let a = parseSemantic(left), let b = parseSemantic(right) {
+            let count = max(a.core.count, b.core.count)
+            for index in 0..<count {
+                let av = index < a.core.count ? a.core[index] : 0
+                let bv = index < b.core.count ? b.core[index] : 0
+                if av != bv { return av < bv ? .orderedAscending : .orderedDescending }
+            }
+            return comparePrerelease(a.prerelease, b.prerelease)
+        }
+        return compareNatural(left, right)
+    }
+
+    private static func normalize(_ raw: String) -> String {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if (text.hasPrefix("v") || text.hasPrefix("V")),
+           text.dropFirst().first?.isNumber == true {
+            text.removeFirst()
+        }
+        return text
+    }
+
+    private static func parseSemantic(_ text: String)
+        -> (core: [Int], prerelease: [String])? {
+        let withoutBuild = text.split(separator: "+", maxSplits: 1,
+                                      omittingEmptySubsequences: false)
+            .first.map(String.init) ?? text
+        let pieces = withoutBuild.split(separator: "-", maxSplits: 1,
+                                        omittingEmptySubsequences: false)
+        guard let coreText = pieces.first, !coreText.isEmpty else { return nil }
+        let segments = coreText.split(separator: ".", omittingEmptySubsequences: false)
+        guard !segments.isEmpty,
+              segments.allSatisfy({ !$0.isEmpty && $0.allSatisfy(\.isNumber) })
+        else { return nil }
+        let core = segments.compactMap { Int($0) }
+        guard core.count == segments.count else { return nil }
+        let prerelease = pieces.count > 1
+            ? pieces[1].split(separator: ".", omittingEmptySubsequences: false).map(String.init)
+            : []
+        if pieces.count > 1, prerelease.contains(where: \.isEmpty) { return nil }
+        return (core, prerelease)
+    }
+
+    private static func comparePrerelease(_ lhs: [String], _ rhs: [String]) -> ComparisonResult {
+        if lhs.isEmpty || rhs.isEmpty {
+            if lhs.isEmpty && rhs.isEmpty { return .orderedSame }
+            return lhs.isEmpty ? .orderedDescending : .orderedAscending
+        }
+        for index in 0..<max(lhs.count, rhs.count) {
+            if index >= lhs.count { return .orderedAscending }
+            if index >= rhs.count { return .orderedDescending }
+            let a = lhs[index]
+            let b = rhs[index]
+            let aNumber = Int(a)
+            let bNumber = Int(b)
+            switch (aNumber, bNumber) {
+            case let (.some(av), .some(bv)):
+                if av != bv { return av < bv ? .orderedAscending : .orderedDescending }
+            case (.some, .none):
+                return .orderedAscending
+            case (.none, .some):
+                return .orderedDescending
+            case (.none, .none):
+                let result = a.lowercased().compare(b.lowercased())
+                if result != .orderedSame { return result }
+            }
+        }
+        return .orderedSame
+    }
+
+    private static func compareNatural(_ lhs: String, _ rhs: String) -> ComparisonResult {
+        let a = tokens(lhs)
+        let b = tokens(rhs)
+        for index in 0..<max(a.count, b.count) {
+            if index >= a.count { return .orderedAscending }
+            if index >= b.count { return .orderedDescending }
+            let left = a[index]
+            let right = b[index]
+            if left.isNumber && right.isNumber {
+                let result = compareDigitText(left.text, right.text)
+                if result != .orderedSame { return result }
+            } else {
+                let result = left.text.lowercased().compare(right.text.lowercased())
+                if result != .orderedSame { return result }
+            }
+        }
+        return .orderedSame
+    }
+
+    private static func tokens(_ text: String) -> [(text: String, isNumber: Bool)] {
+        var result: [(String, Bool)] = []
+        var current = ""
+        var currentIsNumber: Bool?
+        for character in text {
+            let isNumber = character.isNumber
+            if let existing = currentIsNumber, existing != isNumber {
+                result.append((current, existing))
+                current = ""
+            }
+            current.append(character)
+            currentIsNumber = isNumber
+        }
+        if let currentIsNumber, !current.isEmpty {
+            result.append((current, currentIsNumber))
+        }
+        return result
+    }
+
+    private static func compareDigitText(_ lhs: String, _ rhs: String) -> ComparisonResult {
+        let a = String(lhs.drop(while: { $0 == "0" }))
+        let b = String(rhs.drop(while: { $0 == "0" }))
+        if a.count != b.count {
+            return a.count < b.count ? .orderedAscending : .orderedDescending
+        }
+        return a.compare(b)
+    }
+}
+
+/// 更新确认预览 diff：只含版本、能力与归一化 origin，不含完整更新地址。
+struct HGPluginUpdateDiff: Equatable {
+    let pluginId: String
+    let currentVersion: String
+    let candidateVersion: String
+    let addedCapabilities: [String]
+    let removedCapabilities: [String]
+    let addedOrigins: [String]
+    let removedOrigins: [String]
+    let addedMediaOrigins: [String]
+    let removedMediaOrigins: [String]
+    let addedChannels: [String]
+    let removedChannels: [String]
+    let currentUpdateHost: String?
+    let candidateUpdateHost: String?
+    let codeBytesDelta: Int
+
+    var hasPermissionChanges: Bool {
+        !addedCapabilities.isEmpty || !removedCapabilities.isEmpty
+            || !addedOrigins.isEmpty || !removedOrigins.isEmpty
+            || !addedMediaOrigins.isEmpty || !removedMediaOrigins.isEmpty
+            || currentUpdateHost != candidateUpdateHost
+    }
+
+    static func make(current: HGPluginPreview,
+                     candidate: HGPluginPreview) -> HGPluginUpdateDiff {
+        func added(_ new: [String], _ old: [String]) -> [String] {
+            Array(Set(new).subtracting(Set(old))).sorted()
+        }
+        func removed(_ new: [String], _ old: [String]) -> [String] {
+            Array(Set(old).subtracting(Set(new))).sorted()
+        }
+        func origins(_ values: [String]) -> [String] {
+            Array(Set(values.compactMap(HGPluginPackage.normalizedOrigin))).sorted()
+        }
+        func host(_ state: HGPluginUpdateAddressState) -> String? {
+            if case .secure(let host) = state { return host }
+            return nil
+        }
+        let currentOrigins = origins(current.origins)
+        let candidateOrigins = origins(candidate.origins)
+        let currentMedia = origins(current.mediaOrigins)
+        let candidateMedia = origins(candidate.mediaOrigins)
+        let currentChannels = current.channels.map(\.label)
+        let candidateChannels = candidate.channels.map(\.label)
+        return HGPluginUpdateDiff(
+            pluginId: candidate.manifestId,
+            currentVersion: current.version,
+            candidateVersion: candidate.version,
+            addedCapabilities: added(candidate.capabilities, current.capabilities),
+            removedCapabilities: removed(candidate.capabilities, current.capabilities),
+            addedOrigins: added(candidateOrigins, currentOrigins),
+            removedOrigins: removed(candidateOrigins, currentOrigins),
+            addedMediaOrigins: added(candidateMedia, currentMedia),
+            removedMediaOrigins: removed(candidateMedia, currentMedia),
+            addedChannels: added(candidateChannels, currentChannels),
+            removedChannels: removed(candidateChannels, currentChannels),
+            currentUpdateHost: host(current.updateAddressState),
+            candidateUpdateHost: host(candidate.updateAddressState),
+            codeBytesDelta: candidate.codeBytes - current.codeBytes)
+    }
+}
+
+/// 插件更新本机状态（与包同目录、completeFileProtection）。
+/// 不保存更新地址本身；地址只在已安装包 manifest 内。
+struct HGPluginUpdateState: Codable, Equatable {
+    var autoCheckEnabled: Bool = true
+    var lastCheckedAt: Date?
+    var lastOutcome: String?
+    var pendingVersion: String?
+    /// 用户暂不更新或刚回滚离开的版本：自动检查不再提示该版，
+    /// 出现更高版本或用户手动检查时才重新进入确认流程。
+    var ignoredVersion: String?
+    /// 包替换代次：运行时缓存据此失效，避免升级/回滚后继续跑旧代码。
+    var generation: Int = 0
+    var lastError: String?
+}
+
 /// 插件包与按源隔离 storage 的本机存储。
+///
+/// 每插件三槽位（同目录、completeFileProtection）：
+/// - `<id>.pkg.json` 当前版；`<id>.previous.pkg.json` 上一版/可恢复版；
+/// - `<id>.pending.pkg.json` 已静态校验、等用户确认的新版（绝不自动执行）；
+/// - `<id>.update.json` 自动检查开关/上次检查/忽略版本/运行时代次。
+/// storage 文件独立存在，升级与回滚都不触碰；收藏/历史绑定
+/// SourceConfig.id，更新流程保留原 id，因此一并保留。
 enum HGPluginStore {
+    private static let lock = NSLock()
+
     static var directory: URL {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
         let dir = docs.appendingPathComponent("HGPlugins", isDirectory: true)
@@ -137,32 +455,349 @@ enum HGPluginStore {
         return dir
     }
 
-    private static func packageURL(id: String) -> URL {
+    private static func packageURL(id: String, directory: URL) -> URL {
         directory.appendingPathComponent("\(id).pkg.json")
+    }
+    private static func previousPackageURL(id: String, directory: URL) -> URL {
+        directory.appendingPathComponent("\(id).previous.pkg.json")
+    }
+    private static func pendingPackageURL(id: String, directory: URL) -> URL {
+        directory.appendingPathComponent("\(id).pending.pkg.json")
+    }
+    private static func updateStateURL(id: String, directory: URL) -> URL {
+        directory.appendingPathComponent("\(id).update.json")
     }
     static func storageURL(id: String) -> URL {
         directory.appendingPathComponent("\(id).storage.json")
     }
-
-    static func installedVersion(id: String) -> String? {
-        guard let data = try? Data(contentsOf: packageURL(id: id)),
-              let parsed = try? HGPluginPackage.parse(data) else { return nil }
-        return parsed.manifest["version"] as? String
+    static func storageURL(id: String, directory: URL) -> URL {
+        directory.appendingPathComponent("\(id).storage.json")
     }
 
-    /// 确认安装（预览之后才调用）：落盘包文件，返回对应 SourceConfig。
+    static func installedVersion(id: String, directory: URL? = nil) -> String? {
+        version(at: packageURL(id: id, directory: directory ?? self.directory))
+    }
+
+    static func previousVersion(id: String, directory: URL? = nil) -> String? {
+        version(at: previousPackageURL(id: id, directory: directory ?? self.directory))
+    }
+
+    private static func version(at url: URL) -> String? {
+        guard let data = try? Data(contentsOf: url),
+              let parsed = try? HGPluginPackage.parse(data) else { return nil }
+        let version = HGPluginPackage.manifestVersion(parsed.manifest)
+        return version.isEmpty ? nil : version
+    }
+
+    static func updateState(id: String, directory: URL? = nil) -> HGPluginUpdateState {
+        lock.lock(); defer { lock.unlock() }
+        return updateStateLocked(id: id, directory: directory ?? self.directory)
+    }
+
+    private static func updateStateLocked(id: String, directory: URL) -> HGPluginUpdateState {
+        let url = updateStateURL(id: id, directory: directory)
+        guard let data = try? Data(contentsOf: url),
+              let state = try? JSONDecoder().decode(HGPluginUpdateState.self, from: data)
+        else { return HGPluginUpdateState() }
+        return state
+    }
+
+    static func saveUpdateState(_ state: HGPluginUpdateState, id: String,
+                                directory: URL? = nil) throws {
+        lock.lock(); defer { lock.unlock() }
+        try saveUpdateStateLocked(state, id: id, directory: directory ?? self.directory)
+    }
+
+    private static func saveUpdateStateLocked(_ state: HGPluginUpdateState,
+                                              id: String, directory: URL) throws {
+        try FileManager.default.createDirectory(at: directory,
+                                                withIntermediateDirectories: true)
+        let data = try JSONEncoder().encode(state)
+        try data.write(to: updateStateURL(id: id, directory: directory),
+                       options: [.atomic, .completeFileProtection])
+    }
+
+    static func generation(id: String, directory: URL? = nil) -> Int {
+        updateState(id: id, directory: directory).generation
+    }
+
+    /// 确认安装（预览之后才调用）：事务替换当前版，旧当前版进上一版槽位。
     /// api 存 manifest id（包本体在本机文件，不存导入 URL/ticket）。
-    static func install(_ raw: Data) throws -> SourceConfig {
+    static func install(_ raw: Data, directory: URL? = nil) throws -> SourceConfig {
+        lock.lock(); defer { lock.unlock() }
+        return try installLocked(raw, directory: directory ?? self.directory,
+                                 expectedId: nil, requireNewerThanCurrent: false)
+    }
+
+    /// 自动更新确认安装：强制同 ID 且版本严格更高；任一步失败保留旧版。
+    static func installUpdateCandidate(_ raw: Data, expectedId: String,
+                                       directory: URL? = nil) throws -> SourceConfig {
+        lock.lock(); defer { lock.unlock() }
+        return try installLocked(raw, directory: directory ?? self.directory,
+                                 expectedId: expectedId,
+                                 requireNewerThanCurrent: true)
+    }
+
+    private static func installLocked(_ raw: Data, directory: URL,
+                                      expectedId: String?,
+                                      requireNewerThanCurrent: Bool) throws -> SourceConfig {
+        // 先完整静态校验候选包；失败时当前版与上一版槽位都未动。
         let (manifest, _, decoded) = try HGPluginPackage.parse(raw)
         let id = manifest["id"] as? String ?? ""
-        try decoded.write(to: packageURL(id: id), options: [.atomic, .completeFileProtection])
-        return SourceConfig(name: manifest["name"] as? String ?? id,
-                            kind: .hgPlugin, api: id,
-                            siteKey: "hg:\(id)")
+        if let expectedId, expectedId != id {
+            throw EngineError.invalidConfig("更新包与当前插件不一致，已保留旧版")
+        }
+        let currentURL = packageURL(id: id, directory: directory)
+        let previousURL = previousPackageURL(id: id, directory: directory)
+        let currentData = try? Data(contentsOf: currentURL)
+        let currentParsed = currentData.flatMap { try? HGPluginPackage.parse($0) }
+        let currentVersion = currentParsed.map {
+            HGPluginPackage.manifestVersion($0.manifest)
+        } ?? ""
+        let candidateVersion = HGPluginPackage.manifestVersion(manifest)
+        if requireNewerThanCurrent {
+            guard currentParsed != nil else {
+                throw EngineError.invalidConfig("当前插件包不可用，已保留旧版")
+            }
+            guard HGPluginVersion.isNewer(candidate: candidateVersion,
+                                          than: currentVersion) else {
+                throw EngineError.invalidConfig("更新包版本不高于当前版本，已保留旧版")
+            }
+        }
+        if currentData == decoded {
+            var state = updateStateLocked(id: id, directory: directory)
+            state.pendingVersion = nil
+            state.lastError = nil
+            try? saveUpdateStateLocked(state, id: id, directory: directory)
+            try? FileManager.default.removeItem(
+                at: pendingPackageURL(id: id, directory: directory))
+            return sourceConfig(manifest: manifest, id: id)
+        }
+
+        try FileManager.default.createDirectory(at: directory,
+                                                withIntermediateDirectories: true)
+        // 当前版损坏时不把坏包放进可恢复槽位；候选包作为修复安装。
+        let previousData = currentParsed == nil ? nil : currentData
+        try replacePackagesLocked(
+            id: id, directory: directory,
+            newCurrent: decoded, newPrevious: previousData,
+            keepExistingPrevious: previousData == nil)
+        var state = updateStateLocked(id: id, directory: directory)
+        state.generation += 1
+        state.pendingVersion = nil
+        state.lastError = nil
+        if currentParsed != nil,
+           HGPluginVersion.compare(candidateVersion, currentVersion) == .orderedAscending {
+            // 手动降级后不让自动检查立刻把刚离开的版本再推回来。
+            state.ignoredVersion = currentVersion.isEmpty ? nil : currentVersion
+        } else if let ignored = state.ignoredVersion,
+                  HGPluginVersion.compare(candidateVersion, ignored) != .orderedAscending {
+            state.ignoredVersion = nil
+        }
+        try saveUpdateStateLocked(state, id: id, directory: directory)
+        try? FileManager.default.removeItem(
+            at: pendingPackageURL(id: id, directory: directory))
+        return sourceConfig(manifest: manifest, id: id)
     }
 
-    static func load(id: String) throws -> (manifest: [String: Any], code: String) {
-        guard let data = try? Data(contentsOf: packageURL(id: id)) else {
+    /// 一键回滚/恢复：当前版与上一版槽位交换，数据文件不触碰。
+    /// 回滚到旧版后，被离开的新版留在槽位且记为 ignored，自动检查
+    /// 不会立刻再提示；再次点恢复即手动确认升回。
+    static func rollback(id: String, directory: URL? = nil) throws -> SourceConfig {
+        lock.lock(); defer { lock.unlock() }
+        let dir = directory ?? self.directory
+        let currentURL = packageURL(id: id, directory: dir)
+        let previousURL = previousPackageURL(id: id, directory: dir)
+        guard let currentData = try? Data(contentsOf: currentURL),
+              let previousData = try? Data(contentsOf: previousURL) else {
+            throw EngineError.invalidConfig("没有可回滚的上一版")
+        }
+        let currentParsed = try HGPluginPackage.parse(currentData)
+        let previousParsed = try HGPluginPackage.parse(previousData)
+        guard (currentParsed.manifest["id"] as? String) == id,
+              (previousParsed.manifest["id"] as? String) == id else {
+            throw EngineError.invalidConfig("上一版包与当前插件不一致，已保留当前版本")
+        }
+        try replacePackagesLocked(id: id, directory: dir,
+                                  newCurrent: previousData,
+                                  newPrevious: currentData,
+                                  keepExistingPrevious: false)
+        let restoredVersion = HGPluginPackage.manifestVersion(previousParsed.manifest)
+        let leftVersion = HGPluginPackage.manifestVersion(currentParsed.manifest)
+        var state = updateStateLocked(id: id, directory: dir)
+        state.generation += 1
+        state.pendingVersion = nil
+        state.lastError = nil
+        state.lastOutcome = "rolledBack"
+        if HGPluginVersion.compare(restoredVersion, leftVersion) == .orderedAscending {
+            state.ignoredVersion = leftVersion.isEmpty ? nil : leftVersion
+        } else if let ignored = state.ignoredVersion,
+                  HGPluginVersion.compare(restoredVersion, ignored) != .orderedAscending {
+            state.ignoredVersion = nil
+        }
+        try saveUpdateStateLocked(state, id: id, directory: dir)
+        try? FileManager.default.removeItem(at: pendingPackageURL(id: id, directory: dir))
+        return sourceConfig(manifest: previousParsed.manifest, id: id)
+    }
+
+    /// 保存已校验的待确认候选包；只落 pending 槽位，不替换当前版。
+    @discardableResult
+    static func savePendingCandidate(_ raw: Data, expectedId: String,
+                                     directory: URL? = nil) throws -> HGPluginUpdateDiff {
+        lock.lock(); defer { lock.unlock() }
+        let dir = directory ?? self.directory
+        let diff = try validatedUpdateDiffLocked(raw, expectedId: expectedId, directory: dir)
+        let (_, _, decoded) = try HGPluginPackage.parse(raw)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try decoded.write(to: pendingPackageURL(id: expectedId, directory: dir),
+                          options: [.atomic, .completeFileProtection])
+        var state = updateStateLocked(id: expectedId, directory: dir)
+        state.pendingVersion = diff.candidateVersion
+        state.lastOutcome = "updateAvailable"
+        state.lastError = nil
+        try saveUpdateStateLocked(state, id: expectedId, directory: dir)
+        return diff
+    }
+
+    static func pendingCandidateData(id: String, directory: URL? = nil) -> Data? {
+        try? Data(contentsOf: pendingPackageURL(
+            id: id, directory: directory ?? self.directory))
+    }
+
+    static func pendingUpdateDiff(id: String,
+                                  directory: URL? = nil) throws -> HGPluginUpdateDiff? {
+        lock.lock(); defer { lock.unlock() }
+        let dir = directory ?? self.directory
+        guard let data = try? Data(contentsOf: pendingPackageURL(id: id, directory: dir))
+        else { return nil }
+        do {
+            return try validatedUpdateDiffLocked(data, expectedId: id, directory: dir)
+        } catch {
+            // 当前版已变化或候选包损坏：清掉过期 pending，当前版不受影响。
+            try? FileManager.default.removeItem(at: pendingPackageURL(id: id, directory: dir))
+            var state = updateStateLocked(id: id, directory: dir)
+            state.pendingVersion = nil
+            try? saveUpdateStateLocked(state, id: id, directory: dir)
+            return nil
+        }
+    }
+
+    static func clearPendingCandidate(id: String, ignoredVersion: String? = nil,
+                                      directory: URL? = nil) {
+        lock.lock(); defer { lock.unlock() }
+        let dir = directory ?? self.directory
+        try? FileManager.default.removeItem(at: pendingPackageURL(id: id, directory: dir))
+        var state = updateStateLocked(id: id, directory: dir)
+        state.pendingVersion = nil
+        if let ignoredVersion { state.ignoredVersion = ignoredVersion }
+        try? saveUpdateStateLocked(state, id: id, directory: dir)
+    }
+
+    private static func validatedUpdateDiffLocked(
+        _ raw: Data, expectedId: String, directory: URL) throws -> HGPluginUpdateDiff {
+        let currentData = try Data(contentsOf: packageURL(id: expectedId, directory: directory))
+        let currentParsed = try HGPluginPackage.parse(currentData)
+        let candidateParsed = try HGPluginPackage.parse(raw)
+        let candidateId = candidateParsed.manifest["id"] as? String ?? ""
+        guard candidateId == expectedId else {
+            throw EngineError.invalidConfig("更新包与当前插件不一致，已保留旧版")
+        }
+        let currentVersion = HGPluginPackage.manifestVersion(currentParsed.manifest)
+        let candidateVersion = HGPluginPackage.manifestVersion(candidateParsed.manifest)
+        guard HGPluginVersion.isNewer(candidate: candidateVersion, than: currentVersion)
+        else {
+            throw EngineError.invalidConfig("更新包版本不高于当前版本，已保留旧版")
+        }
+        let current = HGPluginPackage.makePreview(
+            manifest: currentParsed.manifest, code: currentParsed.code,
+            installedVersion: currentVersion)
+        let candidate = HGPluginPackage.makePreview(
+            manifest: candidateParsed.manifest, code: candidateParsed.code,
+            installedVersion: currentVersion)
+        return HGPluginUpdateDiff.make(current: current, candidate: candidate)
+    }
+
+    private static func sourceConfig(manifest: [String: Any], id: String) -> SourceConfig {
+        SourceConfig(name: manifest["name"] as? String ?? id,
+                     kind: .hgPlugin, api: id,
+                     siteKey: "hg:\(id)")
+    }
+
+    /// 两槽位事务替换：先写 staging 并复验，再替换；失败恢复原两槽位。
+    private static func replacePackagesLocked(
+        id: String, directory: URL, newCurrent: Data, newPrevious: Data?,
+        keepExistingPrevious: Bool) throws {
+        let fm = FileManager.default
+        let currentURL = packageURL(id: id, directory: directory)
+        let previousURL = previousPackageURL(id: id, directory: directory)
+        let token = UUID().uuidString
+        let currentStaging = directory.appendingPathComponent(".\(id).\(token).current.tmp")
+        let previousStaging = directory.appendingPathComponent(".\(id).\(token).previous.tmp")
+        let currentBackup = directory.appendingPathComponent(".\(id).\(token).current.bak")
+        let previousBackup = directory.appendingPathComponent(".\(id).\(token).previous.bak")
+        defer {
+            for url in [currentStaging, previousStaging, currentBackup, previousBackup] {
+                try? fm.removeItem(at: url)
+            }
+        }
+        _ = try HGPluginPackage.parse(newCurrent)
+        if let newPrevious { _ = try HGPluginPackage.parse(newPrevious) }
+        try newCurrent.write(to: currentStaging,
+                             options: [.atomic, .completeFileProtection])
+        if let newPrevious {
+            try newPrevious.write(to: previousStaging,
+                                  options: [.atomic, .completeFileProtection])
+        }
+        let hadCurrent = fm.fileExists(atPath: currentURL.path)
+        let hadPrevious = fm.fileExists(atPath: previousURL.path)
+        if hadCurrent { try fm.copyItem(at: currentURL, to: currentBackup) }
+        if hadPrevious { try fm.copyItem(at: previousURL, to: previousBackup) }
+        do {
+            if let _ = newPrevious {
+                try replaceFileLocked(staging: previousStaging, destination: previousURL)
+            } else if !keepExistingPrevious, hadPrevious {
+                try fm.removeItem(at: previousURL)
+            }
+            try replaceFileLocked(staging: currentStaging, destination: currentURL)
+            _ = try HGPluginPackage.parse(Data(contentsOf: currentURL))
+            if fm.fileExists(atPath: previousURL.path) {
+                _ = try HGPluginPackage.parse(Data(contentsOf: previousURL))
+            }
+        } catch {
+            restoreFileLocked(backup: hadCurrent ? currentBackup : nil,
+                              destination: currentURL)
+            restoreFileLocked(backup: hadPrevious ? previousBackup : nil,
+                              destination: previousURL)
+            throw error
+        }
+    }
+
+    private static func replaceFileLocked(staging: URL, destination: URL) throws {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: destination.path) {
+            _ = try fm.replaceItemAt(destination, withItemAt: staging,
+                                     backupItemName: nil, options: [])
+        } else {
+            try fm.moveItem(at: staging, to: destination)
+        }
+    }
+
+    private static func restoreFileLocked(backup: URL?, destination: URL) {
+        let fm = FileManager.default
+        if let backup, fm.fileExists(atPath: backup.path) {
+            let staging = destination.appendingPathExtension("restore-\(UUID().uuidString)")
+            if (try? fm.copyItem(at: backup, to: staging)) != nil {
+                try? replaceFileLocked(staging: staging, destination: destination)
+            }
+            try? fm.removeItem(at: staging)
+        } else {
+            try? fm.removeItem(at: destination)
+        }
+    }
+
+    static func load(id: String, directory: URL? = nil) throws -> (manifest: [String: Any], code: String) {
+        guard let data = try? Data(contentsOf: packageURL(
+            id: id, directory: directory ?? self.directory)) else {
             throw EngineError.invalidConfig("插件包文件不存在，请重新导入")
         }
         let parsed = try HGPluginPackage.parse(data)
@@ -220,21 +855,31 @@ final class HGPluginStorage {
     private var map: [String: String]
     private let lock = NSLock()
 
-    init(id: String) {
-        url = HGPluginStore.storageURL(id: id)
+    init(id: String, directory: URL? = nil) {
+        url = directory.map { HGPluginStore.storageURL(id: id, directory: $0) }
+            ?? HGPluginStore.storageURL(id: id)
+        map = [:]
+        reloadLocked()
+    }
+
+    private func reloadLocked() {
+        // 升级/回滚会新建运行时；旧运行时也可能仍在收尾。每次读写先以
+        // 磁盘为准，避免任一实例用内存旧快照覆盖账号态或插件 storage。
         if let data = try? Data(contentsOf: url),
            let obj = try? JSONSerialization.jsonObject(with: data) as? [String: String] {
             map = obj
-        } else { map = [:] }
+        }
     }
 
     func get(_ key: String) -> String {
         lock.lock(); defer { lock.unlock() }
+        reloadLocked()
         return map[key] ?? ""
     }
 
     func set(_ key: String, _ value: String?) {
         lock.lock(); defer { lock.unlock() }
+        reloadLocked()
         if let value { map[key] = value } else { map.removeValue(forKey: key) }
         if let data = try? JSONSerialization.data(withJSONObject: map) {
             try? data.write(to: url, options: [.atomic, .completeFileProtection])
@@ -547,7 +1192,7 @@ final class HGPluginRuntime {
             throw EngineError.network("JSContext 创建失败")
         }
         ctx.exceptionHandler = { _, exception in
-            AppLogger.shared.log("HGPLUGIN", "JS 异常：\(exception?.toString() ?? "?")")
+            AppLogger.shared.log("PLUGIN", "JS 异常：\(exception?.toString() ?? "?")")
         }
         // 原生桥：JSON 字符串进出，避免 JSValue 字典桥接的隐式转换坑。
         let fetchBlock: @convention(block) (String) -> String = { [fetcher] reqJSON in
@@ -634,13 +1279,26 @@ final class HGPluginEngine: SourceEngine {
     var kind: SourceKind { .hgPlugin }
 
     private var runtimes: [String: HGPluginRuntime] = [:]
+    private var runtimeGenerations: [String: Int] = [:]
     private let lock = NSLock()
 
     func runtime(for config: SourceConfig) throws -> HGPluginRuntime {
-        lock.lock(); defer { lock.unlock() }
-        if let cached = runtimes[config.api] { return cached }
+        let generation = HGPluginStore.generation(id: config.api)
+        lock.lock()
+        if let cached = runtimes[config.api],
+           runtimeGenerations[config.api] == generation {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
         let created = try HGPluginRuntime(id: config.api)
+        lock.lock()
         runtimes[config.api] = created
+        runtimeGenerations[config.api] = generation
+        lock.unlock()
+        // 插件实际被使用时顺带做到期检查（24h 节流、只下载到 pending
+        // 静态校验，绝不静默安装）；确认入口在插件源中心。
+        HGPluginUpdateManager.shared.scheduleCheckIfDue(config: config)
         return created
     }
 

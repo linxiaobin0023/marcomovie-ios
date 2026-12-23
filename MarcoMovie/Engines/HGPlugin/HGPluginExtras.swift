@@ -1,6 +1,6 @@
 import Foundation
 
-// MARK: - HGhubX v1 插件增量：账号表单 / 作者 / 专题 / 评论
+// MARK: - 源插件增量：账号表单 / 作者 / 专题 / 评论
 //
 // manifest.account 声明式表单（login/register fields + features），
 // 插件方法：login/register/logout/me/accountFavorites/accountHistory/
@@ -117,6 +117,370 @@ struct HGComment: Identifiable, Equatable {
     let text: String
     let time: String
     let likes: Int
+}
+
+// MARK: - 插件自动更新检查（只检查与待确认，绝不静默安装）
+
+enum HGPluginUpdateCheckOutcome: Equatable {
+    case noUpdateAddress
+    case insecureUpdateAddress
+    case invalidUpdateAddress
+    case disabled
+    case notDue
+    case upToDate(version: String)
+    case notNewer(version: String)
+    case ignored(version: String)
+    case updateAvailable(HGPluginUpdateDiff)
+    case failed(message: String)
+}
+
+protocol HGPluginUpdateFetching {
+    func fetch(_ url: URL, allowedOrigins: Set<String>) async throws -> Data
+}
+
+/// 更新包拉取：HTTPS、重定向逐跳校验、响应体上限。
+/// 错误文案不回显完整地址，避免 ticket 查询参数进 UI/日志。
+final class HGPluginURLSessionUpdateFetcher: HGPluginUpdateFetching {
+    private final class RedirectValidator: NSObject, URLSessionTaskDelegate {
+        let allowedOrigins: Set<String>
+        init(allowedOrigins: Set<String>) { self.allowedOrigins = allowedOrigins }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask,
+                        willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest,
+                        completionHandler: @escaping (URLRequest?) -> Void) {
+            guard let url = request.url,
+                  (try? HGPluginURLSessionUpdateFetcher.validate(
+                    url, allowedOrigins: allowedOrigins)) != nil else {
+                completionHandler(nil)
+                return
+            }
+            completionHandler(request)
+        }
+    }
+
+    func fetch(_ url: URL, allowedOrigins: Set<String>) async throws -> Data {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = 30
+        configuration.timeoutIntervalForResource = 60
+        let validator = RedirectValidator(allowedOrigins: allowedOrigins)
+        let session = URLSession(configuration: configuration,
+                                 delegate: validator, delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+        var request = URLRequest(url: url)
+        request.setValue("application/json, application/gzip",
+                         forHTTPHeaderField: "Accept")
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse,
+              (200...299).contains(http.statusCode) else {
+            throw EngineError.network("更新检查失败，已保留当前版本")
+        }
+        if let finalURL = http.url {
+            try Self.validate(finalURL, allowedOrigins: allowedOrigins)
+        }
+        guard data.count <= 4 * 1024 * 1024 else {
+            throw EngineError.invalidConfig("更新包过大，已保留当前版本")
+        }
+        return data
+    }
+
+    private static func validate(_ url: URL, allowedOrigins: Set<String>) throws {
+        guard url.scheme?.lowercased() == "https",
+              url.user == nil, url.password == nil,
+              let origin = HGPluginPackage.normalizedOrigin(url.absoluteString)
+        else {
+            throw EngineError.invalidConfig("更新地址不安全，已保留当前版本")
+        }
+        if !allowedOrigins.isEmpty, !allowedOrigins.contains(origin) {
+            throw EngineError.invalidConfig("更新地址不在声明的发布域名内，已保留当前版本")
+        }
+    }
+}
+
+/// 更新状态机：
+/// idle → checking → upToDate / notNewer / ignored / pendingConfirmation
+/// pendingConfirmation →（用户确认）installing → current=新版、previous=旧版
+/// pendingConfirmation →（暂不更新）ignored(该版)；手动检查可重新确认
+/// current ⇄ previous（回滚交换）；回滚离开的版本记 ignored 防立刻再推。
+/// 任一校验/网络/安装失败都保留 current，pending 过期自动清理。
+final class HGPluginUpdateManager {
+    static let shared = HGPluginUpdateManager()
+    static let checkInterval: TimeInterval = 24 * 60 * 60
+
+    private let directory: URL?
+    private let fetcher: HGPluginUpdateFetching
+    private let now: () -> Date
+    private let lock = NSLock()
+    private var inFlight: [String: Task<HGPluginUpdateCheckOutcome, Never>] = [:]
+
+    init(directory: URL? = nil,
+         fetcher: HGPluginUpdateFetching = HGPluginURLSessionUpdateFetcher(),
+         now: @escaping () -> Date = Date.init) {
+        self.directory = directory
+        self.fetcher = fetcher
+        self.now = now
+    }
+
+    func state(id: String) -> HGPluginUpdateState {
+        HGPluginStore.updateState(id: id, directory: directory)
+    }
+
+    func setAutoCheckEnabled(_ enabled: Bool, id: String) {
+        var state = self.state(id: id)
+        state.autoCheckEnabled = enabled
+        try? HGPluginStore.saveUpdateState(state, id: id, directory: directory)
+    }
+
+    func scheduleCheckIfDue(config: SourceConfig) {
+        Task.detached(priority: .utility) { [weak self] in
+            _ = await self?.check(config: config, force: false)
+        }
+    }
+
+    func check(config: SourceConfig, force: Bool = false) async -> HGPluginUpdateCheckOutcome {
+        let id = config.api
+        lock.lock()
+        if let existing = inFlight[id] {
+            lock.unlock()
+            let outcome = await existing.value
+            // 手动检查撞上后台到期检查时，若后台因忽略/未到期没给候选，
+            // 再按手动语义跑一次；其余结果直接复用，避免重复拉包。
+            if force, outcome == .notDue || outcome == .disabled
+                || isIgnored(outcome) {
+                while true {
+                    lock.lock()
+                    let stillInFlight = inFlight[id] != nil
+                    lock.unlock()
+                    if !stillInFlight { break }
+                    try? await Task.sleep(nanoseconds: 10_000_000)
+                }
+                return await check(config: config, force: true)
+            }
+            return outcome
+        }
+        let task = Task { [weak self] in
+            guard let self else {
+                return HGPluginUpdateCheckOutcome.failed(message: "更新检查已取消，已保留当前版本")
+            }
+            return await self.performCheck(config: config, force: force)
+        }
+        inFlight[id] = task
+        lock.unlock()
+        let outcome = await task.value
+        lock.lock()
+        inFlight.removeValue(forKey: id)
+        lock.unlock()
+        return outcome
+    }
+
+    private func isIgnored(_ outcome: HGPluginUpdateCheckOutcome) -> Bool {
+        if case .ignored = outcome { return true }
+        return false
+    }
+
+    private func performCheck(config: SourceConfig,
+                              force: Bool) async -> HGPluginUpdateCheckOutcome {
+        let id = config.api
+        do {
+            let loaded = try HGPluginStore.load(id: id, directory: directory)
+            let manifest = loaded.manifest
+            switch HGPluginPackage.updateAddressState(manifest: manifest) {
+            case .none:
+                recordOutcome(id: id, outcome: "noUpdateAddress", checked: false)
+                return .noUpdateAddress
+            case .insecure:
+                recordOutcome(id: id, outcome: "insecureUpdateAddress", checked: false)
+                return .insecureUpdateAddress
+            case .invalid:
+                recordOutcome(id: id, outcome: "invalidUpdateAddress", checked: false)
+                return .invalidUpdateAddress
+            case .secure:
+                break
+            }
+            var state = self.state(id: id)
+            if !force, !state.autoCheckEnabled {
+                return .disabled
+            }
+            if !force, let last = state.lastCheckedAt,
+               now().timeIntervalSince(last) < Self.checkInterval {
+                if let diff = try HGPluginStore.pendingUpdateDiff(
+                    id: id, directory: directory) {
+                    return .updateAvailable(diff)
+                }
+                if let ignored = state.ignoredVersion {
+                    return .ignored(version: ignored)
+                }
+                return .notDue
+            }
+            guard let updateURL = HGPluginPackage.declaredUpdateURL(manifest: manifest)
+            else { return .invalidUpdateAddress }
+            let allowedOrigins = HGPluginPackage.releaseOrigins(manifest: manifest)
+            let response = try await fetcher.fetch(updateURL,
+                                                   allowedOrigins: allowedOrigins)
+            let candidateData = try await resolveCandidateData(
+                response: response, updateURL: updateURL,
+                allowedOrigins: allowedOrigins,
+                currentVersion: HGPluginPackage.manifestVersion(manifest))
+            guard let candidateData else {
+                state = self.state(id: id)
+                state.lastCheckedAt = now()
+                state.lastOutcome = "notNewer"
+                state.lastError = nil
+                try HGPluginStore.saveUpdateState(state, id: id, directory: directory)
+                HGPluginStore.clearPendingCandidate(id: id, directory: directory)
+                return .notNewer(version: HGPluginPackage.manifestVersion(manifest))
+            }
+            let candidate = try HGPluginPackage.parse(candidateData)
+            guard (candidate.manifest["id"] as? String) == id else {
+                throw EngineError.invalidConfig("更新包与当前插件不一致，已保留旧版")
+            }
+            let currentVersion = HGPluginPackage.manifestVersion(manifest)
+            let candidateVersion = HGPluginPackage.manifestVersion(candidate.manifest)
+            state = self.state(id: id)
+            state.lastCheckedAt = now()
+            state.lastError = nil
+            if !HGPluginVersion.isNewer(candidate: candidateVersion,
+                                        than: currentVersion) {
+                state.lastOutcome = candidateVersion == currentVersion
+                    ? "upToDate" : "notNewer"
+                try HGPluginStore.saveUpdateState(state, id: id, directory: directory)
+                HGPluginStore.clearPendingCandidate(id: id, directory: directory)
+                return candidateVersion == currentVersion
+                    ? .upToDate(version: currentVersion)
+                    : .notNewer(version: candidateVersion)
+            }
+            if !force, state.ignoredVersion == candidateVersion {
+                state.lastOutcome = "ignored"
+                try HGPluginStore.saveUpdateState(state, id: id, directory: directory)
+                HGPluginStore.clearPendingCandidate(id: id, directory: directory)
+                return .ignored(version: candidateVersion)
+            }
+            try HGPluginStore.saveUpdateState(state, id: id, directory: directory)
+            let diff = try HGPluginStore.savePendingCandidate(
+                candidateData, expectedId: id, directory: directory)
+            return .updateAvailable(diff)
+        } catch {
+            let message = Self.safeFailureMessage(error)
+            var state = self.state(id: id)
+            state.lastCheckedAt = now()
+            state.lastOutcome = "failed"
+            state.lastError = message
+            try? HGPluginStore.saveUpdateState(state, id: id, directory: directory)
+            return .failed(message: message)
+        }
+    }
+
+    /// 更新地址可直接返回插件包，也可返回元数据
+    /// `{version, packageUrl|downloadUrl|url}`。元数据版本不高于当前时
+    /// 不再下载包；最终仍以包内 manifest 版本为准重新校验。
+    private func resolveCandidateData(response: Data, updateURL: URL,
+                                      allowedOrigins: Set<String>,
+                                      currentVersion: String) async throws -> Data? {
+        if (try? HGPluginPackage.parse(response)) != nil {
+            return response
+        }
+        guard let object = try? JSONSerialization.jsonObject(with: response)
+                as? [String: Any] else {
+            throw EngineError.parse("更新响应不是插件包或更新元数据，已保留旧版")
+        }
+        let declaredVersion: String
+        if let text = object["version"] as? String {
+            declaredVersion = text
+        } else if let number = object["version"] as? NSNumber {
+            declaredVersion = number.stringValue
+        } else {
+            declaredVersion = ""
+        }
+        if !declaredVersion.isEmpty,
+           !HGPluginVersion.isNewer(candidate: declaredVersion, than: currentVersion) {
+            return nil
+        }
+        let rawURL = ["packageUrl", "downloadUrl", "url"]
+            .compactMap { object[$0] as? String }
+            .first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        guard let rawURL,
+              let packageURL = URL(string: rawURL, relativeTo: updateURL)?.absoluteURL,
+              packageURL.scheme?.lowercased() == "https",
+              packageURL.user == nil, packageURL.password == nil,
+              let origin = HGPluginPackage.normalizedOrigin(packageURL.absoluteString),
+              allowedOrigins.isEmpty || allowedOrigins.contains(origin)
+        else {
+            throw EngineError.invalidConfig("更新包地址不合法，已保留旧版")
+        }
+        return try await fetcher.fetch(packageURL, allowedOrigins: allowedOrigins)
+    }
+
+    func pendingDiff(id: String) -> HGPluginUpdateDiff? {
+        try? HGPluginStore.pendingUpdateDiff(id: id, directory: directory)
+    }
+
+    /// 用户确认后安装 pending；保留原 SourceConfig 身份与全部用户状态，
+    /// 只更新名称。收藏/历史按原 sourceId 继续命中。
+    func installPending(config: SourceConfig) throws -> SourceConfig {
+        guard let data = HGPluginStore.pendingCandidateData(
+            id: config.api, directory: directory) else {
+            throw EngineError.invalidConfig("没有待确认的新版，已保留当前版本")
+        }
+        do {
+            let installed = try HGPluginStore.installUpdateCandidate(
+                data, expectedId: config.api, directory: directory)
+            return preservingIdentity(installed, existing: config)
+        } catch {
+            recordFailure(id: config.api, error: error)
+            throw error
+        }
+    }
+
+    func declinePending(id: String) {
+        let version = state(id: id).pendingVersion ?? pendingDiff(id: id)?.candidateVersion
+        HGPluginStore.clearPendingCandidate(id: id, ignoredVersion: version,
+                                            directory: directory)
+        recordOutcome(id: id, outcome: "ignored", checked: false)
+    }
+
+    func rollback(config: SourceConfig) throws -> SourceConfig {
+        do {
+            let restored = try HGPluginStore.rollback(id: config.api,
+                                                      directory: directory)
+            return preservingIdentity(restored, existing: config)
+        } catch {
+            recordFailure(id: config.api, error: error)
+            throw error
+        }
+    }
+
+    private func preservingIdentity(_ installed: SourceConfig,
+                                    existing: SourceConfig) -> SourceConfig {
+        var updated = existing
+        updated.name = installed.name
+        updated.kind = .hgPlugin
+        updated.api = installed.api
+        updated.siteKey = installed.siteKey
+        return updated
+    }
+
+    private func recordOutcome(id: String, outcome: String, checked: Bool) {
+        var state = self.state(id: id)
+        state.lastOutcome = outcome
+        if checked { state.lastCheckedAt = now() }
+        try? HGPluginStore.saveUpdateState(state, id: id, directory: directory)
+    }
+
+    private func recordFailure(id: String, error: Error) {
+        var state = self.state(id: id)
+        state.lastOutcome = "failed"
+        state.lastError = Self.safeFailureMessage(error)
+        try? HGPluginStore.saveUpdateState(state, id: id, directory: directory)
+    }
+
+    private static func safeFailureMessage(_ error: Error) -> String {
+        if let engineError = error as? EngineError,
+           let description = engineError.errorDescription {
+            return description
+        }
+        // URLError 等底层错误可能带完整 URL（含 ticket），一律收敛。
+        return "更新检查失败，已保留当前版本"
+    }
 }
 
 /// 插件增量服务：复用 HGPluginEngine 的运行时缓存（选线/init 只跑一次）。

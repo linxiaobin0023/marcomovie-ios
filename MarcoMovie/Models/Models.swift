@@ -12,7 +12,7 @@ enum SourceKind: String, Codable, CaseIterable {
     case python     // Python 脚本源
     case cspJar     // CSP JAR（Java Spider，经 dex2jar + 模拟层）
     case webView    // WebView 嗅探源
-    case hgPlugin   // HGhubX v1 源插件（沙箱 JS，用户自行导入包）
+    case hgPlugin   // 源插件（沙箱 JS，用户自行导入包）；rawValue 参与持久化，勿改名
 
     var displayName: String {
         switch self {
@@ -248,7 +248,7 @@ struct PlayLine: Identifiable, Codable, Equatable {
 struct MediaDetail: Codable, Equatable {
     var item: MediaItem
     var lines: [PlayLine]
-    /// 插件源作者（HGhubX v1 detail.author），其它引擎为 nil。
+    /// 插件源作者（插件包 detail.author），其它引擎为 nil。
     var authorId: Int?
     var authorName: String?
 

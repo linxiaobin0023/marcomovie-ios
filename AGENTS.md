@@ -13,7 +13,7 @@
 ## 子系统页
 
 - `docs/subsystems/播放.md` — 三引擎、选线、首帧、强制硬解
-- `docs/subsystems/源引擎.md` — CMS/JS/drpy/Python/CSP/WebView/HG 插件
+- `docs/subsystems/源引擎.md` — CMS/JS/drpy/Python/CSP/WebView/源插件
 - `docs/subsystems/网盘扫码.md` — 五家扫码、缺 cookie 弹窗
 - `docs/subsystems/存储凭据.md` — store、Keychain、凭据边界
 - `docs/subsystems/UI规格.md` — D4 Muse Glass 定调与硬要求
@@ -28,4 +28,4 @@
 - 其他 agent（Codex/Gemini/Antigravity）产出先汇报解决了什么、未解决什么、是否值得采纳，并核实声称数字，再合并。
 - 强制硬件解码开启是用户明确要求，永不提议摘掉；解不了自动软解兜底。
 - 凭据（源包 ticket、订阅私有参数、Cookie、UUID 配置）不进仓库、不进日志、不转发。
-- HGhubX 只借鉴思路与格式兼容（clean-room），不复制代码（PolyForm Noncommercial）。
+- 第三方插件格式只借鉴思路与格式兼容（clean-room），不复制代码（PolyForm Noncommercial）；用户可见文案一律中性表述，不出现第三方产品名，以免误解为官方合作。

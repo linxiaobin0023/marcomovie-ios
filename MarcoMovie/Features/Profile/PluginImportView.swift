@@ -2,7 +2,7 @@ import UIKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// HGhubX v1 插件包导入：拉取 → 静态预览（不执行插件代码）→ 确认安装。
+/// 插件包（兼容格式）导入：拉取 → 静态预览（不执行插件代码）→ 确认安装。
 /// 包本体只存本机，导入 URL（含可能的 ticket）不落盘、不进日志。
 struct PluginImportView: View {
     @EnvironmentObject private var store: AppStore
@@ -20,7 +20,7 @@ struct PluginImportView: View {
         NavigationStack {
             MMFormPage(bottomInset: MMDesign.Layout.sheetBottomInset) {
                 MMFormSection(title: "插件包地址",
-                              footer: "支持 HGhubX v1 源插件包（JSON / gzip）。获取预览只做静态校验，不执行插件代码；确认安装后插件在沙箱中运行，只能访问其声明的域名。") {
+                              footer: "支持插件包（兼容格式，JSON / gzip）。获取预览只做静态校验，不执行插件代码；确认安装后插件在沙箱中运行，只能访问其声明的域名。") {
                     MMLabeledFieldRow(label: "插件包 URL",
                                       placeholder: "https://…/source.json",
                                       text: $urlText,
@@ -89,7 +89,14 @@ struct PluginImportView: View {
                     install()
                 }
             }
-            .onAppear { autoImportForScreenshotIfNeeded() }
+            .onAppear {
+                // 打开导入页时顺带做到期检查；只生成待确认新版，
+                // 不静默安装，确认入口在对应插件源中心。
+                for source in store.sources where source.kind == .hgPlugin {
+                    HGPluginUpdateManager.shared.scheduleCheckIfDue(config: source)
+                }
+                autoImportForScreenshotIfNeeded()
+            }
             .alert("导入失败", isPresented: errorBinding) {
                 Button("好", role: .cancel) { errorMessage = nil }
             } message: {
@@ -229,6 +236,14 @@ private struct PluginPreviewView: View {
                             .padding(.vertical, 6)
                     }
                 }
+                MMFormSection(title: "更新与回滚",
+                              footer: "覆盖安装会把当前版保留为可恢复版本，插件 storage、账号状态、收藏和历史不删除。自动检查只下载并静态校验新版，确认后才安装。") {
+                    row("更新地址", preview.updateAddressState.displayText)
+                    if let installed = preview.installedVersion {
+                        MMFormDivider()
+                        row("版本关系", versionRelation(installed: installed))
+                    }
+                }
                 MMFormSection(title: "能力与权限",
                               footer: "插件在隔离沙箱运行：只能调用宿主提供的请求/存储/加密原语，网络仅限下方声明域名，存储按源隔离。预览阶段未执行任何插件代码。") {
                     row("能力", preview.capabilities.isEmpty
@@ -270,6 +285,14 @@ private struct PluginPreviewView: View {
                     Button("取消") { dismiss() }
                 }
             }
+        }
+    }
+
+    private func versionRelation(installed: String) -> String {
+        switch HGPluginVersion.compare(preview.version, installed) {
+        case .orderedDescending: return "高于已安装 \(installed)，属于升级"
+        case .orderedSame: return "与已安装 \(installed) 同版"
+        case .orderedAscending: return "低于已安装 \(installed)，属于手动降级"
         }
     }
 

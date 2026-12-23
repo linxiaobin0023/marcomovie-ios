@@ -21,3 +21,4 @@
 - 长期 · 并行模拟器冻结 Mac → 构建/测试串行限并发，跑完 shutdown。
 - 长期 · 批准卡 unseen 浪费时间 → 攒批推送、发起立刻提醒、优先无卡方法验证。
 - 2026-12-23 · Dynamic Type 整合首轮编译失败 + AX5 播放器错误卡遮满画面 → SwiftUI 无 Font.system(size:weight:relativeTo:) 重载、字号 token 用 static let 缓存、播放器 AX1 上限只加在控制层未覆盖根层错误卡/toast → 用 UIFontMetrics 缩放基准字号且 token 计算属性；字号上限加在页面根层并 AX5 截图复验，分段胶囊等固定高度视觉随字号缩放。
+- 2026-12-23 · 接口转换两线首编失败 + 平铺首集落在坏线路详情自动播放失败 → 并行线未跑 Mac 编译（state 方法被同名局部变量遮蔽、Fetcher 非 escaping、flatMap keypath 推断失败）；平铺按原线路序、首线路 m3u8 清单实为坏格式 → 合并后先 Mac 串行构建再验收；转换探测实测每线首集清单（#EXTM3U）生成 LINE_ORDER 优先平铺，验收选集先验证清单再截图。
