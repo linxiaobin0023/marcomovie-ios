@@ -708,8 +708,11 @@ private struct PosterAspectModifier: ViewModifier {
 // MARK: - 媒体卡片
 
 /// 海报墙卡片：海报（备注角标压左下渐变）+ 标题 + 年份/地区。
+/// isShortDrama 为真时海报左上打「短剧」形态徽标（影视流里
+/// 混入的短剧明示形态，不隐藏入口；判定见 ShortDramaFormPolicy）。
 struct MediaCard: View {
     let item: MediaItem
+    var isShortDrama: Bool = false
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @ScaledMetric(relativeTo: .subheadline) private var textSpacing: CGFloat = 9
 
@@ -717,8 +720,11 @@ struct MediaCard: View {
         VStack(alignment: .leading, spacing: textSpacing) {
             PosterView(urlString: item.posterURL, maxPixel: 420)
                 .overlay(alignment: .topLeading) {
-                    DoubanRatingBadge(title: item.title, year: item.year, compact: true)
-                        .padding(6)
+                    VStack(alignment: .leading, spacing: 4) {
+                        if isShortDrama { ShortDramaBadge() }
+                        DoubanRatingBadge(title: item.title, year: item.year, compact: true)
+                    }
+                    .padding(6)
                 }
                 .overlay(alignment: .bottom) {
                     if let remarks = item.remarks, !remarks.isEmpty {
@@ -764,7 +770,8 @@ struct MediaCard: View {
     }
 
     private var voiceOverLabel: String {
-        [item.title, subtitle == " " ? nil : subtitle, item.remarks]
+        [isShortDrama ? "短剧" : nil, item.title,
+         subtitle == " " ? nil : subtitle, item.remarks]
             .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
             .joined(separator: "，")
@@ -783,10 +790,15 @@ struct MediaCard: View {
 /// 海报网格。destination 决定点条目跳到哪（通常 DetailView）。
 struct MediaGrid<Destination: View>: View {
     let items: [MediaItem]
+    /// 短剧形态判定（调用方带源/分类上下文）；默认不标。
+    var isShortDrama: (MediaItem) -> Bool = { _ in false }
     let destination: (MediaItem) -> Destination
 
-    init(items: [MediaItem], destination: @escaping (MediaItem) -> Destination) {
+    init(items: [MediaItem],
+         isShortDrama: @escaping (MediaItem) -> Bool = { _ in false },
+         destination: @escaping (MediaItem) -> Destination) {
         self.items = items
+        self.isShortDrama = isShortDrama
         self.destination = destination
     }
 
@@ -810,7 +822,7 @@ struct MediaGrid<Destination: View>: View {
                     destination(item)
                         .mmZoomTransition(id: item.id, namespace: zoomNamespace)
                 } label: {
-                    MediaCard(item: item)
+                    MediaCard(item: item, isShortDrama: isShortDrama(item))
                         .mmZoomSource(id: item.id, namespace: zoomNamespace)
                 }
                 .buttonStyle(MMPressStyle(scale: 0.97))

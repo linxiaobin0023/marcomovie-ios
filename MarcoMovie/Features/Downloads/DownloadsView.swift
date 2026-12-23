@@ -1,6 +1,8 @@
 import SwiftUI
 
 /// 下载页：HTTP 后台下载 + BT/磁力（libtorrent，边下边播）统一管理。
+/// 入口在「我的-下载」（2026-12-23 由独立 Tab 迁入，腾位给短剧 Tab）；
+/// 列表/状态/操作与原 Tab 页完全一致，仅导航形态改为二级 push。
 struct DownloadsView: View {
     @EnvironmentObject private var store: AppStore
     @ObservedObject private var manager = DownloadManager.shared
@@ -22,81 +24,80 @@ struct DownloadsView: View {
     }
 
     var body: some View {
-        NavigationStack {
-            VStack(spacing: 0) {
-                MMRootHeader(title: "下载") {
-                    Button { showAddSheet = true } label: {
-                        Image(systemName: "plus")
-                            .font(.headline.weight(.medium))
-                            .foregroundColor(MMDesign.textPrimary)
-                            .frame(width: 44, height: 44)
-                            .mmGlass(radius: 22)
-                            .contentShape(Circle())
-                    }
-                    .buttonStyle(MMPressStyle(scale: 0.92))
-                    .accessibilityLabel("添加下载")
-                    .accessibilityHint("添加直链或磁力下载")
-                }
-            Group {
-                if store.downloads.isEmpty {
-                    ScrollView {
-                        VStack(spacing: Theme.spacingL) {
-                            EmptyStateView(title: "暂无下载",
-                                           message: "添加直链或磁力链接，或在详情页长按剧集下载。",
-                                           systemImage: "arrow.down.circle",
-                                           actionTitle: "添加下载") {
-                                showAddSheet = true
-                            }
-                            .frame(minHeight: 320)
-                            downloadNotesDisclosure
-                                .padding(.horizontal, MMDesign.Space.page)
+        // 二级 push 页（入口在「我的-下载」，旧下载深链亦 push 至此）：
+        // 不自带 NavigationStack，系统导航栏 + 返回，与设置/源管理同口径；
+        // mmHideTabBar 在 iOS 26 隐官方 TabBar、16–25 隐自绘 dock。
+        Group {
+            if store.downloads.isEmpty {
+                ScrollView {
+                    VStack(spacing: Theme.spacingL) {
+                        EmptyStateView(title: "暂无下载",
+                                       message: "添加直链或磁力链接，或在详情页长按剧集下载。",
+                                       systemImage: "arrow.down.circle",
+                                       actionTitle: "添加下载") {
+                            showAddSheet = true
                         }
-                        .padding(.top, Theme.spacingL)
-                        .padding(.bottom, MMDesign.Layout.pageBottomInset)
+                        .frame(minHeight: 320)
+                        downloadNotesDisclosure
+                            .padding(.horizontal, MMDesign.Space.page)
                     }
-                } else {
-                    ScrollView {
-                        VStack(spacing: 16) {
-                            LazyVStack(spacing: 0) {
-                                ForEach(Array(store.downloads.enumerated()), id: \.element.id) { index, record in
-                                    if index > 0 { MMFormDivider() }
-                                    downloadRow(record)
-                                }
+                    .padding(.top, Theme.spacingL)
+                    .padding(.bottom, MMDesign.Layout.pageBottomInset)
+                }
+            } else {
+                ScrollView {
+                    VStack(spacing: 16) {
+                        LazyVStack(spacing: 0) {
+                            ForEach(Array(store.downloads.enumerated()), id: \.element.id) { index, record in
+                                if index > 0 { MMFormDivider() }
+                                downloadRow(record)
                             }
-                            .background(MMDesign.bgCard)
-                            .clipShape(RoundedRectangle(cornerRadius: MMDesign.Radius.card))
-                            phaseNotes
                         }
-                        .padding(.horizontal, MMDesign.Space.page)
-                        .padding(.top, 12)
-                        .padding(.bottom, MMDesign.Layout.pageBottomInset)
+                        .background(MMDesign.bgCard)
+                        .clipShape(RoundedRectangle(cornerRadius: MMDesign.Radius.card))
+                        phaseNotes
                     }
+                    .padding(.horizontal, MMDesign.Space.page)
+                    .padding(.top, 12)
+                    .padding(.bottom, MMDesign.Layout.pageBottomInset)
                 }
             }
-            }
-            .mmReadableContentWidth(regularMaxWidth: MMDesign.Layout.formContentMaxWidth)
-            .background(MMDesign.bgCanvas.ignoresSafeArea())
-            .mmAnimation(MMDesign.Motion.spring, value: store.downloads.isEmpty)
-            .navigationBarHidden(true)
-            .mmPageBackground()
-            .onAppear {
-                if store.downloads.contains(where: { !$0.isTorrent && ($0.state == "downloading" || $0.state == "pending") }) {
-                    manager.reconnectBackgroundSessionIfNeeded()
+        }
+        .mmReadableContentWidth(regularMaxWidth: MMDesign.Layout.formContentMaxWidth)
+        .background(MMDesign.bgCanvas.ignoresSafeArea())
+        .mmAnimation(MMDesign.Motion.spring, value: store.downloads.isEmpty)
+        .mmPageBackground()
+        .navigationTitle("下载")
+        .mmNavigationBar()
+        .mmHideTabBar()
+        .toolbar {
+            ToolbarItem(placement: .navigationBarTrailing) {
+                Button { showAddSheet = true } label: {
+                    Image(systemName: "plus")
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
+                .accessibilityLabel("添加下载")
+                .accessibilityHint("添加直链或磁力下载")
             }
-            .sheet(isPresented: $showAddSheet) {
-                addSheet
+        }
+        .onAppear {
+            if store.downloads.contains(where: { !$0.isTorrent && ($0.state == "downloading" || $0.state == "pending") }) {
+                manager.reconnectBackgroundSessionIfNeeded()
             }
-            .alert("提示", isPresented: Binding(
-                get: { noticeMessage != nil },
-                set: { if !$0 { noticeMessage = nil } })) {
-                Button("好", role: .cancel) { noticeMessage = nil }
-            } message: {
-                Text(noticeMessage ?? "")
-            }
-            .fullScreenCover(item: $presentation) { presentation in
-                PlayerView(title: presentation.title, result: presentation.result)
-            }
+        }
+        .sheet(isPresented: $showAddSheet) {
+            addSheet
+        }
+        .alert("提示", isPresented: Binding(
+            get: { noticeMessage != nil },
+            set: { if !$0 { noticeMessage = nil } })) {
+            Button("好", role: .cancel) { noticeMessage = nil }
+        } message: {
+            Text(noticeMessage ?? "")
+        }
+        .fullScreenCover(item: $presentation) { presentation in
+            PlayerView(title: presentation.title, result: presentation.result)
         }
     }
 
@@ -425,5 +426,22 @@ struct DownloadsView: View {
         .font(.caption)
         .foregroundColor(MMDesign.textSecondary)
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// 「我的-下载」入口右侧值（角标）：活跃数优先，其次任务总数。
+/// 活跃口径与下载页/AppDelegate 一致：downloading + pending
+/// （含 HTTP/HLS/BT；paused/completed/failed 不算活跃，做种中为 completed 不计）。
+/// 纯函数供单测；VoiceOver 经 MMNavRow 的 accessibilityValue 读出。
+enum DownloadsEntrySummary {
+    static func activeCount(records: [DownloadRecord]) -> Int {
+        records.filter { $0.state == "downloading" || $0.state == "pending" }.count
+    }
+
+    static func valueText(records: [DownloadRecord]) -> String {
+        let active = activeCount(records: records)
+        if active > 0 { return "\(active) 个下载中" }
+        if records.isEmpty { return "暂无下载" }
+        return "\(records.count) 个任务"
     }
 }

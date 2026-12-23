@@ -1713,7 +1713,7 @@ struct DetailView: View {
                 try Task.checkCancellation()
             }
             guard let streamURL else {
-                throw EngineError.network("磁力元数据获取超时，已加入下载列表，可在下载页边下边播。")
+                throw EngineError.network("磁力元数据获取超时，已加入下载列表，可在「我的-下载」边下边播。")
             }
             playableResult = PlayResult(url: streamURL.absoluteString)
         }
@@ -1800,7 +1800,7 @@ struct DetailView: View {
                 url: result.url,
                 headers: result.headers,
                 format: result.format) != nil {
-                noticeMessage = "已加入下载：\(displayItem.title) \(episode.title)"
+                noticeMessage = "已加入下载（我的-下载）：\(displayItem.title) \(episode.title)"
                 AppLogger.shared.log("DETAIL", "已加入下载: \(displayItem.title) \(episode.title)")
             } else {
                 errorMessage = "该集链接暂不支持下载。"
@@ -2892,7 +2892,7 @@ struct DetailView: View {
             }
             guard let streamURL else {
                 resumeInlinePlayback()
-                errorMessage = "磁力元数据获取超时，已加入下载列表，可在下载页边下边播。"
+                errorMessage = "磁力元数据获取超时，已加入下载列表，可在「我的-下载」边下边播。"
                 return
             }
             result = PlayResult(url: streamURL.absoluteString)

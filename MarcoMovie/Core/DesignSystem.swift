@@ -353,6 +353,28 @@ extension View {
         modifier(MMHideTabBarModifier())
     }
 
+    /// 根 Tab 页显式恢复底部 TabBar（与 mmHideTabBar 成对，缺一不可）。
+    ///
+    /// 2026-12-23 用户真机 bug「点详情再返回，底部导航栏消失」根因：
+    /// 全 App 只有二级页声明 `.toolbar(.hidden, for: .tabBar)`，五个
+    /// 根页从未声明 `.visible`。SwiftUI 的 toolbar 显隐是偏好传递，
+    /// 不是栈状态机：详情页自定义返回键 dismiss()、左边缘手势返回、
+    /// 以及短剧 Feed 以 fullScreenCover 打开详情（cover 内详情的
+    /// hidden 偏好还会漏到下层 TabView）这三条路径下，pop/收起后
+    /// 没有任何一层重新声明 visible，iOS 26 官方 Liquid Glass
+    /// TabBar 就停在 hidden 不再回来；iOS 16–25 自绘 dock 同理，
+    /// token 只靠详情 onDisappear 移除，一旦漏发（cover 收起/手势
+    /// 取消/视图 identity 重建）就永久泄漏、五 Tab 全无底栏。
+    ///
+    /// 修复口径：每个根页挂本修饰符——声明 `.toolbar(.visible)`，
+    /// 且根页每次 onAppear（pop 回根、手势返回完成、切 Tab 落到
+    /// 根页、cover/sheet 收起回根页）都清空 dock 隐藏 token 自愈；
+    /// 若切回的是仍停在二级页的 Tab，根页不 onAppear、二级页
+    /// onAppear 重新 hide，底栏仍正确隐藏，不误恢复。
+    func mmShowTabBar() -> some View {
+        modifier(MMShowTabBarModifier())
+    }
+
     /// 隐藏导航栏的全屏/深色头图页 UIKit 桥接：
     /// - `lightStatusBar`: 浅色 App 模式下让深色海报/详情页顶部状态栏保持白字可读；
     /// - `enableInteractivePop`: 隐藏导航栏后恢复系统左边缘右滑返回手势。
@@ -438,6 +460,18 @@ final class LegacyDockState: ObservableObject {
     var isHidden: Bool { !hiddenTokens.isEmpty }
     func hide(_ id: UUID) { hiddenTokens.insert(id) }
     func show(_ id: UUID) { hiddenTokens.remove(id) }
+
+    /// 根页出现时自愈：清空全部隐藏 token。
+    /// token 的正常移除靠二级页 onDisappear，但 cover 收起、手势
+    /// 取消、视图 identity 重建都可能漏发 onDisappear，泄漏的
+    /// token 会让 dock 在五 Tab 永久消失（2026-12-23 真机 bug）。
+    /// 根页 onAppear 是「用户此刻确实站在根页」的可靠信号，此时
+    /// 任何隐藏 token 都已失效；仍停在二级页的 Tab 切回时根页
+    /// 不 onAppear、二级页 onAppear 重新 hide，不受影响。
+    func restoreAll() {
+        guard !hiddenTokens.isEmpty else { return }
+        hiddenTokens.removeAll()
+    }
 }
 
 private struct LegacyDockStateKey: EnvironmentKey {
@@ -479,16 +513,33 @@ private struct MMHideTabBarModifier: ViewModifier {
     func body(content: Content) -> some View {
         content
             .toolbar(.hidden, for: .tabBar)
-            .onAppear {
-                if #unavailable(iOS 26.0) {
-                    dockState?.hide(token)
-                }
-            }
-            .onDisappear {
-                if #unavailable(iOS 26.0) {
-                    dockState?.show(token)
-                }
-            }
+            // dockState 只在 iOS 16–25 legacy 分支注入，iOS 26 官方
+            // TabBar 路径为 nil 自动空操作，不再按版本分支：版本判断
+            // 与注入点一旦漂移，hide/show 就可能只执行一半漏 token。
+            .onAppear { dockState?.hide(token) }
+            .onDisappear { dockState?.show(token) }
+    }
+}
+
+/// 根页恢复底栏：声明 visible + onAppear 清空 dock token 自愈。
+/// 挂载点：首页/搜索（非 embedded）/收藏/我的导航栈根内容
+/// （栈内声明，pop 回根即刻切回 visible，二级页 hidden 仍可
+/// 覆盖）+ RootView 短剧 Tab 层（Feed 无导航栈根、文件归线 B，
+/// cover 详情收起后靠 Feed 重新 onAppear 自愈）。
+///
+/// 双路径口径（勿改）：legacyDockState 只在 iOS 16–25 legacy
+/// 分支注入，该分支系统 TabBar 必须常隐（自绘 dock 替代，见
+/// RootView.tabPage），根页若声明 visible 会把系统 TabBar 顶到
+/// dock 下面双层底栏；故注入了 dockState 时只做 token 自愈、
+/// toolbar 保持 hidden，未注入（iOS 26 官方 Liquid Glass）才
+/// 声明 visible。注入点与此判断是同一事实的两面，改一处必改另一处。
+private struct MMShowTabBarModifier: ViewModifier {
+    @Environment(\.legacyDockState) private var dockState
+
+    func body(content: Content) -> some View {
+        content
+            .toolbar(dockState == nil ? .visible : .hidden, for: .tabBar)
+            .onAppear { dockState?.restoreAll() }
     }
 }
 

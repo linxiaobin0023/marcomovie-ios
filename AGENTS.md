@@ -17,6 +17,7 @@
 - `docs/subsystems/网盘扫码.md` — 五家扫码、缺 cookie 弹窗
 - `docs/subsystems/存储凭据.md` — store、Keychain、凭据边界
 - `docs/subsystems/UI规格.md` — D4 Muse Glass 定调与硬要求
+- `docs/subsystems/短剧.md` — 短剧数据层、信号识别、供给探针
 - `docs/subsystems/构建发布.md` — Mac 串行、模拟器预览、IPA、推送纪律
 
 ## 纪律

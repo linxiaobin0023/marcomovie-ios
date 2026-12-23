@@ -1,16 +1,40 @@
 import SwiftUI
 
-/// 我的：源管理、设置、调试、日志入口与版本信息。
+/// 我的：下载、源管理、设置、调试、日志入口与版本信息。
 /// 自绘卡片（不用 List：Section header 系统白块与暖灰割裂）。
+/// 下载原为独立 Tab，2026-12-23 迁入本页（短剧占用其 Tab 位）；
+/// 下载活跃数角标放在本页入口右侧值（「N 个下载中」），不放 Tab 上：
+/// RootView 按性能纪律只订阅根壳低频状态，为 Tab 角标订阅 downloads
+/// 会让下载进度 tick 重算根视图树；本页本就订阅 AppStore，零额外成本，
+/// 且与源管理（当前源名）/网盘（账号数）的右侧值口径一致。
 struct ProfileView: View {
     @EnvironmentObject private var store: AppStore
+    /// 外部导航路径（RootView 持有）：旧下载深链预推 .downloads。
+    /// 截图模式等独立使用时为 nil，走本地 path（同 FavoritesView 模式）。
+    private var externalPath: Binding<[MMProfileRoute]>?
+    @State private var localPath: [MMProfileRoute] = []
+
+    init(externalPath: Binding<[MMProfileRoute]>? = nil) {
+        self.externalPath = externalPath
+    }
+
+    private var pathBinding: Binding<[MMProfileRoute]> {
+        externalPath ?? $localPath
+    }
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: pathBinding) {
             VStack(spacing: 0) {
                 MMRootHeader(title: "我的")
                 MMFormPage {
                     MMFormSection {
+                        MMNavRow(title: "下载",
+                                 systemImage: "arrow.down.circle",
+                                 value: DownloadsEntrySummary.valueText(records: store.downloads),
+                                 accessibilityHint: "打开下载列表") {
+                            DownloadsView()
+                        }
+                        MMFormDivider(inset: 56)
                         MMNavRow(title: "源管理",
                                  systemImage: "antenna.radiowaves.left.and.right",
                                  value: store.currentSource?.name ?? "未添加") {
@@ -87,7 +111,14 @@ struct ProfileView: View {
             .mmReadableContentWidth(regularMaxWidth: MMDesign.Layout.formContentMaxWidth)
             .background(MMDesign.bgCanvas.ignoresSafeArea())
             .navigationBarHidden(true)
+            .mmShowTabBar() // 根页恢复底栏（下载/设置等二级页返回自愈）
             .mmPageBackground()
+            .navigationDestination(for: MMProfileRoute.self) { route in
+                switch route {
+                case .downloads:
+                    DownloadsView()
+                }
+            }
         }
     }
 

@@ -116,6 +116,14 @@ struct HomeView: View {
     @State private var loadMoreToken = 0
     /// 加载失败单独态（与「暂无内容」空态区分，带重试）。
     @State private var loadFailure: String? = nil
+    /// 接着看点按目标：主页历史已过滤短剧条目，只进影视详情。
+    @State private var continueDetailTarget: ContinueDetailTarget?
+
+    private struct ContinueDetailTarget: Identifiable {
+        let item: MediaItem
+        let source: SourceConfig
+        var id: String { "\(source.id.uuidString)|\(item.id)" }
+    }
 
     /// 组装冷启动首屏可见海报顺序：Hero 首图置顶（第 0 帧同步直出），其后为接着看与前 12 张海报卡。
     private static func firstScreenPosterURLs(homeItems: [MediaItem], history: [HistoryRecord]) -> [String?] {
@@ -133,6 +141,24 @@ struct HomeView: View {
         return urls
     }
 
+    /// 主页历史展示口径：源已删的记录不展示，短剧历史不展示
+    /// （数据不删，短剧 Tab 追剧/历史总页仍可见；判定见
+    /// ShortDramaIsolationPolicy.homeHistoryEntries）。海报预取
+    /// 与接着看共用，避免为不上屏的短剧卡预水合。
+    private static func homeHistoryEntries(
+        from store: AppStore
+    ) -> [(record: HistoryRecord, source: SourceConfig)] {
+        ShortDramaIsolationPolicy.homeHistoryEntries(
+            store.history.compactMap { record in
+                store.source(byId: record.sourceId).map { (record, $0) }
+            })
+    }
+
+    private static func homeHistoryRecords(from store: AppStore)
+        -> [HistoryRecord] {
+        homeHistoryEntries(from: store).map(\.record)
+    }
+
     /// 冷启动首帧同步命中二级缓存：避免第 0 帧先画问候头、第 1 帧再切 Hero 造成整页跳变/重叠。
     init() {
         let cache = HomeDataCache.shared
@@ -147,14 +173,20 @@ struct HomeView: View {
                 let lookup = cache.lookupHome(source: source)
                 let isFresh: Bool
                 if case .fresh = lookup { isFresh = true } else { isFresh = false }
+                // 资源隔离：旧缓存可能含短剧分类/条目，上屏前过滤
+                // （首页剧集模式不混短剧，见 ShortDramaIsolationPolicy）。
+                let seedCategories = ShortDramaIsolationPolicy
+                    .homeCategories(cache.categories, source: source)
+                let seedItems = ShortDramaIsolationPolicy
+                    .homeItems(cache.items, source: source)
                 PosterImageLoader.shared.prehydrateVisibleFromDisk(
-                    urls: Self.firstScreenPosterURLs(homeItems: cache.items, history: appStore.history),
+                    urls: Self.firstScreenPosterURLs(homeItems: seedItems, history: Self.homeHistoryRecords(from: appStore)),
                     maxPixel: 480,
                     syncCount: 2
                 )
-                _categories = State(initialValue: cache.categories)
-                _homeItems = State(initialValue: cache.items)
-                _items = State(initialValue: cache.items)
+                _categories = State(initialValue: seedCategories)
+                _homeItems = State(initialValue: seedItems)
+                _items = State(initialValue: seedItems)
                 _homeStamp = State(initialValue: stampValue)
                 _itemsStamp = State(initialValue: stampValue)
                 _hasLoaded = State(initialValue: true)
@@ -167,18 +199,22 @@ struct HomeView: View {
             if let snap = lookup.value, !snap.items.isEmpty {
                 let isFresh: Bool
                 if case .fresh = lookup { isFresh = true } else { isFresh = false }
+                let seedCategories = ShortDramaIsolationPolicy
+                    .homeCategories(snap.categories, source: source)
+                let seedItems = ShortDramaIsolationPolicy
+                    .homeItems(snap.items, source: source)
                 cache.sourceId = source.id
                 cache.fingerprint = fp
-                cache.categories = snap.categories
-                cache.items = snap.items
+                cache.categories = seedCategories
+                cache.items = seedItems
                 PosterImageLoader.shared.prehydrateVisibleFromDisk(
-                    urls: Self.firstScreenPosterURLs(homeItems: snap.items, history: appStore.history),
+                    urls: Self.firstScreenPosterURLs(homeItems: seedItems, history: Self.homeHistoryRecords(from: appStore)),
                     maxPixel: 480,
                     syncCount: 2
                 )
-                _categories = State(initialValue: snap.categories)
-                _homeItems = State(initialValue: snap.items)
-                _items = State(initialValue: snap.items)
+                _categories = State(initialValue: seedCategories)
+                _homeItems = State(initialValue: seedItems)
+                _items = State(initialValue: seedItems)
                 _homeStamp = State(initialValue: stampValue)
                 _itemsStamp = State(initialValue: stampValue)
                 _hasLoaded = State(initialValue: true)
@@ -290,6 +326,10 @@ struct HomeView: View {
         let showHero = store.currentSource != nil && !currentHeroItems.isEmpty
         let historyEntries = validHistory
         let activeItems = visibleItems
+        // 资源隔离后首页条目已排除短剧形态，徽标判定只作漏网
+        // 明示兜底（判定见 ShortDramaIsolationPolicy）。
+        let activeCategoryName = visibleCategories
+            .first(where: { $0.id == selectedCategoryId })?.name
         return NavigationStack {
             ScrollView(showsIndicators: false) {
                 // LazyVStack：滚过 Hero 时自动触发 HeroCarouselView.onDisappear 停表，
@@ -365,13 +405,26 @@ struct HomeView: View {
                                     Task { await retryLoad() }
                                 }
                                 .frame(minHeight: 300)
+                            } else if activeItems.isEmpty,
+                                      ShortDramaIsolationPolicy
+                                        .isDedicatedShortDramaSource(store.currentSource) {
+                                // 专用短剧源整源隔离出首页：明示去向，
+                                // 不假装无内容（首页剧集/短剧 Tab 分工）。
+                                EmptyStateView(title: "这是短剧源",
+                                               message: "首页是剧集模式，短剧请到第二个 Tab 观看；也可切换到其它源看影视剧。",
+                                               systemImage: "rectangle.stack.badge.play")
+                                    .frame(minHeight: 300)
                             } else if activeItems.isEmpty {
                                 EmptyStateView(title: "暂无内容",
                                                message: "当前源没有返回条目，下拉刷新重试。",
                                                systemImage: "film")
                                     .frame(minHeight: 300)
                             } else if let source = itemsSource {
-                                MediaGrid(items: activeItems) { item in
+                                MediaGrid(items: activeItems, isShortDrama: { item in
+                                    ShortDramaIsolationPolicy.isShortDramaForm(
+                                        item: item, source: source,
+                                        categoryName: activeCategoryName)
+                                }) { item in
                                     DetailView(item: item, source: source)
                                 }
                                 .mmReadableContentWidth(regularMaxWidth: MMDesign.Layout.readableContentMaxWidth)
@@ -391,6 +444,9 @@ struct HomeView: View {
             // 问候头不被状态栏压住。
             .ignoresSafeArea(edges: showHero ? .top : [])
             .navigationBarHidden(true)
+            // 根页显式恢复底栏：详情 push 时 hidden 覆盖本声明，
+            // 返回（按钮/手势）落回根页即恢复，防底栏消失不回来。
+            .mmShowTabBar()
             .mmPageBackground()
             .alert("出错了", isPresented: errorBinding) {
                 Button("好", role: .cancel) { errorMessage = nil }
@@ -408,7 +464,8 @@ struct HomeView: View {
                         // init() 已同步命中 fresh 缓存：零重复写 @State、零首页网络请求；
                         // 延后把未落盘的首两屏海报补写进 BingTVPosterThumbs，供下次秒出。
                         let urls = Array(homeItems.prefix(18).map(\.posterURL))
-                            + store.history.prefix(6).map(\.item.posterURL)
+                            + Self.homeHistoryRecords(from: store)
+                                .prefix(6).map(\.item.posterURL)
                         Task.detached(priority: .utility) {
                             try? await Task.sleep(nanoseconds: 500_000_000)
                             PosterImageLoader.shared.prefetch(urls: urls)
@@ -447,6 +504,15 @@ struct HomeView: View {
                     .environmentObject(store)
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
+            }
+            .background {
+                NavigationLink(isActive: Binding(
+                    get: { continueDetailTarget != nil },
+                    set: { if !$0 { continueDetailTarget = nil } })) {
+                    if let target = continueDetailTarget {
+                        DetailView(item: target.item, source: target.source)
+                    }
+                } label: { EmptyView() }.hidden()
             }
         }
     }
@@ -572,20 +638,21 @@ struct HomeView: View {
 
     // MARK: - 接着看
 
-    /// 过滤掉源已被删除的历史记录后再判空与截取，避免残留空标题栏。
+    /// 主页历史：过滤源已删记录与短剧历史后再判空与截取，
+    /// 全是短剧时整区隐藏、不留空标题栏（历史数据不删）。
     private var validHistory: [(record: HistoryRecord, source: SourceConfig)] {
-        store.history.compactMap { record in
-            guard let source = store.source(byId: record.sourceId) else { return nil }
-            return (record, source)
-        }
+        Self.homeHistoryEntries(from: store)
     }
 
     private func continueRow(entries: [(record: HistoryRecord, source: SourceConfig)]) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 12) {
                 ForEach(Array(entries.prefix(6)), id: \.record.id) { entry in
-                    NavigationLink {
-                        DetailView(item: entry.record.item, source: entry.source)
+                    // 主页历史已过滤短剧条目（见 validHistory），
+                    // 这里只剩影视条目，点按进详情续播。
+                    Button {
+                        continueDetailTarget = ContinueDetailTarget(
+                            item: entry.record.item, source: entry.source)
                     } label: {
                         continueCard(entry.record)
                     }
@@ -599,7 +666,8 @@ struct HomeView: View {
     }
 
     private func continueAccessibilityLabel(_ record: HistoryRecord) -> String {
-        var parts = [record.item.title, record.sourceName, record.episodeTitle]
+        var parts = [record.item.title, record.sourceName,
+                     record.episodeTitle]
         if record.durationSeconds > 0 {
             let percent = Int(min(max(record.positionSeconds / record.durationSeconds, 0), 1) * 100)
             parts.append("已看 \(percent)%")
@@ -755,7 +823,8 @@ struct HomeView: View {
                              loadFailed: loadMoreFailed) {
                 Task { await loadMoreCategory() }
             }
-        } else if visibleCategories.isEmpty {
+        } else if ShortDramaIsolationPolicy.homeCategories(
+                    visibleCategories, source: store.currentSource).isEmpty {
             MMLoadMoreFooter(isLoadingMore: false, hasMore: false,
                              endText: "该源首页不支持分页") {}
         } else {
@@ -863,7 +932,10 @@ struct HomeView: View {
                         }
                     }
                 }
-                ForEach(visibleCategories) { category in
+                // 资源隔离：短剧分类整架不进首页分类栏，
+                // 短剧分类只在短剧 Tab 召回。
+                ForEach(ShortDramaIsolationPolicy.homeCategories(
+                    visibleCategories, source: store.currentSource)) { category in
                     chip(title: category.name, isSelected: selectedCategoryId == category.id) {
                         categoryTask?.cancel()
                         categoryTask = Task { await loadCategory(category) }
@@ -903,36 +975,44 @@ struct HomeView: View {
             return
         }
         if cache.matches(source), !cache.items.isEmpty {
+            let seedCategories = ShortDramaIsolationPolicy
+                .homeCategories(cache.categories, source: source)
+            let seedItems = ShortDramaIsolationPolicy
+                .homeItems(cache.items, source: source)
             PosterImageLoader.shared.prehydrateVisibleFromDisk(
-                urls: Self.firstScreenPosterURLs(homeItems: cache.items, history: store.history),
+                urls: Self.firstScreenPosterURLs(homeItems: seedItems, history: Self.homeHistoryRecords(from: store)),
                 maxPixel: 480,
                 syncCount: 1
             )
-            categories = cache.categories
-            homeItems = cache.items
+            categories = seedCategories
+            homeItems = seedItems
             homeStamp = homeStampValue
             selectedCategoryId = nil
-            items = cache.items
+            items = seedItems
             itemsStamp = homeStampValue
             hasLoaded = true
             return
         }
         if let snap = cache.lookupHome(source: source).value, !snap.items.isEmpty {
+            let seedCategories = ShortDramaIsolationPolicy
+                .homeCategories(snap.categories, source: source)
+            let seedItems = ShortDramaIsolationPolicy
+                .homeItems(snap.items, source: source)
             PosterImageLoader.shared.prehydrateVisibleFromDisk(
-                urls: Self.firstScreenPosterURLs(homeItems: snap.items, history: store.history),
+                urls: Self.firstScreenPosterURLs(homeItems: seedItems, history: Self.homeHistoryRecords(from: store)),
                 maxPixel: 480,
                 syncCount: 1
             )
-            categories = snap.categories
-            homeItems = snap.items
+            categories = seedCategories
+            homeItems = seedItems
             homeStamp = homeStampValue
             selectedCategoryId = nil
-            items = snap.items
+            items = seedItems
             itemsStamp = homeStampValue
             cache.sourceId = source.id
             cache.fingerprint = source.configFingerprint
-            cache.categories = snap.categories
-            cache.items = snap.items
+            cache.categories = seedCategories
+            cache.items = seedItems
             hasLoaded = true
             return
         }
@@ -1026,10 +1106,11 @@ struct HomeView: View {
                 return
             }
             applyHomeResult(source: source, categories: result.categories, items: result.items, persist: true)
-            let prefetchURLs = Array(result.items.prefix(18).map(\.posterURL))
-                + store.history.prefix(6).map(\.item.posterURL)
+            let prefetchURLs = Array(homeItems.prefix(18).map(\.posterURL))
+                + Self.homeHistoryRecords(from: store)
+                    .prefix(6).map(\.item.posterURL)
             PosterImageLoader.shared.prefetch(urls: prefetchURLs)
-            AppLogger.shared.log("HOME", "源 \(source.name) 首页加载完成: 分类 \(result.categories.count) / 条目 \(result.items.count) \(Int(elapsedMs))ms")
+            AppLogger.shared.log("HOME", "源 \(source.name) 首页加载完成: 分类 \(result.categories.count) / 条目 \(result.items.count) 隔离后分类 \(categories.count) / 条目 \(homeItems.count) \(Int(elapsedMs))ms")
         } catch {
             let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000
             SourceHealthTracker.shared.record(sourceId: source.id, elapsedMs: elapsedMs, succeeded: false)
@@ -1047,8 +1128,14 @@ struct HomeView: View {
                                  items newItems: [MediaItem],
                                  persist: Bool) {
         guard isStillCurrent(source) else { return }
-        categories = newCategories
-        homeItems = newItems
+        // 资源隔离摄入点：网络结果与 SWR 缓存都经此过滤，
+        // 短剧分类整架与短剧形态条目不进首页（Hero/推荐同源）。
+        let isolatedCategories = ShortDramaIsolationPolicy
+            .homeCategories(newCategories, source: source)
+        let isolatedItems = ShortDramaIsolationPolicy
+            .homeItems(newItems, source: source)
+        categories = isolatedCategories
+        homeItems = isolatedItems
         homeStamp = stamp(for: source, categoryId: nil)
         selectedCategoryId = nil
         categoryPage = 1
@@ -1057,20 +1144,25 @@ struct HomeView: View {
         recommendHasMore = true
         resetLoadMore()
         loadFailure = nil
-        items = newItems
+        items = isolatedItems
         itemsStamp = homeStamp
         if persist {
-            HomeDataCache.shared.storeHome(source: source, categories: newCategories, items: newItems)
+            HomeDataCache.shared.storeHome(source: source, categories: isolatedCategories, items: isolatedItems)
         } else {
             HomeDataCache.shared.sourceId = source.id
             HomeDataCache.shared.fingerprint = source.configFingerprint
-            HomeDataCache.shared.categories = newCategories
-            HomeDataCache.shared.items = newItems
+            HomeDataCache.shared.categories = isolatedCategories
+            HomeDataCache.shared.items = isolatedItems
         }
     }
 
     private func loadCategory(_ category: MediaCategory) async {
         guard let source = store.currentSource else { return }
+        // 资源隔离防线：短剧分类/专用短剧源不经首页加载
+        // （分类栏已不展示，此处挡旧选中态/重试路径）。
+        guard !ShortDramaClassifier.isShortCategory(category.name),
+              !ShortDramaIsolationPolicy.isDedicatedShortDramaSource(source)
+        else { return }
         loadGeneration += 1
         let generation = loadGeneration
         let categoryStamp = stamp(for: source, categoryId: category.id)
@@ -1087,7 +1179,8 @@ struct HomeView: View {
             guard !Task.isCancelled, generation == loadGeneration,
                   selectedCategoryId == category.id,
                   isStillCurrent(source) else { return }
-            items = cached
+            items = ShortDramaIsolationPolicy.homeItems(
+                cached, source: source, categoryName: category.name)
             itemsStamp = categoryStamp
             categoryHasMore = true
             isLoading = false
@@ -1096,7 +1189,8 @@ struct HomeView: View {
             guard !Task.isCancelled, generation == loadGeneration,
                   selectedCategoryId == category.id,
                   isStillCurrent(source) else { return }
-            items = cached
+            items = ShortDramaIsolationPolicy.homeItems(
+                cached, source: source, categoryName: category.name)
             itemsStamp = categoryStamp
             categoryHasMore = true
             isLoading = false
@@ -1123,15 +1217,17 @@ struct HomeView: View {
             guard !Task.isCancelled, generation == loadGeneration,
                   selectedCategoryId == category.id,
                   isStillCurrent(source) else { return }
+            let isolated = ShortDramaIsolationPolicy.homeItems(
+                fetched, source: source, categoryName: category.name)
             if !fetched.isEmpty {
-                HomeDataCache.shared.storeCategory(source: source, categoryId: category.id, items: fetched)
-                PosterImageLoader.shared.prefetch(urls: fetched.prefix(12).map(\.posterURL))
+                HomeDataCache.shared.storeCategory(source: source, categoryId: category.id, items: isolated)
+                PosterImageLoader.shared.prefetch(urls: isolated.prefix(12).map(\.posterURL))
             }
             // 空分类显示空态，不能留上一分类内容冒充；仅当已上屏的是
             // 本分类 stale 缓存时保留（SWR 静默刷新不闪空）。
             if !fetched.isEmpty || !hasDisplayedCache {
                 withMMAnimation(MMDesign.Motion.spring) {
-                    items = fetched
+                    items = isolated
                     itemsStamp = categoryStamp
                 }
             }
@@ -1167,7 +1263,8 @@ struct HomeView: View {
     /// 推荐模式上拉：home 无分页，用首个分类从第 1 页续（与首页条目去重）。
     private func loadMoreRecommend() async {
         guard selectedCategoryId == nil, recommendHasMore, homeStampIsCurrent,
-              let first = visibleCategories.first,
+              let first = ShortDramaIsolationPolicy.homeCategories(
+                visibleCategories, source: store.currentSource).first,
               let context = currentStamp, itemsStamp == context else { return }
         let generation = loadGeneration
         let result = await loadMore(categoryId: first.id, page: recommendPage,
@@ -1224,7 +1321,13 @@ struct HomeView: View {
                 }
                 page = nextPage
                 let existing = Set(items.map { $0.id })
-                let fresh = fetched.filter { !existing.contains($0.id) }
+                // 上拉续页同样隔离：短剧形态条目不追加进首页，
+                // 整页被隔离时按整页重复继续试下一页（下方逻辑）。
+                let categoryName = categories
+                    .first(where: { $0.id == categoryId })?.name
+                let fresh = ShortDramaIsolationPolicy.homeItems(
+                    fetched, source: source, categoryName: categoryName)
+                    .filter { !existing.contains($0.id) }
                 AppLogger.shared.log("HOME", "分类 \(categoryId) 第 \(nextPage) 页: 返回 \(fetched.count) 条, 新增 \(fresh.count) 条")
                 if !fresh.isEmpty {
                     items.append(contentsOf: fresh)

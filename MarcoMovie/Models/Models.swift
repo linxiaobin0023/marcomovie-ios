@@ -195,6 +195,9 @@ struct MediaItem: Identifiable, Codable, Equatable {
     var area: String?
     var typeName: String?
     var description: String?
+    /// 数据源真实返回的评分（0–10，如插件源 score、CMS
+    /// vod_score）；无数据为 nil，界面不显示、不伪造。
+    var rating: Double?
 
     init(id: String,
          title: String,
@@ -203,7 +206,8 @@ struct MediaItem: Identifiable, Codable, Equatable {
          year: String? = nil,
          area: String? = nil,
          typeName: String? = nil,
-         description: String? = nil) {
+         description: String? = nil,
+         rating: Double? = nil) {
         self.id = id
         self.title = title
         self.posterURL = posterURL
@@ -212,6 +216,22 @@ struct MediaItem: Identifiable, Codable, Equatable {
         self.area = area
         self.typeName = typeName
         self.description = description
+        self.rating = Self.validRating(rating)
+    }
+
+    /// 评分有效性：有限且 0<rating≤10 才算真实评分，
+    /// 0/负数/超界/NaN 一律当无数据。
+    static func validRating(_ value: Double?) -> Double? {
+        guard let value, value.isFinite, value > 0, value <= 10
+        else { return nil }
+        return value
+    }
+
+    /// 文本评分解析（CMS vod_score 等可能是字符串）。
+    static func parseRating(_ text: String?) -> Double? {
+        guard let text else { return nil }
+        return validRating(Double(text.trimmingCharacters(
+            in: .whitespacesAndNewlines)))
     }
 }
 

@@ -211,7 +211,10 @@ enum CspResultParser {
             year: stringValue(vod["vod_year"]),
             area: stringValue(vod["vod_area"]),
             typeName: stringValue(vod["vod_type"]) ?? stringValue(vod["type_name"]),
-            description: stringValue(vod["vod_content"]) ?? stringValue(vod["vod_blurb"]))
+            description: stringValue(vod["vod_content"]) ?? stringValue(vod["vod_blurb"]),
+            rating: MediaItem.parseRating(
+                stringValue(vod["vod_score"])
+                    ?? stringValue(vod["vod_douban_score"])))
     }
 
     /// vod 字段值可能是 String / NSNumber，统一转字符串；空串视为 nil。

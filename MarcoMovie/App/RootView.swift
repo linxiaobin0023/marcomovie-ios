@@ -1,19 +1,25 @@
 import SwiftUI
 import UIKit
 
-/// 根视图：五 Tab + 自绘悬浮毛玻璃 dock（还原安卓版 MobileRootShell 的
+/// 根视图：五 Tab（首页/短剧/搜索/收藏/我的，下载已迁入「我的」）
+/// + 自绘悬浮毛玻璃 dock（还原安卓版 MobileRootShell 的
 /// dockSurface/dockStroke 观感），隐藏系统 TabBar。
 /// 各 Tab 内部自带 NavigationStack，互不干扰导航状态。
+/// Tab 顺序/文案/图标与旧索引映射的单一事实源在 MMRootTab（RootTab.swift）。
 struct RootView: View {
     /// 仅订阅根壳低频状态，不再直接订阅整个 AppStore（播放进度/下载/收藏变动零触发 RootView.body 重算）。
+    /// 因此下载活跃数角标放在「我的」页入口而非 Tab 上（见 ProfileView），
+    /// 避免为角标订阅 downloads 让下载进度 tick 重算根视图树。
     @ObservedObject private var shell = AppStore.shared.shell
-    @State private var selection: Int = {
-        // 截图验证：-MMTab <0-4> 直达指定 Tab，正常启动无影响。
-        let args = ProcessInfo.processInfo.arguments
-        if let i = args.firstIndex(of: "-MMTab"), i + 1 < args.count,
-           let n = Int(args[i + 1]), (0...4).contains(n) { return n }
-        return 0
-    }()
+    /// 截图验证直达：-MMTab <0-4> 新索引 / -MMTabLegacy <0-4> 旧索引
+    /// （旧 3=下载 → 我的 + push 下载页），正常启动无影响。
+    private static let launchRoute = MMRootTabRouting.launchRoute(
+        arguments: ProcessInfo.processInfo.arguments)
+    @State private var selection: Int = launchRoute?.tab.rawValue ?? MMRootTab.home.rawValue
+    /// 「我的」导航路径：旧下载深链在此预推 .downloads，
+    /// 与手动点「我的-下载」同一路径；切 Tab 不重置（与各 Tab 导航状态一致）。
+    @State private var profilePath: [MMProfileRoute] =
+        launchRoute?.profileRoute.map { [$0] } ?? []
     @State private var onboardingDismissed = false
     /// 供首页「历史观看 · 全部」直达收藏 Tab 的历史分段。
     @State private var favoritesSegment = 0
@@ -22,27 +28,14 @@ struct RootView: View {
     /// 系统无障碍开关变化时递增，驱动直接读 UIAccessibility 的材质刷新。
     @State private var accessibilityRevision = 0
 
-    private static let hasTabArg: Bool = ProcessInfo.processInfo.arguments.contains("-MMTab")
+    private static let hasTabArg: Bool = MMRootTabRouting.hasTabArgument(
+        arguments: ProcessInfo.processInfo.arguments)
 
     /// 首次启动且无源时展示引导；已有源的老用户不打扰。
     private var showOnboarding: Bool {
         if Self.hasTabArg { return false }
         return ScreenshotMode.requested == nil && !onboardingDismissed && shell.needsOnboarding
     }
-
-    fileprivate struct TabSpec {
-        let title: String
-        let icon: String
-        let selectedIcon: String
-    }
-
-    private let tabs: [TabSpec] = [
-        TabSpec(title: "首页", icon: "house", selectedIcon: "house.fill"),
-        TabSpec(title: "搜索", icon: "magnifyingglass", selectedIcon: "magnifyingglass"),
-        TabSpec(title: "收藏", icon: "heart", selectedIcon: "heart.fill"),
-        TabSpec(title: "下载", icon: "arrow.down", selectedIcon: "arrow.down"),
-        TabSpec(title: "我的", icon: "person", selectedIcon: "person.fill"),
-    ]
 
     var body: some View {
         Group {
@@ -81,7 +74,8 @@ struct RootView: View {
     private func openHistoryTab() {
         favoritesSegment = 1
         withMMAnimation(MMDesign.Motion.spring) {
-            selection = 2
+            // 收藏 Tab 新索引 3（旧 2）；走枚举防再次硬编码漂移。
+            selection = MMRootTab.favorites.rawValue
         }
     }
 
@@ -93,48 +87,64 @@ struct RootView: View {
     @available(iOS 26.0, *)
     private var officialTabView: some View {
         TabView(selection: $selection) {
-            Tab(value: 0) { HomeView() } label: {
-                Image(systemName: "house.fill")
-                    .accessibilityLabel("首页")
-                    .accessibilityValue(selection == 0 ? "已选中" : "")
+            Tab(value: MMRootTab.home.rawValue) { HomeView() } label: {
+                officialTabLabel(.home)
             }
-            Tab(value: 1) { SearchView() } label: {
-                Image(systemName: "magnifyingglass")
-                    .accessibilityLabel("搜索")
-                    .accessibilityValue(selection == 1 ? "已选中" : "")
+            // 短剧 Feed 无导航栈根页可挂恢复修饰符（其文件归线 B），
+            // 在此 Tab 层挂 mmShowTabBar：Feed 以 fullScreenCover 打开
+            // 详情，cover 内详情的 tabBar hidden 偏好会漏到下层
+            // TabView，收起后靠 Feed 重新 onAppear 声明 visible 自愈。
+            // 其余四 Tab 的恢复挂在各自导航栈根内容内（栈顶二级页的
+            // hidden 才能正确覆盖根页 visible），不在 Tab 层重复声明。
+            Tab(value: MMRootTab.shortDrama.rawValue) {
+                ShortDramaView().mmShowTabBar()
+            } label: {
+                officialTabLabel(.shortDrama)
             }
-            Tab(value: 2) { FavoritesView(externalSegment: $favoritesSegment) } label: {
-                Image(systemName: "heart.fill")
-                    .accessibilityLabel("收藏")
-                    .accessibilityValue(selection == 2 ? "已选中" : "")
+            Tab(value: MMRootTab.search.rawValue) { SearchView() } label: {
+                officialTabLabel(.search)
             }
-            Tab(value: 3) { DownloadsView() } label: {
-                Image(systemName: "arrow.down")
-                    .accessibilityLabel("下载")
-                    .accessibilityValue(selection == 3 ? "已选中" : "")
+            Tab(value: MMRootTab.favorites.rawValue) {
+                FavoritesView(externalSegment: $favoritesSegment)
+            } label: {
+                officialTabLabel(.favorites)
             }
-            Tab(value: 4) { ProfileView() } label: {
-                Image(systemName: "person.fill")
-                    .accessibilityLabel("我的")
-                    .accessibilityValue(selection == 4 ? "已选中" : "")
+            Tab(value: MMRootTab.profile.rawValue) {
+                ProfileView(externalPath: $profilePath)
+            } label: {
+                officialTabLabel(.profile)
             }
         }
         .tint(MMDesign.textPrimary)
         .tabBarMinimizeBehavior(.never)
     }
 
+    /// 官方 TabBar 图标-only 标签：图标/文案取自 MMRootTab 单一事实源，
+    /// VoiceOver 读 Tab 名 + 选中态（与 legacy dock 同口径）。
+    private func officialTabLabel(_ tab: MMRootTab) -> some View {
+        Image(systemName: tab.selectedIcon)
+            .accessibilityLabel(tab.title)
+            .accessibilityValue(selection == tab.rawValue ? "已选中" : "")
+    }
+
     /// iOS 16–25 回退：系统 TabView 隐藏 TabBar + 自绘玻璃 dock。
     private var legacyTabView: some View {
         TabView(selection: $selection) {
-            tabPage(0) { HomeView() }
-            tabPage(1) { SearchView() }
-            tabPage(2) { FavoritesView(externalSegment: $favoritesSegment) }
-            tabPage(3) { DownloadsView() }
-            tabPage(4) { ProfileView() }
+            tabPage(MMRootTab.home.rawValue) { HomeView() }
+            // 同官方路径：短剧 Feed 的 dock 自愈挂 Tab 层（cover 详情
+            // 漏发的 onDisappear 会泄漏 dock token，Feed 重新出现时清空）。
+            tabPage(MMRootTab.shortDrama.rawValue) { ShortDramaView().mmShowTabBar() }
+            tabPage(MMRootTab.search.rawValue) { SearchView() }
+            tabPage(MMRootTab.favorites.rawValue) {
+                FavoritesView(externalSegment: $favoritesSegment)
+            }
+            tabPage(MMRootTab.profile.rawValue) {
+                ProfileView(externalPath: $profilePath)
+            }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if !legacyDock.isHidden {
-                LegacyFloatingDockView(tabs: tabs, selection: $selection)
+                LegacyFloatingDockView(tabs: MMRootTab.allCases, selection: $selection)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
@@ -154,7 +164,7 @@ struct RootView: View {
 
 /// 独立悬浮底栏（iOS 16–25）：将 120Hz 拖拽状态隔离在底栏自身，避免拖动玻璃块时重绘整棵 RootView。
 private struct LegacyFloatingDockView: View {
-    let tabs: [RootView.TabSpec]
+    let tabs: [MMRootTab]
     @Binding var selection: Int
     @State private var dockDragOffset: CGFloat = 0
     @State private var dockDragging = false

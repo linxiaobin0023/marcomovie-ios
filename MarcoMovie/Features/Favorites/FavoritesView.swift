@@ -3,7 +3,8 @@ import SwiftUI
 /// 收藏页：收藏与观看历史两个分段，跨源合并展示（治理层 CrossSourceLibrary）。
 /// - 顶部 facet 筛选条：全部 / 各现存源 / 已删除的源（仅多于一个面时出现）。
 /// - 列表按加入/最近观看时间倒序，滑动删除按展示序映射 id。
-/// - 点击走 openDecision：现存源先切当前源再进详情；失效源（已删除/停用/
+/// - 点击走 openDecision：现存源先切当前源再按形态分流（短剧条目
+///   打徽标进短剧形态续播、影视条目进详情）；失效源（已删除/停用/
 ///   引擎待接入）不进死详情，跳聚合搜索找同名。
 struct FavoritesView: View {
     var initialSegment = 0 // 截图验证直达历史分段用
@@ -14,6 +15,7 @@ struct FavoritesView: View {
     @State private var favoriteFacet: FacetSelection = .all
     @State private var historyFacet: FacetSelection = .all
     @State private var detailTarget: DetailTarget?
+    @State private var shortTarget: ShortDramaModeTarget?
     @State private var orphanTarget: OrphanTarget?
 
     init(initialSegment: Int = 0, externalSegment: Binding<Int>? = nil) {
@@ -98,6 +100,7 @@ struct FavoritesView: View {
             .mmReadableContentWidth(regularMaxWidth: MMDesign.Layout.formContentMaxWidth)
             .background(MMDesign.bgCanvas.ignoresSafeArea())
             .navigationBarHidden(true)
+            .mmShowTabBar() // 根页恢复底栏（详情返回/切 Tab 落根自愈）
             .mmPageBackground()
             .background {
                 NavigationLink(isActive: Binding(get: { detailTarget != nil }, set: { if !$0 { detailTarget = nil } })) {
@@ -110,6 +113,9 @@ struct FavoritesView: View {
                 NavigationLink(isActive: Binding(get: { orphanTarget != nil }, set: { if !$0 { orphanTarget = nil } })) {
                     if let target = orphanTarget { SearchView(initialKeyword: target.keyword, embedded: true) }
                 } label: { EmptyView() }.hidden()
+            }
+            .fullScreenCover(item: $shortTarget) { target in
+                ShortDramaModeCover(target: target)
             }
             .confirmationDialog("清空全部观看历史？",
                                 isPresented: $showClearHistoryConfirm,
@@ -234,6 +240,7 @@ struct FavoritesView: View {
                             row(item: record.item,
                                 sourceName: record.sourceName,
                                 subtitle: historySubtitle(record),
+                                historyRecord: record,
                                 decision: CrossSourceLibrary.openDecision(
                                     for: record,
                                     existingSourceIds: existingSourceIds,
@@ -271,40 +278,65 @@ struct FavoritesView: View {
 
     // MARK: - 行与点击决策
 
-    /// 视图只执行治理层决策：切源后进详情，或失效源走聚合搜索找同名。
-    private func execute(_ decision: CrossSourceOpenDecision, item: MediaItem) {
+    /// 视图只执行治理层决策：切源后按形态分流（短剧进短剧
+    /// 形态续播、影视进详情），或失效源走聚合搜索找同名。
+    private func execute(_ decision: CrossSourceOpenDecision, item: MediaItem,
+                         historyRecord: HistoryRecord?) {
         switch decision {
         case .open(let sourceId, let needsSwitch):
             if needsSwitch {
                 store.currentSourceId = sourceId
             }
-            detailTarget = DetailTarget(item: item, sourceId: sourceId)
+            if let source = store.source(byId: sourceId),
+               ShortDramaIsolationPolicy.isShortDramaForm(
+                item: item, source: source) {
+                shortTarget = ShortDramaModeTarget.make(
+                    item: item, source: source,
+                    history: historyRecord ?? store.historyRecord(
+                        itemId: item.id, sourceId: sourceId))
+            } else {
+                detailTarget = DetailTarget(item: item, sourceId: sourceId)
+            }
         case .orphanFallback(let keyword, _):
             orphanTarget = OrphanTarget(keyword: keyword)
         }
     }
 
     private func rowAccessibilityLabel(item: MediaItem, sourceName: String,
-                                       subtitle: String?, isOrphan: Bool) -> String {
-        var parts = [item.title]
+                                       subtitle: String?, isOrphan: Bool,
+                                       isShortDrama: Bool) -> String {
+        var parts = [isShortDrama ? "短剧" : nil, item.title]
+            .compactMap { $0 }
         if let subtitle, !subtitle.isEmpty { parts.append(subtitle) }
         parts.append(isOrphan ? "\(sourceName)，源已失效" : sourceName)
         return parts.joined(separator: "，")
     }
 
     private func row(item: MediaItem, sourceName: String, subtitle: String?,
+                     historyRecord: HistoryRecord? = nil,
                      decision: CrossSourceOpenDecision,
                      deleteAction: @escaping () -> Void) -> some View {
         let isOrphan: Bool
         if case .orphanFallback = decision { isOrphan = true } else { isOrphan = false }
+        // 短剧形态明示：追剧收藏与影视收藏在同一列表可区分；
+        // 判定与点按分流共用隔离策略（含专用短剧源整源）。
+        let isShortDrama: Bool = {
+            if case .open(let sourceId, _) = decision {
+                return ShortDramaIsolationPolicy.isShortDramaForm(
+                    item: item, source: store.source(byId: sourceId))
+            }
+            return ShortDramaIsolationPolicy.isShortDramaForm(
+                item: item, source: nil)
+        }()
         return Button {
-            execute(decision, item: item)
+            execute(decision, item: item, historyRecord: historyRecord)
         } label: {
             HStack(spacing: Theme.spacingM) {
                 PosterView(urlString: item.posterURL, maxPixel: 180)
                     .frame(width: 52)
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: Theme.spacingXS) {
+                    if isShortDrama { ShortDramaBadge() }
                     Text(item.title)
                         .font(.footnote.weight(.semibold))
                         .foregroundColor(MMDesign.textPrimary)
@@ -343,9 +375,11 @@ struct FavoritesView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(rowAccessibilityLabel(item: item, sourceName: sourceName,
-                                                  subtitle: subtitle, isOrphan: isOrphan))
-        .accessibilityHint(isOrphan ? "源已失效，打开聚合搜索找同名" : "打开详情")
+        .accessibilityLabel(rowAccessibilityLabel(
+            item: item, sourceName: sourceName, subtitle: subtitle,
+            isOrphan: isOrphan, isShortDrama: isShortDrama))
+        .accessibilityHint(isOrphan ? "源已失效，打开聚合搜索找同名"
+                           : isShortDrama ? "打开短剧" : "打开详情")
         .accessibilityAction(named: "删除") { deleteAction() }
     }
 }

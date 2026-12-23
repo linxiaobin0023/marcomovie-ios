@@ -69,12 +69,14 @@ struct SearchView: View {
     @State private var aggregateCardOrder: [String] = []
     /// 本轮参与聚合的源总数（summary 分母；缓存恢复时为恢复组数）。
     @State private var aggregateTotalSources = 0
-    /// 聚合卡点击目标（preferredEntry 或选源入口），走 navigationDestination。
-    @State private var aggregateDetailTarget: AggregateDetailTarget?
+    /// 影视条目点击目标（聚合卡/选源/单源），走 navigationDestination。
+    @State private var detailTarget: DetailTarget?
+    /// 短剧条目点击目标：进短剧形态而非影视详情（资源隔离分流）。
+    @State private var shortTarget: ShortDramaModeTarget?
     /// 多源卡选源弹窗的当前卡。
     @State private var sourcePickerCard: AggregatedSearchCard?
 
-    private struct AggregateDetailTarget: Identifiable, Hashable {
+    private struct DetailTarget: Identifiable, Hashable {
         let item: MediaItem
         let sourceId: UUID
         var id: String { "\(sourceId.uuidString)|\(item.id)" }
@@ -167,9 +169,27 @@ struct SearchView: View {
         aggregateCardOrder = aggregateCards.map(\.dedupKey)
     }
 
+    /// 跨模式点按分流：短剧形态进短剧形态（带历史续播），
+    /// 影视形态进影视详情。判定与徽标共用隔离策略，不串扰。
+    private func openItem(_ item: MediaItem, source: SourceConfig) {
+        if ShortDramaIsolationPolicy.isShortDramaForm(item: item,
+                                                     source: source) {
+            shortTarget = ShortDramaModeTarget.make(
+                item: item, source: source,
+                history: store.historyRecord(itemId: item.id,
+                                             sourceId: source.id))
+        } else {
+            detailTarget = DetailTarget(item: item, sourceId: source.id)
+        }
+    }
+
     private func openAggregateEntry(_ entry: AggregatedSearchCard.Entry) {
-        aggregateDetailTarget = AggregateDetailTarget(item: entry.item,
-                                                      sourceId: entry.sourceId)
+        if let source = store.source(byId: entry.sourceId) {
+            openItem(entry.item, source: source)
+        } else {
+            detailTarget = DetailTarget(item: entry.item,
+                                        sourceId: entry.sourceId)
+        }
     }
 
     var body: some View {
@@ -177,7 +197,9 @@ struct SearchView: View {
             if embedded {
                 contentView
             } else {
-                NavigationStack { contentView }
+                // 根页恢复底栏只挂 Tab 根形态；embedded 推入版不挂，
+                // 免得在二级页 onAppear 时误清 dock 隐藏 token。
+                NavigationStack { contentView.mmShowTabBar() }
             }
         }
     }
@@ -232,13 +254,16 @@ struct SearchView: View {
                 Text(errorMessage ?? "")
             }
             .background {
-                NavigationLink(isActive: Binding(get: { aggregateDetailTarget != nil }, set: { if !$0 { aggregateDetailTarget = nil } })) {
-                    if let target = aggregateDetailTarget, let source = store.source(byId: target.sourceId) {
+                NavigationLink(isActive: Binding(get: { detailTarget != nil }, set: { if !$0 { detailTarget = nil } })) {
+                    if let target = detailTarget, let source = store.source(byId: target.sourceId) {
                         DetailView(item: target.item, source: source)
                     } else {
                         EmptyStateView(title: "源已删除", message: "这个条目所属的源已不存在，重新搜索试试。", systemImage: "antenna.radiowaves.left.and.right.slash")
                     }
                 } label: { EmptyView() }.hidden()
+            }
+            .fullScreenCover(item: $shortTarget) { target in
+                ShortDramaModeCover(target: target)
             }
             .confirmationDialog(sourcePickerCard?.title ?? "选择来源",
                                 isPresented: Binding(
@@ -406,9 +431,28 @@ struct SearchView: View {
         } else if let source = resultsSource {
             ScrollView {
                 LazyVStack(spacing: Theme.spacingM) {
-                    MediaGrid(items: visibleResults) { item in
-                        DetailView(item: item, source: source)
+                    // 跨模式搜索不排除短剧：徽标明示形态，点按按
+                    // 形态分流（短剧进短剧形态、影视进详情），
+                    // 故不用 MediaGrid 的统一详情 NavigationLink。
+                    LazyVGrid(columns: Array(
+                        repeating: GridItem(.flexible(),
+                                            spacing: MMDesign.Space.grid),
+                        count: horizontalSizeClass == .regular ? 5 : 3),
+                              spacing: 20) {
+                        ForEach(visibleResults) { item in
+                            let isShort = ShortDramaIsolationPolicy
+                                .isShortDramaForm(item: item, source: source)
+                            Button {
+                                openItem(item, source: source)
+                            } label: {
+                                MediaCard(item: item, isShortDrama: isShort)
+                            }
+                            .buttonStyle(MMPressStyle(scale: 0.97))
+                            .accessibilityHint(isShort ? "打开短剧"
+                                                       : "打开详情")
+                        }
                     }
+                    .padding(.horizontal, MMDesign.Space.page)
                     MMLoadMoreFooter(isLoadingMore: isLoadingMore,
                                      hasMore: hasMore,
                                      loadFailed: loadMoreFailed) {
@@ -491,15 +535,25 @@ struct SearchView: View {
         if displayItem.posterURL == nil { displayItem.posterURL = card.posterURL }
         if displayItem.year == nil { displayItem.year = card.year }
         let sourceCount = Set(card.entries.map(\.sourceId)).count
+        // 徽标跟随点按实际打开的入口（preferredEntry）：同名卡
+        // 在别的源是短剧、在首选源是影视时不误标，选源列表内
+        // 逐入口明示形态（见 entryPickerLabel）。
+        let preferredIsShort = preferred.map { entry in
+            ShortDramaIsolationPolicy.isShortDramaForm(
+                item: entry.item,
+                source: store.source(byId: entry.sourceId))
+        } ?? false
         return ZStack(alignment: .topTrailing) {
             Button {
                 if let preferred { openAggregateEntry(preferred) }
             } label: {
-                MediaCard(item: displayItem)
+                MediaCard(item: displayItem, isShortDrama: preferredIsShort)
             }
             .buttonStyle(MMPressStyle(scale: 0.97))
-            .accessibilityLabel(aggregateAccessibilityLabel(card: card, item: displayItem, sourceCount: sourceCount))
-            .accessibilityHint("打开详情")
+            .accessibilityLabel(aggregateAccessibilityLabel(
+                card: card, item: displayItem, sourceCount: sourceCount,
+                isShortDrama: preferredIsShort))
+            .accessibilityHint(preferredIsShort ? "打开短剧" : "打开详情")
             if card.entries.count > 1 {
                 Button {
                     sourcePickerCard = card
@@ -526,8 +580,10 @@ struct SearchView: View {
 
     private func aggregateAccessibilityLabel(card: AggregatedSearchCard,
                                              item: MediaItem,
-                                             sourceCount: Int) -> String {
-        var parts = [card.title]
+                                             sourceCount: Int,
+                                             isShortDrama: Bool) -> String {
+        var parts = [isShortDrama ? "短剧" : nil, card.title]
+            .compactMap { $0 }
         parts += [item.year, item.area, item.typeName, item.remarks]
             .compactMap { $0 }.filter { !$0.isEmpty }
         if sourceCount > 1 {
@@ -539,10 +595,14 @@ struct SearchView: View {
     }
 
     private func entryPickerLabel(_ entry: AggregatedSearchCard.Entry) -> String {
+        let isShort = ShortDramaIsolationPolicy.isShortDramaForm(
+            item: entry.item, source: store.source(byId: entry.sourceId))
+        var parts = [entry.sourceName]
+        if isShort { parts.append("短剧") }
         if let remarks = entry.item.remarks, !remarks.isEmpty {
-            return "\(entry.sourceName) · \(remarks)"
+            parts.append(remarks)
         }
-        return entry.sourceName
+        return parts.joined(separator: " · ")
     }
 
     private var errorBinding: Binding<Bool> {

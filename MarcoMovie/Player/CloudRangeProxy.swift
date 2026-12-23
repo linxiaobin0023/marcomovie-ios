@@ -185,6 +185,121 @@ struct ByteRangeSpec: Equatable {
     }
 }
 
+/// 跨源重定向敏感头剥离（纯逻辑，单测覆盖）。
+///
+/// 上游直链常 302 到 CDN 异域主机；URLSession 默认跟随重定向
+/// 并原样携带自定义请求头，账号 Cookie/Authorization 会被带
+/// 给重定向目标（凭据外泄面）。同源重定向保留（直链刚需），
+/// 跨源（scheme/host/有效端口任一不同，含 https→http 降级）
+/// 剥离 Cookie 与 Authorization，其余头（UA/Referer/Range）
+/// 保留保播放语义。逐跳判定：任一跳跨源剥离后后续跳不再
+/// 恢复（头已不在请求里）。
+enum CloudRedirectPolicy {
+    /// 敏感头名（小写）。
+    static let sensitiveHeaders: Set<String> = ["cookie", "authorization"]
+
+    static func isCrossOrigin(from: URL, to: URL) -> Bool {
+        origin(of: from) != origin(of: to)
+    }
+
+    /// scheme://host:有效端口（默认端口归一，host 小写）。
+    static func origin(of url: URL) -> String {
+        let scheme = (url.scheme ?? "").lowercased()
+        let host = (url.host ?? "").lowercased()
+        let port = url.port ?? (scheme == "https" ? 443 : 80)
+        return "\(scheme)://\(host):\(port)"
+    }
+
+    /// 跨源时返回剥离敏感头后的头字典，同源原样返回。
+    static func sanitizedHeaders(_ headers: [String: String],
+                                 from: URL, to: URL) -> [String: String] {
+        guard isCrossOrigin(from: from, to: to) else { return headers }
+        return headers.filter {
+            !sensitiveHeaders.contains($0.key.lowercased())
+        }
+    }
+
+    /// 重定向委托用：request.url 为目标地址，from 为上一跳地址。
+    static func sanitizedRedirectRequest(_ request: URLRequest,
+                                         from: URL) -> URLRequest {
+        guard let target = request.url,
+              isCrossOrigin(from: from, to: target) else {
+            return request
+        }
+        var sanitized = request
+        for name in ["Cookie", "Authorization"] {
+            sanitized.setValue(nil, forHTTPHeaderField: name)
+        }
+        return sanitized
+    }
+}
+
+/// Content-Range 校验（纯逻辑，单测覆盖）。
+///
+/// 206 必须与请求区间对齐才可入缓存/拼流：CDN 错位返回
+/// （如忽略 Range 起点回 0 起）若只验状态码+长度，错位字节
+/// 会被当作目标区间缓存，播放花屏/错位且难排查。
+/// 兼容取舍：头缺失时不判死（个别 CDN 省略，206+精确长度
+/// 仍作数）；头存在但解析失败或起止不符，一律拒绝。
+enum CloudContentRange {
+    struct Parsed: Equatable {
+        var start: Int64
+        var end: Int64
+        /// 总长；`bytes a-b/*` 时为 nil。
+        var total: Int64?
+    }
+
+    /// 解析 `bytes <start>-<end>/<total|*>`。
+    static func parse(_ header: String?) -> Parsed? {
+        guard let header else { return nil }
+        let trimmed = header.trimmingCharacters(in: .whitespaces)
+            .lowercased()
+        guard trimmed.hasPrefix("bytes ") else { return nil }
+        let spec = trimmed.dropFirst("bytes ".count)
+        let halves = spec.split(separator: "/", omittingEmptySubsequences: false)
+        guard halves.count == 2 else { return nil }
+        let bounds = halves[0].split(separator: "-",
+                                     omittingEmptySubsequences: false)
+        guard bounds.count == 2,
+              let start = Int64(bounds[0].trimmingCharacters(in: .whitespaces)),
+              let end = Int64(bounds[1].trimmingCharacters(in: .whitespaces)),
+              start >= 0, end >= start else { return nil }
+        let totalText = halves[1].trimmingCharacters(in: .whitespaces)
+        if totalText == "*" {
+            return Parsed(start: start, end: end, total: nil)
+        }
+        guard let total = Int64(totalText), total > end else { return nil }
+        return Parsed(start: start, end: end, total: total)
+    }
+
+    /// 206 响应头是否与请求区间对齐：头缺失放行（兼容），
+    /// 存在则起止必须精确相等，总长已知时也必须一致。
+    static func matches(header: String?, range: ByteRangeSpec,
+                        totalSize: Int64? = nil) -> Bool {
+        guard let header,
+              !header.trimmingCharacters(in: .whitespaces).isEmpty else {
+            return true
+        }
+        guard let parsed = parse(header) else { return false }
+        guard parsed.start == range.start, parsed.end == range.end else {
+            return false
+        }
+        if let totalSize, let total = parsed.total, total != totalSize {
+            return false
+        }
+        return true
+    }
+
+    /// 从响应头字典取 Content-Range（键大小写不保证）。
+    static func headerValue(in headers: [AnyHashable: Any]) -> String? {
+        for (key, value) in headers
+        where String(describing: key).lowercased() == "content-range" {
+            return value as? String
+        }
+        return nil
+    }
+}
+
 /// 分片规划纯逻辑：文件按 chunkBytes 切片，播放窗口优先。
 enum CloudChunkPlanner {
     struct Chunk: Equatable {
@@ -585,6 +700,24 @@ private final class CappedFetchRouter: NSObject, URLSessionDataDelegate {
             pending[ObjectIdentifier(task)] = Pending(cap: cap, onProgress: onProgress,
                                                       completion: completion)
         }
+    }
+
+    /// 跨源重定向剥离 Cookie/Authorization（CloudRedirectPolicy）：
+    /// 直链 302 到 CDN 异域时不把账号凭据带给目标主机；
+    /// 同源重定向原样保留。所有上游拉取（分片/探针/lease 探针/
+    /// 降级透传）共用本 router 的 worker session，一处覆盖。
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        let from = response.url ?? task.currentRequest?.url
+            ?? task.originalRequest?.url
+        guard let from else {
+            completionHandler(request)
+            return
+        }
+        completionHandler(
+            CloudRedirectPolicy.sanitizedRedirectRequest(request, from: from))
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
@@ -1495,10 +1628,13 @@ final class CloudRangeProxy {
         // allHeaderFields 键大小写不保证，统一小写查。
         let lower = Dictionary(headers.map { (String(describing: $0.key).lowercased(), $0.value) },
                                uniquingKeysWith: { a, _ in a })
+        // 206 且 Content-Range 精确对齐探针区间（0-0）才认总长；
+        // 错位/畸形头不认，落入下方降级（不拿错位响应定总长）。
         if status == 206,
-           let cr = lower["content-range"] as? String,
-           let slash = cr.lastIndex(of: "/") {
-            total = Int64(cr[cr.index(after: slash)...].trimmingCharacters(in: .whitespaces))
+           let parsed = CloudContentRange.parse(
+               CloudContentRange.headerValue(in: headers)),
+           parsed.start == 0, parsed.end == 0 {
+            total = parsed.total
         }
         if total == nil, status == 206 {
             AppLogger.shared.log("PLAYER",
@@ -1637,7 +1773,13 @@ final class CloudRangeProxy {
             if let puus = outcome.puus, !puus.isEmpty {
                 session.lock.withLock { session.capturedPuus = puus }
             }
-            if outcome.status == 206, let data = outcome.data,
+            // 206 + 精确长度 + Content-Range 对齐（头存在时）才入
+            // 缓存：错位字节入缓存会让后续拼流整体错位。
+            let rangeAligned = CloudContentRange.matches(
+                header: CloudContentRange.headerValue(in: outcome.headers),
+                range: chunk.range,
+                totalSize: session.lock.withLock { session.totalSize })
+            if outcome.status == 206, rangeAligned, let data = outcome.data,
                Int64(data.count) == chunk.range.length {
                 session.cache.put(chunk.index, data: data)
                 self.finishChunkFetch(session: session, entry: entry, data: data)
@@ -1660,10 +1802,13 @@ final class CloudRangeProxy {
                     return
                 }
             }
-            if outcome.oversized || throttled || outcome.status == 200 {
+            if outcome.oversized || throttled || outcome.status == 200
+                || (outcome.status == 206 && !rangeAligned) {
                 let reason = outcome.oversized
                     ? "chunk-oversized-status-\(outcome.status)"
-                    : "chunk-status-\(outcome.status)"
+                    : (outcome.status == 206 && !rangeAligned
+                        ? "chunk-content-range-mismatch"
+                        : "chunk-status-\(outcome.status)")
                 session.lock.withLock {
                     session.degraded = true
                     session.degradedReason = reason
@@ -1868,9 +2013,12 @@ final class CloudRangeProxy {
                 return
             }
         }
-        let (status, data, _) = fetchSync(session: session, range: range)
-        guard status == 206, let data, Int64(data.count) == range.length else {
-            // 探针直取失败：回退分片路径（合并等待整片）保语义。
+        let (status, data, headers) = fetchSync(session: session, range: range)
+        guard status == 206, let data, Int64(data.count) == range.length,
+              CloudContentRange.matches(
+                  header: CloudContentRange.headerValue(in: headers),
+                  range: range, totalSize: total) else {
+            // 探针直取失败/错位：回退分片路径（合并等待整片）保语义。
             serveChunkRange(session: session, range: range, total: total, on: connection)
             return
         }
@@ -1950,6 +2098,20 @@ final class CloudRangeProxy {
                 if !headSent { sendSimple(on: connection, status: status == 0 ? 502 : status) }
                 else { connection.cancel() }
                 return
+            }
+            // 206 带 Content-Range 时必须与本切片对齐（起点=offset、
+            // 长度=data 长度、终点不越切片），错位字节绝不拼给播放器。
+            if status == 206,
+               let crHeader = CloudContentRange.headerValue(in: headers),
+               !crHeader.trimmingCharacters(in: .whitespaces).isEmpty {
+                let parsed = CloudContentRange.parse(crHeader)
+                guard let parsed, parsed.start == slice.start,
+                      parsed.end <= slice.end,
+                      parsed.end - parsed.start + 1 == Int64(data.count) else {
+                    if !headSent { sendSimple(on: connection, status: 502) }
+                    else { connection.cancel() }
+                    return
+                }
             }
             if !headSent {
                 let contentType = (headers["Content-Type"] as? String) ?? "application/octet-stream"

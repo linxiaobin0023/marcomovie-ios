@@ -996,12 +996,30 @@ struct LivePlayerLoadingOverlay: View {
     }
 }
 
-/// 系统音量读写（MPVolumeView 滑杆，缓存 UISlider 引用避免 120Hz 滑动反复遍历 subviews）。
+/// 系统音量读写（MPVolumeView 滑杆，缓存 UISlider 引用避免
+/// 120Hz 滑动反复遍历 subviews）。
+/// 根因（2026-12-23 真机静音失效）：MPVolumeView 不在 window
+/// 层级时改滑杆 value 不作用于系统音量——图标变了声音还在。
+/// 读写前确保挂到 key window（离屏、不可见、不拦截触摸）。
 enum SystemVolume {
-    private static let volumeView = MPVolumeView(frame: .zero)
+    private static let volumeView = MPVolumeView(
+        frame: CGRect(x: -100, y: -100, width: 1, height: 1))
     private static weak var cachedSlider: UISlider?
 
+    private static func ensureAttached() {
+        guard volumeView.window == nil else { return }
+        let window = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap(\.windows)
+            .first(where: \.isKeyWindow)
+        guard let window else { return }
+        volumeView.alpha = 0.01
+        volumeView.isUserInteractionEnabled = false
+        window.addSubview(volumeView)
+    }
+
     private static var slider: UISlider? {
+        ensureAttached()
         if let cachedSlider { return cachedSlider }
         let found = volumeView.subviews.compactMap { $0 as? UISlider }.first
         cachedSlider = found
@@ -1011,7 +1029,9 @@ enum SystemVolume {
     static var value: Float { slider?.value ?? 0.5 }
 
     static func set(_ value: Float) {
-        slider?.value = value
+        guard let slider else { return }
+        slider.value = value
+        slider.sendActions(for: .valueChanged)
     }
 }
 

@@ -389,15 +389,17 @@ struct CloudAddAccountView: View {
     }
 
     private func addManualPan() {
-        let value = manualCredential.trimmingCharacters(in: .whitespacesAndNewlines)
-        let secrets: [String: String]
-        switch kind {
-        case .aliyun: secrets = ["refreshToken": value]
-        default: secrets = ["cookie": value]
+        // 安卓门槛校验通过才保存；失败明确文案、不保存、不关页，
+        // 用户可改完再粘（旧实现零校验，毒值存成账号后才爆错）。
+        switch ManualCredentialValidator.validate(kind: kind, raw: manualCredential) {
+        case .valid(let secrets):
+            errorText = nil
+            store.addCloudAccount(CloudAccount(
+                kind: kind, name: name.isEmpty ? kind.displayName : name, secrets: secrets))
+            dismiss()
+        case .invalid(let message):
+            errorText = message
         }
-        store.addCloudAccount(CloudAccount(
-            kind: kind, name: name.isEmpty ? kind.displayName : name, secrets: secrets))
-        dismiss()
     }
 }
 
@@ -435,6 +437,11 @@ struct CloudQRLoginView: View {
     @State private var generation = 0
     @State private var actionFeedback: String?
     @State private var manualCredential = ""
+    /// 非终局提示（轮询/交换重试中、本地软过期提示）：只提示不遮罩，
+    /// 与 errorText（终局失败、触发刷新遮罩）严格分开。
+    @State private var retryNotice: String?
+    /// 已确认、正在换凭据且失败重试中（文案区别于等待扫码）。
+    @State private var exchangingRetry = false
 
     private var isRefreshable: Bool {
         !succeeded && (state == .expired || state == .cancelled
@@ -514,6 +521,15 @@ struct CloudQRLoginView: View {
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, MMDesign.Space.page)
                         .accessibilityLabel("扫码失败，\(errorText)")
+                }
+                if let retryNotice, errorText == nil, !saving, !succeeded {
+                    Text(retryNotice)
+                        .font(.system(.caption))
+                        .foregroundColor(MMDesign.textSecondary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, MMDesign.Space.page)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityLabel(retryNotice)
                 }
                 if session != nil && !succeeded {
                     // 同机扫码配套：二维码在本机屏幕上没法用本机网盘 App 扫，
@@ -691,6 +707,7 @@ struct CloudQRLoginView: View {
     private var statusText: String {
         if succeeded { return "登录成功" }
         if saving { return "登录成功，正在保存…" }
+        if exchangingRetry { return "已扫码确认，正在换取登录凭据…" }
         if session == nil && errorText == nil { return "正在获取最新二维码…" }
         switch state {
         case .waiting: return "用\(kind.displayName) App 扫码"
@@ -787,6 +804,8 @@ struct CloudQRLoginView: View {
         let gen = generation
         pollTask?.cancel()
         errorText = nil
+        retryNotice = nil
+        exchangingRetry = false
         actionFeedback = nil
         qrImageFailed = false
         state = .waiting
@@ -804,22 +823,25 @@ struct CloudQRLoginView: View {
         } catch {
             guard gen == generation, !Task.isCancelled, !finished else { return }
             state = .expired
-            errorText = CloudHTTP.chineseMessage(for: error)
+            errorText = CloudHTTP.chineseMessage(for: error, context: .generate)
         }
     }
 
     private func submitManualCredential() {
-        let value = manualCredential.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !value.isEmpty, !finished, !saving, !succeeded else { return }
-        generation += 1
-        let gen = generation
-        pollTask?.cancel()
-        pollTask = nil
-        Task {
-            await completeSuccess(
-                secrets: kind == .aliyun ? ["refreshToken": value]
-                                         : ["cookie": value],
-                generation: gen)
+        guard !finished, !saving, !succeeded else { return }
+        // 先校验后停轮询：校验失败只报错、不保存、不作废当前会话，
+        // 用户改完可再粘；通过才走统一成功时序。
+        switch ManualCredentialValidator.validate(kind: kind, raw: manualCredential) {
+        case .invalid(let message):
+            errorText = message
+        case .valid(let secrets):
+            generation += 1
+            let gen = generation
+            pollTask?.cancel()
+            pollTask = nil
+            Task {
+                await completeSuccess(secrets: secrets, generation: gen)
+            }
         }
     }
 
@@ -832,6 +854,8 @@ struct CloudQRLoginView: View {
         state = .confirmed
         saving = true
         errorText = nil
+        retryNotice = nil
+        exchangingRetry = false
         await onSuccess(secrets)
         guard gen == generation else { return }
         saving = false
@@ -849,20 +873,45 @@ struct CloudQRLoginView: View {
         onFinished?()
     }
 
-    /// 轮询状态机（安卓节奏：首轮 1.5s、后续 3s、本地 5 分钟过期）：
+    /// 轮询状态机（安卓节奏：首轮 1.5s、后续 3s）：
     /// confirmed 且凭据非空 → 保存持久化（await onSuccess）→ 自动退出弹窗；
-    /// expired/cancelled/连续失败 → 过期遮罩，点击二维码刷新；
-    /// 交换 Cookie 失败不吞错：保留 cachedTicket 下一轮重试并提示。
+    /// 服务端 expired/cancelled → 过期遮罩，点击二维码刷新（服务端为准）；
+    /// 本地 TTL 只兜底（QRLocalExpiryPolicy：300s 软提示不遮罩、
+    /// 900s 才遮罩，交换阶段豁免）；
+    /// 交换凭据失败单独计数封顶 20 次（QRPollErrorPolicy，对齐安卓
+    /// cachedTicket 无限重试的有界版），不计入普通轮询 5 次封顶，
+    /// 重试中文案明确区分「交换重试中」，不装作等待扫码/已过期。
     private func poll(_ session: QRLoginSession, generation gen: Int,
                       initialDelay: TimeInterval) async {
         var delay = initialDelay
-        var consecutiveErrors = 0
-        while gen == generation, !finished, !saving {
-            if session.isLocallyExpired() {
+        var pollErrors = 0
+        var exchangeErrors = 0
+
+        // 本地过期兜底判定：返回 false 表示已进过期遮罩、停止轮询。
+        func localExpiryAllowsPolling() -> Bool {
+            let hasTicket = !(session.cookieJar.cachedTicket ?? "").isEmpty
+            switch QRLocalExpiryPolicy.decide(
+                age: Date().timeIntervalSince(session.createdAt),
+                hasCachedTicket: hasTicket) {
+            case .active:
+                return true
+            case .softNotice:
+                // 只提示不遮罩、继续轮询；已扫码/已有重试提示时不覆盖。
+                if state == .waiting, retryNotice == nil {
+                    retryNotice = "二维码已生成一会儿了，可能已过期；若扫码无反应，点二维码刷新。"
+                }
+                return true
+            case .expiredFallback:
                 state = .expired
                 errorText = nil
-                return
+                retryNotice = nil
+                exchangingRetry = false
+                return false
             }
+        }
+
+        while gen == generation, !finished, !saving {
+            guard localExpiryAllowsPolling() else { return }
             do {
                 try await Task.sleep(
                     nanoseconds: UInt64(delay * 1_000_000_000))
@@ -871,27 +920,30 @@ struct CloudQRLoginView: View {
             }
             delay = QRLoginPolling.interval
             guard gen == generation, !finished, !saving else { return }
-            if session.isLocallyExpired() {
-                state = .expired
-                errorText = nil
-                return
-            }
+            guard localExpiryAllowsPolling() else { return }
             do {
                 let (newState, secrets) = try await CloudService.pollQRLogin(
                     kind: kind, session: session)
                 guard gen == generation, !finished else { return }
-                consecutiveErrors = 0
+                pollErrors = 0
+                exchangeErrors = 0
                 switch QRLoginDecision.decide(state: newState, secrets: secrets) {
                 case .keepPolling:
                     state = newState
                     errorText = nil
+                    retryNotice = nil
+                    exchangingRetry = false
                 case .expiredRefreshable:
                     state = newState
                     errorText = nil
+                    retryNotice = nil
+                    exchangingRetry = false
                     return
                 case .failRefreshable:
                     state = .expired
                     errorText = "登录确认后未拿到凭据，点击二维码重新扫码"
+                    retryNotice = nil
+                    exchangingRetry = false
                     return
                 case .saveAndDismiss:
                     guard let secrets else { return }
@@ -902,19 +954,39 @@ struct CloudQRLoginView: View {
                 }
             } catch {
                 guard gen == generation, !finished, !Task.isCancelled else { return }
-                consecutiveErrors += 1
-                if session.cookieJar.cachedTicket != nil {
-                    // 已扫码确认、正在换 Cookie：明确提示，不装作等待扫码。
+                let hasTicket = !(session.cookieJar.cachedTicket ?? "").isEmpty
+                if hasTicket {
+                    exchangeErrors += 1
+                } else {
+                    pollErrors += 1
+                }
+                let decision = QRPollErrorPolicy.decide(
+                    hasCachedTicket: hasTicket,
+                    pollErrors: pollErrors,
+                    exchangeErrors: exchangeErrors)
+                switch decision {
+                case .retryExchange(let attempt):
+                    // 已扫码确认、正在换凭据：明确提示重试中，
+                    // 不进过期遮罩、不让用户重复扫码。
                     state = .scanned
-                }
-                if consecutiveErrors >= QRLoginPolling.maxConsecutiveErrors {
+                    exchangingRetry = true
+                    errorText = nil
+                    retryNotice = "换取登录凭据暂时失败，正在自动重试（第\(attempt)/\(QRPollErrorPolicy.maxExchangeErrors) 次），请勿重复扫码。"
+                case .retryPoll(let attempt):
+                    exchangingRetry = false
+                    if attempt >= 2 {
+                        retryNotice = "网络不稳，扫码状态查询暂时失败，正在自动重试（第\(attempt) 次）…"
+                    }
+                case .giveUpPoll, .giveUpExchange:
                     state = .expired
-                    errorText = CloudHTTP.chineseMessage(for: error)
-                        + " 点击二维码刷新重试。"
+                    exchangingRetry = false
+                    retryNotice = nil
+                    let message = CloudHTTP.chineseMessage(
+                        for: error, context: decision.errorContext)
+                    errorText = (message.contains("点击") || message.contains("点「"))
+                        ? message
+                        : message + " 点击二维码刷新重试。"
                     return
-                }
-                if consecutiveErrors >= 2 {
-                    errorText = CloudHTTP.chineseMessage(for: error)
                 }
             }
         }

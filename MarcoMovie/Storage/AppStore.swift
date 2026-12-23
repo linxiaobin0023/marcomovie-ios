@@ -682,11 +682,37 @@ final class AppStore: ObservableObject {
 
     // MARK: - 网盘 / 媒体库账号
 
+    /// 账号写入并返回是否更新了已有同类（true=更新，false=新增）。
+    /// 五家网盘单账号语义（安卓 + 播放弹窗 saveCloudSecretsAndSync
+    /// 一致）：重扫/手动重加同家更新首个同类，不 append 重复账号
+    /// （重复账号会让 CSP 桥/播放弹窗只认首个、新凭据形同没存）。
+    /// Emby/Jellyfin/AList 是多服务器场景，保持 append 不误伤。
+    /// 更新保留原 id/createdAt（浏览缓存键与引用不断）与用户
+    /// 自定义名（本次未填名即默认名时不覆盖旧自定义名）。
+    /// 历史已存在的同类重复不静默删除，只更新首个，其余用户自删。
+    @discardableResult
+    private func upsertCloudAccount(_ account: CloudAccount) -> Bool {
+        guard let index = CloudAccountUpsertPolicy.targetIndex(
+            existingKinds: cloudAccounts.map(\.kind), newKind: account.kind)
+        else {
+            cloudAccounts.append(account)
+            return false
+        }
+        var merged = account
+        merged.id = cloudAccounts[index].id
+        merged.createdAt = cloudAccounts[index].createdAt
+        if account.name == account.kind.displayName {
+            merged.name = cloudAccounts[index].name
+        }
+        cloudAccounts[index] = merged
+        return true
+    }
+
     func addCloudAccount(_ account: CloudAccount) {
-        cloudAccounts.append(account)
+        let updated = upsertCloudAccount(account)
         scheduleSave(immediate: true)
         syncCloudCookiesAsync()
-        AppLogger.shared.log("STORE", "添加网盘账号: \(account.kind.displayName) \(account.name)")
+        AppLogger.shared.log("STORE", "\(updated ? "更新" : "添加")网盘账号: \(account.kind.displayName) \(account.name)")
     }
 
     func updateCloudAccount(_ account: CloudAccount) {
@@ -745,11 +771,12 @@ final class AppStore: ObservableObject {
         AppLogger.shared.log("STORE", "网盘扫码凭据已保存并同步: \(kind.displayName)")
     }
 
-    /// 添加账号页扫码成功：新增账号（保留 append 语义，不覆盖已有同类），
+    /// 添加账号页扫码成功：五家网盘更新首个同类（与播放弹窗
+    /// 语义一致，不 append 重复），媒体服务器 append；
     /// 等落盘 + CSP 桥同步完成后才返回，调用方再关弹窗。
     @MainActor
     func addCloudAccountAndSync(_ account: CloudAccount) async {
-        cloudAccounts.append(account)
+        let updated = upsertCloudAccount(account)
         scheduleSave(immediate: true)
         await Task.detached(priority: .userInitiated) { [weak self] in
             self?.flushPendingSaveSync()
@@ -761,7 +788,7 @@ final class AppStore: ObservableObject {
         if let csp = EngineRegistry.shared.existingEngine(for: .cspJar) as? CspEngine {
             csp.invalidateSpiderHandles()
         }
-        AppLogger.shared.log("STORE", "添加网盘账号并同步: \(account.kind.displayName) \(account.name)")
+        AppLogger.shared.log("STORE", "\(updated ? "更新" : "添加")网盘账号并同步: \(account.kind.displayName) \(account.name)")
     }
 }
 
@@ -799,5 +826,19 @@ extension SourceConfig {
             }
         }
         return String(hash, radix: 16)
+    }
+}
+
+// MARK: - 网盘账号 upsert 决策（纯函数，单测覆盖）
+
+/// 同类多账号治理：五家网盘（阿里/百度/夸克/UC/115）单账号
+/// 语义，添加页重扫/手动重加更新首个同类；媒体服务器
+/// （Emby/Jellyfin/AList）多服务器场景永远 append。
+enum CloudAccountUpsertPolicy {
+    /// 返回应更新的已有下标；nil 表示 append 新增。
+    static func targetIndex(existingKinds: [CloudProviderKind],
+                            newKind: CloudProviderKind) -> Int? {
+        guard !newKind.isMediaServer else { return nil }
+        return existingKinds.firstIndex(of: newKind)
     }
 }

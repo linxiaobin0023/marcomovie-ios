@@ -364,6 +364,9 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
     /// 当前画面比例：handle 未初始化时 setAspect 先存下，
     /// load 初始化后应用（小窗铺满设置此前丢失）。
     private var currentAspect: PlayerAspectMode = .fit
+    /// 静音偏好：handle 未初始化时先存下，load 后应用，
+    /// 切集/切引擎重建 handle 不丢静音（2026-12-23 真机反馈）。
+    private(set) var isMuted = false
 
     init() {
         // 表面挂载/尺寸变化（小窗↔全屏移交、让层、返回重挂）驱动
@@ -496,6 +499,7 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
             guard self.ensureInitialized(layerPointer: layerPointer,
                                          preferHardwareDecode: preferHardwareDecode) else { return }
             self.applyAspect(self.currentAspect)
+            self.applyMuteOnQueue()
             if self.appliedHardwareDecode != preferHardwareDecode,
                let mpv = self.mpv, let api = self.api {
                 let option = Self.hardwareDecodeOption(enabled: preferHardwareDecode,
@@ -603,6 +607,23 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
         mpvQueue.async { [weak self] in
             _ = self?.command(["seek", String(target), "absolute+keyframes"])
         }
+    }
+
+    /// 原生静音（libmpv mute 属性）：不碰系统音量，
+    /// 切集 load 后由 applyMuteOnQueue 补应用。
+    func setMuted(_ muted: Bool) {
+        isMuted = muted
+        mpvQueue.async { [weak self] in
+            self?.applyMuteOnQueue()
+        }
+    }
+
+    /// mpvQueue 上应用静音并回读真实属性打日志（验收探针）。
+    private func applyMuteOnQueue() {
+        guard let mpv, let api else { return }
+        let rc = api.setPropertyFlag(mpv, "mute", isMuted ? 1 : 0)
+        AppLogger.shared.log(
+            "PLAYER", "mpv mute=\(isMuted) rc=\(rc)")
     }
 
     /// 设置倍速并立即生效。
@@ -1467,6 +1488,9 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
     func setRate(_ newRate: Float) {
         rate = min(max(newRate, 0.25), 3.0)
     }
+
+    private(set) var isMuted = false
+    func setMuted(_ muted: Bool) { isMuted = muted }
 
     /// 表面摘除重挂：逼 moltenvk swapchain 按当前尺寸重建。
     func reattachSurface() {

@@ -1391,8 +1391,8 @@ final class HGPluginEngine: SourceEngine {
                 posterURL: markedCover(card["cover"] as? String ?? "", pluginId: pluginId),
                 remarks: remarks,
                 typeName: ((card["tags"] as? [String]) ?? []).joined(separator: " / "),
-                description: card["description"] as? String)
-                .withScoreRemark(score)
+                description: card["description"] as? String,
+                rating: MediaItem.validRating(score))
         }
     }
 
@@ -1413,7 +1413,9 @@ final class HGPluginEngine: SourceEngine {
             posterURL: markedCover(obj["cover"] as? String ?? "", pluginId: pluginId),
             remarks: (obj["is_finished"] as? Bool) == true ? "已完结" : nil,
             typeName: ((obj["tags"] as? [String]) ?? []).joined(separator: " / "),
-            description: obj["description"] as? String)
+            description: obj["description"] as? String,
+            rating: MediaItem.validRating(
+                (obj["score"] as? NSNumber)?.doubleValue))
         let author = obj["author"] as? [String: Any] ?? [:]
         let authorId = (author["id"] as? NSNumber)?.intValue
             ?? (author["user_id"] as? NSNumber)?.intValue
@@ -1442,12 +1444,3 @@ final class HGPluginEngine: SourceEngine {
     }
 }
 
-private extension MediaItem {
-    func withScoreRemark(_ score: Double) -> MediaItem {
-        guard score > 0 else { return self }
-        var copy = self
-        let scoreText = String(format: "%.1f分", score)
-        copy.remarks = remarks.map { "\($0) · \(scoreText)" } ?? scoreText
-        return copy
-    }
-}

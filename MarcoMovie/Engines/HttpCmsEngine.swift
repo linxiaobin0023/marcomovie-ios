@@ -257,7 +257,10 @@ enum CmsParser {
             year: stringValue(dict["vod_year"]),
             area: stringValue(dict["vod_area"]),
             typeName: stringValue(dict["type_name"]),
-            description: cleanedText(stringValue(dict["vod_content"]) ?? stringValue(dict["vod_blurb"]))
+            description: cleanedText(stringValue(dict["vod_content"]) ?? stringValue(dict["vod_blurb"])),
+            rating: MediaItem.parseRating(
+                stringValue(dict["vod_score"])
+                    ?? stringValue(dict["vod_douban_score"]))
         )
     }
 

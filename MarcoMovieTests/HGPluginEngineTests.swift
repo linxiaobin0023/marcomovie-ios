@@ -139,6 +139,9 @@ final class HGPluginEngineTests: XCTestCase {
         XCTAssertEqual(items.first?.posterURL,
                        "https://img.example.com/a.jpg#hgdecrypt=com.example.synthetic")
         XCTAssertTrue(items.first?.remarks?.contains("全21集") == true)
+        // 评分进 rating 字段（剧名旁显示），不再拼进 remarks。
+        XCTAssertEqual(items.first?.rating, 9.5)
+        XCTAssertFalse(items.first?.remarks?.contains("9.5") == true)
 
         let detailJSON = """
         {"id":12,"title":"剧A","cover":"","episodes":[

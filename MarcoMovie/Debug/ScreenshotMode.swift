@@ -66,7 +66,10 @@ struct ScreenshotModeView: View {
             } else if mode == "ai" {
                 AIRecommendView()
             } else if mode == "downloads" {
-                DownloadsView()
+                // 下载已迁入「我的」为二级 push 页，直达截图需自带导航栈。
+                NavigationStack { DownloadsView() }
+            } else if mode == "short-drama" {
+                ShortDramaView()
             } else if mode == "favorites" {
                 FavoritesView()
             } else if mode == "history" {
