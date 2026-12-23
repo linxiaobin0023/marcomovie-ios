@@ -62,7 +62,10 @@ public final class OkHttpGuard {
                     } else {
                         chain.call().timeout().timeout(effectiveApiCallSeconds, TimeUnit.SECONDS);
                     }
-                    return chain.proceed(req);
+                    Response resp = chain.proceed(req);
+                    // 网盘上游捕获：供 Swift 原生多连接代理交棒（只存内存）。
+                    CloudUpstreamCapture.observe(req, resp);
+                    return resp;
                 }
             });
         } catch (Throwable ignored) {

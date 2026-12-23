@@ -140,6 +140,27 @@ final class LatestTokenGate {
 /// 死线自动顺延换线策略（纯逻辑，单测覆盖）：
 /// 当前线路双引擎均确认失败且未出首帧时，顺延尝试后续可用线路（单次点播最多自动跳 2 条），
 /// 既能无感绕开 502/407 上游死线，也能在整体断网时快速止损而不无限循环。
+/// 播放解析错误文案人话化（纯逻辑，单测覆盖）：spider 原始
+/// msg 如「[quark](save) 夸克接口异常：HTTP 404」用户看不懂，
+/// 按可判定语义翻译；无法判定的原样透传不臆造。
+enum PlayErrorText {
+    static func friendly(_ raw: String) -> String {
+        let lower = raw.lowercased()
+        if lower.contains("quark") || raw.contains("夸克") {
+            if raw.contains("404") {
+                return "夸克分享已失效或被删除（转存接口返回 404）。可换一条线路，或换源再试。"
+            }
+            if raw.contains("401") || raw.contains("403") {
+                return "夸克登录状态可能已失效（接口返回 \(raw.contains("401") ? "401" : "403")）。可重新扫码登录夸克后再试。"
+            }
+        }
+        if raw.contains("detail 返回空") || raw.contains("返回空 list") {
+            return "源站详情没有返回数据（条目可能已下架）。可换源再试。"
+        }
+        return raw
+    }
+}
+
 enum LineFailoverPolicy {
     static let maxAutoSwitches = 2
 

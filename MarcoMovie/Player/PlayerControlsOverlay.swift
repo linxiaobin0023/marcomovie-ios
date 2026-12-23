@@ -990,6 +990,7 @@ struct LivePlayerLoadingOverlay: View {
         PlayerLoadingOverlay(
             title: title,
             speedBytesPerSec: showSpeed ? timeline.downloadSpeed : 0,
+            speedLabel: showSpeed ? timeline.downloadSpeedLabel : "",
             bufferedAhead: max(timeline.bufferedTime - timeline.currentTime, 0)
         )
     }

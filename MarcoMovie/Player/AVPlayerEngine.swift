@@ -93,10 +93,27 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
             || (videoSize.width > 0 && videoSize.height > 0)
     }
 
-    /// 下载速度（字节/秒，accessLog 累计字节差分平滑）；转发到 timeline 不触发整树重绘。
+    /// 下载速度（字节/秒）；转发到 timeline 不触发整树重绘。
+    /// 口径统一：网盘会话显示代理上游流入（标注网盘加速），
+    /// 否则 accessLog 累计字节差分平滑（标注引擎缓冲）。
     private(set) var downloadSpeed: Double {
         get { timeline.downloadSpeed }
         set { timeline.updateDownloadSpeed(newValue) }
+    }
+
+    private func refreshDownloadSpeed(engineRate: Double) {
+        let proxyRate = cloudProxyActive
+            ? PlaybackProxy.cloudThroughput(sessionId: hlsProxySessionId) : nil
+        let resolved = PlaybackProxy.resolveSpeed(proxyRate: proxyRate,
+                                                  engineRate: engineRate)
+        timeline.updateDownloadSpeed(resolved.rate, label: resolved.label)
+    }
+
+    /// 是否网盘加速结果（lease 交棒或直链多连接）：预热/预缓冲
+    /// 直连上游会绕过代理单连接拉流，此类结果一律不预热。
+    static func isCloudAccelResult(_ result: PlayResult) -> Bool {
+        CloudRangeProxy.isChunkLeaseResult(result)
+            || CloudRangeProxy.isEligible(result: result)
     }
     private var lastBytesTransferred: Int64 = 0
     private var lastBytesAt: Date?
@@ -126,6 +143,8 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
     private var lastResult: PlayResult?
     private var permissionRetryCount = 0
     private var hlsProxySessionId: String?
+    /// 当前是否网盘多连接会话（前向缓冲放大到 15s 抗抖动）。
+    private var cloudProxyActive = false
 
     // MARK: - 计时 / 代际（防旧 item 回调串扰新 load）
 
@@ -199,6 +218,7 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
             } else {
                 self.currentTime = seconds
             }
+            var engineRate = 0.0
             if let event = self.player.currentItem?.accessLog()?.events.last {
                 let bytes = event.numberOfBytesTransferred
                 let now = Date()
@@ -206,7 +226,7 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
                     let dt = now.timeIntervalSince(lastAt)
                     if dt > 0.2 {
                         let instant = Double(bytes - self.lastBytesTransferred) / dt
-                        self.downloadSpeed = self.downloadSpeed == 0
+                        engineRate = self.downloadSpeed == 0
                             ? instant : self.downloadSpeed * 0.6 + instant * 0.4
                         self.lastBytesTransferred = bytes
                         self.lastBytesAt = now
@@ -216,6 +236,8 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
                     self.lastBytesAt = now
                 }
             }
+            // 网盘会话以代理流入为准（accessLog 未出事件时也能报速）。
+            self.refreshDownloadSpeed(engineRate: engineRate)
             if let itemDuration = self.player.currentItem?.duration.seconds,
                itemDuration.isFinite, itemDuration > 0,
                abs(itemDuration - self.duration) >= 0.5 {
@@ -254,7 +276,7 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
         bufferRestoreWork?.cancel()
         streamInfoTask?.cancel()
         clearQueuedNext()
-        HLSPrefetchProxy.shared.cancelSession(hlsProxySessionId)
+        PlaybackProxy.cancel(hlsProxySessionId)
         hlsProxySessionId = nil
         player.pause()
     }
@@ -304,7 +326,10 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
         assetCacheLock.withLock { _ = assetCache.removeValue(forKey: key) }
     }
     static func prewarm(result: PlayResult) {
-        guard let url = URL(string: result.url),
+        // 网盘结果不预热：assetCache 直连上游绕过，多连接代理且
+        // 可能带账号 cookie 触发 412；点播时 load() 建代理会话。
+        guard !isCloudAccelResult(result),
+              let url = URL(string: result.url),
               ["http", "https", "file"].contains(url.scheme ?? "") else { return }
         let asset = cachedAsset(for: result, url: url)
         Task.detached(priority: .utility) {
@@ -320,7 +345,8 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
     /// 在当前集末尾（剩余 ≤ 35s）将下一集排入 AVQueuePlayer 轻量预缓冲（仅前 3s），
     /// 切下一集或自动连播时直接 advanceToNextItem() 零重载接管，实现近 0ms 切集。
     func prebufferNext(result: PlayResult) {
-        guard let currentItem = player.currentItem,
+        guard !Self.isCloudAccelResult(result),
+              let currentItem = player.currentItem,
               result.url != loadedURL,
               result.url != queuedNextURL,
               let url = URL(string: result.url),
@@ -399,6 +425,9 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
               ["http", "https", "file"].contains(url.scheme ?? "") else {
             // 非法地址也要停旧 item 并取消其底层拉流，否则错误卡下旧集继续出声/占带宽。
             clearQueuedNext()
+            PlaybackProxy.cancel(hlsProxySessionId)
+            hlsProxySessionId = nil
+            cloudProxyActive = false
             player.pause()
             player.replaceCurrentItem(with: nil)
             previousItem?.cancelPendingSeeks()
@@ -423,6 +452,7 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
 
         // 零重载连播快路：目标正好是排队预缓冲好的下一集且状态健康，直接 advanceToNextItem 接管已缓冲数据。
         if !forceFreshAsset, pendingStartAt == 0,
+           !Self.isCloudAccelResult(result),
            let qItem = queuedNextItem, queuedNextURL == result.url,
            qItem.status != .failed,
            player.items().contains(where: { $0 === qItem }) {
@@ -477,10 +507,14 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
         }
 
         clearQueuedNext()
-        HLSPrefetchProxy.shared.cancelSession(hlsProxySessionId)
-        hlsProxySessionId = nil
-        let proxied = HLSPrefetchProxy.shared.preparePlaybackURL(for: result, startAt: pendingStartAt)
+        // 先 prepare（302 交棒克隆需旧会话存活）再 cancel 旧会话。
+        let previousSessionId = hlsProxySessionId
+        let proxied = PlaybackProxy.prepare(for: result, startAt: pendingStartAt)
+        if previousSessionId != proxied.sessionId {
+            PlaybackProxy.cancel(previousSessionId)
+        }
         hlsProxySessionId = proxied.sessionId
+        cloudProxyActive = proxied.isCloud
         let asset: AVURLAsset
         if let sid = proxied.sessionId, let localURL = URL(string: proxied.urlString) {
             _ = sid
@@ -522,7 +556,7 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
             "PLAYER",
             "load host=\(url.host ?? "local") format=\(result.format ?? "未知") "
                 + "headers=\(result.headers.count)个 startAt=\(Int(pendingStartAt))s "
-                + "hls=\(isHLS) 首帧缓冲=\(Int(Self.initialForwardBuffer))s"
+                + "hls=\(isHLS) proxy=\(proxied.sessionId != nil) cloud=\(proxied.isCloud) 首帧缓冲=\(Int(Self.initialForwardBuffer))s"
         )
     }
 
@@ -576,8 +610,9 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
         let stoppedItem = player.currentItem
         let stoppedResult = lastResult
         clearQueuedNext()
-        HLSPrefetchProxy.shared.cancelSession(hlsProxySessionId)
+        PlaybackProxy.cancel(hlsProxySessionId)
         hlsProxySessionId = nil
+        cloudProxyActive = false
         player.pause()
         player.removeAllItems()
         // 关键：仅 replaceCurrentItem(nil) 时若 assetCache 仍强持有 AVURLAsset，
@@ -745,7 +780,8 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
         let generation = loadGeneration
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.loadGeneration == generation else { return }
-            self.player.currentItem?.preferredForwardBufferDuration = 0
+            self.player.currentItem?.preferredForwardBufferDuration =
+                self.cloudProxyActive ? 15 : 0
         }
         bufferRestoreWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: work)
@@ -979,8 +1015,8 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
                     // 提前清除会让加载转圈消失、黑屏无状态（用户反馈）。
                     if self.hasFirstFrame && self.isBuffering { self.isBuffering = false }
                     if self.firstFrameLogged {
-                        // 缓冲已健康，提前恢复系统默认前向缓冲。
-                        item.preferredForwardBufferDuration = 0
+                        // 缓冲已健康，提前恢复前向缓冲（网盘线 15s 抗抖动）。
+                        item.preferredForwardBufferDuration = self.cloudProxyActive ? 15 : 0
                     }
                 }
             },

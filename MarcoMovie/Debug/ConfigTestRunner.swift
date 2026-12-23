@@ -59,7 +59,7 @@ enum ConfigTestRunner {
         if let fi = args.firstIndex(of: "-MMConfigTestSite"), fi + 1 < args.count {
             siteFilter = args[fi + 1]
         }
-        AppLogger.shared.log("CONFIGTEST", "自测模式启动 url=\(url) site=\(siteFilter ?? "-")")
+        AppLogger.shared.log("CONFIGTEST", "自测模式启动 host=\(URL(string: url)?.host ?? "local") site=\(siteFilter ?? "-")")
         Task.detached(priority: .userInitiated) {
             await run(urlString: url, siteFilter: siteFilter)
         }
@@ -101,7 +101,7 @@ enum ConfigTestRunner {
             report.importError = error.localizedDescription
             report.done = true
             write(report)
-            AppLogger.shared.log("CONFIGTEST", "导入失败 url=\(urlString) 错误=\(error.localizedDescription)")
+            AppLogger.shared.log("CONFIGTEST", "导入失败 host=\(URL(string: urlString)?.host ?? "local") 错误=\(error.localizedDescription)")
             return
         }
         PlayParseResolver.setEphemeralParses(parsed.parses, for: subId)

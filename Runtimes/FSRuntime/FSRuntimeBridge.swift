@@ -475,6 +475,47 @@ public func mm_fs_create_and_load(
     _ callback: MMFSEventCallback?,
     _ userdata: UnsafeMutableRawPointer?
 ) -> Int64 {
+    mm_fs_create_and_load_impl(
+        urlPtr, headersJsonPtr, startAtSeconds, hardwareDecode,
+        shouldAutoplay, playbackRate, aspectMode, containerViewPtr,
+        callback, userdata, flags: 0)
+}
+
+/// v2：flags bit0 = 网盘多连接代理大缓冲档。宿主旧框架无此符号时
+/// 回退 v1；新框架对普通线 flags=0 行为与 v1 完全一致。
+@_cdecl("mm_fs_create_and_load_v2")
+public func mm_fs_create_and_load_v2(
+    _ urlPtr: UnsafePointer<CChar>?,
+    _ headersJsonPtr: UnsafePointer<CChar>?,
+    _ startAtSeconds: Double,
+    _ hardwareDecode: Int32,
+    _ shouldAutoplay: Int32,
+    _ playbackRate: Float,
+    _ aspectMode: Int32,
+    _ containerViewPtr: UnsafeMutableRawPointer?,
+    _ callback: MMFSEventCallback?,
+    _ userdata: UnsafeMutableRawPointer?,
+    _ flags: Int32
+) -> Int64 {
+    mm_fs_create_and_load_impl(
+        urlPtr, headersJsonPtr, startAtSeconds, hardwareDecode,
+        shouldAutoplay, playbackRate, aspectMode, containerViewPtr,
+        callback, userdata, flags: flags)
+}
+
+private func mm_fs_create_and_load_impl(
+    _ urlPtr: UnsafePointer<CChar>?,
+    _ headersJsonPtr: UnsafePointer<CChar>?,
+    _ startAtSeconds: Double,
+    _ hardwareDecode: Int32,
+    _ shouldAutoplay: Int32,
+    _ playbackRate: Float,
+    _ aspectMode: Int32,
+    _ containerViewPtr: UnsafeMutableRawPointer?,
+    _ callback: MMFSEventCallback?,
+    _ userdata: UnsafeMutableRawPointer?,
+    flags: Int32
+) -> Int64 {
     guard let urlPtr else { return 0 }
     let urlString = String(cString: urlPtr)
     guard !urlString.isEmpty else { return 0 }
@@ -510,6 +551,21 @@ public func mm_fs_create_and_load(
         options.setPlayerOptionIntValue(0, forKey: "enable-accurate-seek")
         options.setPlayerOptionIntValue(1, forKey: "packet-buffering")
         options.setPlayerOptionIntValue(100, forKey: "first-high-water-mark-ms")
+        if flags & 1 != 0 {
+            // 网盘多连接大缓冲档：默认 packet 队列上限（ijk 系
+            // max-buffer-size 默认约 15MB）对 50GB REMUX 约
+            // 9.8MB/s 码率仅 ~1.5s，demux 读速被解码消费 pace
+            // 限住、代理流入再快也攒不下，抖动即缓冲。放大到
+            // 192MiB（约 20s 码率）+ 高水位 5s/15s，与 mpv
+            // demuxer 256MiB 档对齐量级；first 水位保持 100ms
+            // 不拖首帧。参数待线B模拟器实测校准（内存/首帧）。
+            options.setPlayerOptionIntValue(192 * 1024 * 1024,
+                                            forKey: "max-buffer-size")
+            options.setPlayerOptionIntValue(5000,
+                                            forKey: "next-high-water-mark-ms")
+            options.setPlayerOptionIntValue(15000,
+                                            forKey: "last-high-water-mark-ms")
+        }
         options.setPlayerOptionIntValue(shouldAutoplay != 0 ? 1 : 0, forKey: "start-on-prepared")
         if startAtSeconds > 1 {
             options.setPlayerOptionIntValue(Int64(startAtSeconds * 1000.0), forKey: "seek-at-start")
@@ -522,8 +578,16 @@ public func mm_fs_create_and_load(
         options.setFormatOptionValue("ALL", forKey: "allowed_extensions")
         options.setFormatOptionValue("ALL", forKey: "allowed_segment_extensions")
         options.setFormatOptionIntValue(0, forKey: "extension_picky")
-        options.setFormatOptionIntValue(131072, forKey: "probesize")
-        options.setFormatOptionIntValue(500_000, forKey: "analyzeduration")
+        if flags & 1 != 0 {
+            // 网盘大文件（mkv 多轨/REMUX）：128KB/0.5s 探测易漏轨
+            // 并触发头尾反复 seek 探针；代理已并行预取，放大探测
+            // 窗口成本低。待线B实测首帧影响后校准。
+            options.setFormatOptionIntValue(5 * 1024 * 1024, forKey: "probesize")
+            options.setFormatOptionIntValue(2_000_000, forKey: "analyzeduration")
+        } else {
+            options.setFormatOptionIntValue(131072, forKey: "probesize")
+            options.setFormatOptionIntValue(500_000, forKey: "analyzeduration")
+        }
         options.setFormatOptionIntValue(1, forKey: "reconnect")
         options.setFormatOptionIntValue(1, forKey: "reconnect_on_network_error")
         options.setFormatOptionIntValue(1, forKey: "reconnect_delay_max")

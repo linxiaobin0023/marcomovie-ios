@@ -158,13 +158,26 @@ enum QuarkPan {
             jsonBody: ["fids": [item.id]])
         guard let json = resp.json, json.int("code") == 0,
               let url = json.array("data").first?.str("download_url") else {
+            // 23018：自有账号大文件（≥~0.24GB）下载接口大小限制。
+            // spider 路径靠转存临时目录绕开；自有账号转存路径未接线，
+            // 明示残留不半成品（见 docs/subsystems/网盘扫码.md）。
+            if resp.json?.int("code") == 23018 {
+                throw CloudError.message("夸克大文件直链受限（23018），暂请通过源站夸克线播放")
+            }
             throw CloudError.message(resp.json?.str("message") ?? "获取直链失败")
         }
-        return PlayResult(url: url, headers: [
-            "Cookie": cookie,
+        // 直链只认下载接口下发的 __puus：带账号 cookie 请求 412，
+        // 不带头或只带 __puus 才 206（2026-12-23 实测）。
+        var playHeaders: [String: String] = [
             "Referer": "https://pan.quark.cn/",
             "User-Agent": CloudHTTP.desktopUA,
-        ])
+        ]
+        if let puus = resp.setCookies.compactMap({
+            CloudRangeProxy.extractPuus(fromSetCookie: $0)
+        }).first ?? CloudRangeProxy.extractPuus(fromCookieHeader: cookie) {
+            playHeaders["Cookie"] = puus
+        }
+        return PlayResult(url: url, headers: playHeaders)
     }
 }
 

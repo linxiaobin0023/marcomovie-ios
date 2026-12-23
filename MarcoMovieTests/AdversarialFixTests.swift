@@ -193,7 +193,7 @@ final class AdversarialFixTests: XCTestCase {
         EngineFailureMemory.reloadFromDiskForTests()
         XCTAssertTrue(EngineFailureMemory.isKnownFailed(kind: .avPlayer, result: hevcLine))
         XCTAssertFalse(EngineFailureMemory.isKnownFailed(kind: .avPlayer, result: transientLine))
-        XCTAssertEqual(PlayerEngineSelection.preferredKind(for: hevcLine, preferMPV: false), .mpv)
+        XCTAssertEqual(PlayerEngineSelection.preferredKind(for: hevcLine, preferMPV: false, preferFS: false), .mpv)
 
         // 手动切回成功后彻底清除持久化失败记录。
         EngineFailureMemory.recordSuccess(kind: .avPlayer, result: hevcLine)
@@ -275,6 +275,28 @@ final class AdversarialFixTests: XCTestCase {
             LineFailoverPolicy.matchingEpisode(in: lineNumeric, episodeTitle: "番外", episodeIndex: 99)?.id,
             "n1"
         )
+    }
+
+    func testPlayErrorTextFriendly() {
+        // 夸克 save 404 = 分享失效/被删，不是登录问题。
+        XCTAssertTrue(PlayErrorText.friendly(
+            "结果为空：[quark](save) 夸克接口异常：HTTP 404").contains("分享已失效"))
+        XCTAssertTrue(PlayErrorText.friendly(
+            "[quark](save) 夸克接口异常：HTTP 401").contains("重新扫码"))
+        XCTAssertTrue(PlayErrorText.friendly(
+            "结果为空：CSP detail 返回空 list").contains("已下架"))
+        // 无法判定原样透传。
+        XCTAssertEqual(PlayErrorText.friendly("网络超时"), "网络超时")
+        // 网盘线集名带后缀时按序号匹配（夸克 E01 vs 百度 S01E01）。
+        let baidu = PlayLine(id: "b", name: "百度原画", episodes: [
+            PlayEpisode(id: "b1", title: "[3.8GB]S01E01.mp3", urlHint: "u"),
+        ])
+        XCTAssertEqual(LineFailoverPolicy.nextCandidate(
+            lines: [PlayLine(id: "q", name: "夸克原画", episodes: [
+                PlayEpisode(id: "q1", title: "[3.8GB]E01.mp3", urlHint: "u")]), baidu],
+            currentLineIndex: 0, episodeTitle: "[3.8GB]E01.mp3",
+            episodeIndex: 0, triedLineNames: ["夸克原画"], switchesSoFar: 0)?.episode.id,
+            "b1")
     }
 
     // MARK: - 过期临时目录后台清理

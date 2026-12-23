@@ -31,6 +31,8 @@ struct ScreenshotModeView: View {
                 ProfileView()
             } else if mode == "source" {
                 NavigationStack { SourceListView() }
+            } else if mode == "quark-probe" {
+                QuarkProbeView()
             } else if mode == "cloud" {
                 NavigationStack { CloudHomeView() }
             } else if mode == "cloud-add" {
@@ -158,6 +160,19 @@ struct ScreenshotModeView: View {
     }
 
     private func load() async {
+        // -MMDetailHistory <片名子串>：从观看历史直达详情（源站
+        // 搜索空返回时复现指定对象；走与历史列表相同的 item+源）。
+        if let keyword = AcceptanceMode.arg("-MMDetailHistory") {
+            guard let record = store.history.first(where: {
+                $0.item.title.contains(keyword)
+            }), let src = store.sources.first(where: { $0.id == record.sourceId })
+            else { error = "历史无此片"; return }
+            source = src
+            item = record.item
+            AcceptanceMode.report("detailFromHistory",
+                                  ["item": record.item.title, "source": src.name])
+            return
+        }
         guard let src = store.currentSource else { error = "无当前源"; return }
         source = src
         do {
@@ -166,7 +181,21 @@ struct ScreenshotModeView: View {
             // 验收选片：-MMDetailCategory <分类名子串> 取该分类首条
             // （如短剧验竖版）；-MMDetailIndex <n> 取首页第 n 条。
             var picked: MediaItem? = nil
-            if let catName = AcceptanceMode.arg("-MMDetailCategory"),
+            if let keyword = AcceptanceMode.arg("-MMDetailSearch") {
+                // 按片名搜索直达详情（复现指定对象用）。源站搜索
+                // 偶发空返回（home 分类同时为空），重试几次再判无结果。
+                for attempt in 1...4 {
+                    let results = try await engine.search(config: src, keyword: keyword, page: 1)
+                    picked = results.first(where: { $0.title.contains(keyword) }) ?? results.first
+                    if picked != nil { break }
+                    AcceptanceMode.report("detailSearchRetry",
+                                          ["attempt": "\(attempt)", "keyword": keyword])
+                    if attempt < 4 {
+                        try? await Task.sleep(nanoseconds: 3_000_000_000)
+                    }
+                }
+                if picked == nil { error = "搜索无结果"; return }
+            } else if let catName = AcceptanceMode.arg("-MMDetailCategory"),
                let cat = home.categories.first(where: { $0.name.contains(catName) }) {
                 let catItems = try await engine.category(config: src, categoryId: cat.id, page: 1)
                 let idx = AcceptanceMode.arg("-MMDetailIndex").flatMap(Int.init) ?? 0
@@ -188,6 +217,40 @@ struct ScreenshotModeView: View {
             }
         } catch {
             self.error = "加载失败：\(error.localizedDescription)"
+        }
+    }
+}
+
+/// 只读探针：用已存夸克账号列根目录，验证账号态是否失效。
+/// 只报条数/错误，不输出文件名与凭据。
+struct QuarkProbeView: View {
+    @EnvironmentObject private var store: AppStore
+    @State private var text = "探测中…"
+
+    var body: some View {
+        VStack(spacing: 12) {
+            Text("夸克账号探针").font(.headline)
+            Text(text).font(.footnote).multilineTextAlignment(.center)
+        }
+        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .mmPageBackground()
+        .task { await probe() }
+    }
+
+    private func probe() async {
+        guard let account = store.cloudAccounts.first(where: { $0.kind == .quark }) else {
+            text = "无夸克账号"
+            AppLogger.shared.log("ACCEPT", "quark-probe no-account")
+            return
+        }
+        do {
+            let items = try await QuarkPan.browse(account: account, parentId: nil)
+            text = "账号正常：根目录 \(items.count) 项"
+            AppLogger.shared.log("ACCEPT", "quark-probe ok count=\(items.count)")
+        } catch {
+            text = "账号异常：\(error.localizedDescription)"
+            AppLogger.shared.log("ACCEPT", "quark-probe fail \(error.localizedDescription)")
         }
     }
 }

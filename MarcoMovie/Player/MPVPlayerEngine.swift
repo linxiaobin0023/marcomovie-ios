@@ -246,6 +246,20 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
         get { timeline.bufferedTime }
         set { timeline.updateBufferedTime(newValue) }
     }
+    /// 下载速度（字节/秒）：网盘会话为代理上游流入（标注网盘
+    /// 加速），旧实现 mpv 从不报速、浮层无速率可比。
+    private(set) var downloadSpeed: Double {
+        get { timeline.downloadSpeed }
+        set { timeline.updateDownloadSpeed(newValue) }
+    }
+
+    private func refreshDownloadSpeed() {
+        let proxyRate = cloudProxyActive
+            ? PlaybackProxy.cloudThroughput(sessionId: hlsProxySessionId) : nil
+        let resolved = PlaybackProxy.resolveSpeed(proxyRate: proxyRate,
+                                                  engineRate: 0)
+        timeline.updateDownloadSpeed(resolved.rate, label: resolved.label)
+    }
     @Published private(set) var tracks: [PlayerTrack] = []
     /// 影片分辨率（dwidth/dheight）；未知为 .zero。全屏方向按宽高比决定。
     @Published private(set) var videoSize: CGSize = .zero
@@ -345,6 +359,8 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
     /// mpvQueue 记录最近一次写入 libmpv 的硬解偏好，便于在设置变更后下次 load 立即同步。
     private var appliedHardwareDecode: Bool?
     private var hlsProxySessionId: String?
+    /// 当前是否网盘多连接会话（demuxer 缓冲放大吃满多连接吞吐）。
+    private var cloudProxyActive = false
     /// 当前画面比例：handle 未初始化时 setAspect 先存下，
     /// load 初始化后应用（小窗铺满设置此前丢失）。
     private var currentAspect: PlayerAspectMode = .fit
@@ -373,7 +389,7 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
         // 立刻断开弱引用盒子防止回调访问已释放 self，再在后台队列异步销毁 mpv，
         // 绝不在主线程 mpvQueue.sync 阻塞 UI 200~800ms。
         wakeupBox?.detach()
-        HLSPrefetchProxy.shared.cancelSession(hlsProxySessionId)
+        PlaybackProxy.cancel(hlsProxySessionId)
         hlsProxySessionId = nil
         let handle = mpv
         let runtime = api
@@ -410,6 +426,7 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
         playbackRestarted = false
         hasPlaybackRestarted = false
         bufferedTime = 0
+        downloadSpeed = 0
         tracks = []
         let clampedStart = max(startAt, 0)
         currentTime = clampedStart
@@ -448,7 +465,7 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
             let previousProxySessionId = hlsProxySessionId
             hlsProxySessionId = nil
             mpvQueue.async { [weak self] in
-                defer { HLSPrefetchProxy.shared.cancelSession(previousProxySessionId) }
+                defer { PlaybackProxy.cancel(previousProxySessionId) }
                 guard let self else { return }
                 self.eventGeneration = generation
                 _ = self.command(["stop"])
@@ -458,12 +475,17 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
         loadedURL = result.url
         isBuffering = true
         state = .loading
-        HLSPrefetchProxy.shared.cancelSession(hlsProxySessionId)
-        let proxied = HLSPrefetchProxy.shared.preparePlaybackURL(for: result, startAt: clampedStart)
+        let previousSessionId = hlsProxySessionId
+        let proxied = PlaybackProxy.prepare(for: result, startAt: clampedStart)
+        if previousSessionId != proxied.sessionId {
+            PlaybackProxy.cancel(previousSessionId)
+        }
         hlsProxySessionId = proxied.sessionId
+        cloudProxyActive = proxied.isCloud
+        let cloudActive = proxied.isCloud
         let effectiveURL = proxied.urlString
         let effectiveHeaders = proxied.sessionId != nil ? [:] : result.headers
-        AppLogger.shared.log("PLAYER", "mpv load host=\(url.host ?? "local") format=\(result.format ?? "未知") headers=\(result.headers.count)个 startAt=\(Int(clampedStart))s hlsProxy=\(proxied.sessionId != nil)")
+        AppLogger.shared.log("PLAYER", "mpv load host=\(url.host ?? "local") format=\(result.format ?? "未知") headers=\(result.headers.count)个 startAt=\(Int(clampedStart))s proxy=\(proxied.sessionId != nil) cloud=\(proxied.isCloud)")
         let layerPointer = Int64(Int(bitPattern: Unmanaged.passUnretained(metalView.metalLayer).toOpaque()))
         let preferHardwareDecode = AppStore.shared.settings.mpvHardwareDecode
         // 捕获 load 时刻的播放意图：调用方随后 play()/pause() 的
@@ -485,7 +507,14 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
             self.lastDispatchedCache = -1
             self.applyHeaders(effectiveHeaders)
             if let mpv = self.mpv, let api = self.api {
-                _ = api.setPropertyString(mpv, "demuxer-readahead-secs", "5")
+                // 网盘多连接：缓冲上限 256MiB + 预读 45s（字节封顶防内存爆），
+                // 首帧前预读 10s 避免起播带宽竞争；普通线保持原参数。
+                _ = api.setPropertyString(mpv, "demuxer-max-bytes",
+                                          cloudActive ? "256MiB" : "64MiB")
+                _ = api.setPropertyString(mpv, "demuxer-max-back-bytes",
+                                          cloudActive ? "32MiB" : "16MiB")
+                _ = api.setPropertyString(mpv, "demuxer-readahead-secs",
+                                          cloudActive ? "10" : "5")
                 let startSpec = clampedStart > 0 ? String(format: "+%.2f", clampedStart) : "none"
                 _ = api.setPropertyString(mpv, "start", startSpec)
                 // 显式 pause=!wantsToPlay，不继承上一文件的 pause 残留。
@@ -532,6 +561,8 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
         currentTime = 0
         duration = 0
         bufferedTime = 0
+        downloadSpeed = 0
+        cloudProxyActive = false
         videoSize = .zero
         streamInfo = VideoStreamInfo()
         metalView.videoSize = .zero
@@ -546,7 +577,7 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
         let previousProxySessionId = hlsProxySessionId
         hlsProxySessionId = nil
         mpvQueue.async { [weak self] in
-            defer { HLSPrefetchProxy.shared.cancelSession(previousProxySessionId) }
+            defer { PlaybackProxy.cancel(previousProxySessionId) }
             guard let self else { return }
             self.eventGeneration = generation
             guard self.mpv != nil else { return }
@@ -885,6 +916,7 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
                     }
                     self.lastPublishedTime = time
                     self.currentTime = max(time, 0)
+                    self.refreshDownloadSpeed()
                 }
             case 3: // duration
                 guard formatKind == 2 else { return }
@@ -920,6 +952,7 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.loadGeneration == generation else { return }
                     self.bufferedTime = max(value, 0)
+                    self.refreshDownloadSpeed()
                 }
             case 7, 8: // dwidth / dheight
                 guard formatKind == 3 else { return }
@@ -996,7 +1029,8 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
                     // 首帧已出，把预读缓冲从 5s 恢复到 20s 增强抗抖动，同时记录实际生效的 hwdec-current。
                     self.mpvQueue.async { [weak self] in
                         guard let self, let mpv = self.mpv, let api = self.api else { return }
-                        _ = api.setPropertyString(mpv, "demuxer-readahead-secs", "20")
+                        _ = api.setPropertyString(mpv, "demuxer-readahead-secs",
+                                                  self.cloudProxyActive ? "45" : "20")
                         let hwdecRaw = self.readPropertyStringOnQueue(mpv: mpv, api: api, name: "hwdec-current") ?? "no"
                         let fpsRaw = self.readPropertyStringOnQueue(mpv: mpv, api: api, name: "container-fps") ?? "?"
                         let label = Self.decodeModeLabel(hwdecCurrent: hwdecRaw)
@@ -1376,6 +1410,7 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
         get { timeline.bufferedTime }
         set { timeline.updateBufferedTime(newValue) }
     }
+    var downloadSpeed: Double { timeline.downloadSpeed }
     @Published private(set) var tracks: [PlayerTrack] = []
     @Published private(set) var videoSize: CGSize = .zero
     @Published private(set) var streamInfo = VideoStreamInfo()

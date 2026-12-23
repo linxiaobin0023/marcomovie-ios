@@ -333,6 +333,14 @@ final class NativeJvmRuntime: JvmRuntime {
         _ = try? rawCallHost("syncCloudCookies", payloadJSON, "")
     }
 
+    /// 网盘上游捕获槽（Java 守卫记录的 CDN 直链+请求头+__puus）。
+    /// action=clear 清上游保留 __puus；action=read 返回 JSON 文本。
+    /// JVM 未点火返回 nil。直链/cookie 只在内存交棒，绝不落日志。
+    func cloudCapture(action: String) -> String? {
+        guard isStarted else { return nil }
+        return try? rawCallHost("cloudCapture", action, "")
+    }
+
     // MARK: - payload 构造（纯函数，单测覆盖契约形状）
 
     static func convertDexPayload(output: String, dexEntries: [String]) -> String {

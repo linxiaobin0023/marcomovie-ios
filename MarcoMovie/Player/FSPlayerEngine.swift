@@ -33,6 +33,20 @@ final class FSRuntimeAPI {
         EventCallback?,
         UnsafeMutableRawPointer?
     ) -> Int64
+    /// v2 增加 flags（bit0=网盘多连接大缓冲档）；旧框架无此符号时回退 v1。
+    typealias CreateAndLoadV2Fn = @convention(c) (
+        UnsafePointer<CChar>?,
+        UnsafePointer<CChar>?,
+        Double,
+        Int32,
+        Int32,
+        Float,
+        Int32,
+        UnsafeMutableRawPointer?,
+        EventCallback?,
+        UnsafeMutableRawPointer?,
+        Int32
+    ) -> Int64
     typealias AttachViewFn = @convention(c) (Int64, UnsafeMutableRawPointer?) -> Void
     typealias VoidHandleFn = @convention(c) (Int64) -> Void
     typealias SeekFn = @convention(c) (Int64, Double) -> Void
@@ -47,6 +61,7 @@ final class FSRuntimeAPI {
     let version: VersionFn
     let freeBuffer: FreeBufferFn
     let createAndLoad: CreateAndLoadFn
+    let createAndLoadV2: CreateAndLoadV2Fn?
     let attachView: AttachViewFn
     let play: VoidHandleFn
     let pause: VoidHandleFn
@@ -168,10 +183,12 @@ final class FSRuntimeAPI {
             return nil
         }
 
+        let createAndLoadV2: CreateAndLoadV2Fn? = sym("mm_fs_create_and_load_v2")
         let api = FSRuntimeAPI(
             version: version,
             freeBuffer: freeBuffer,
             createAndLoad: createAndLoad,
+            createAndLoadV2: createAndLoadV2,
             attachView: attachView,
             play: play,
             pause: pause,
@@ -209,6 +226,7 @@ final class FSRuntimeAPI {
         version: @escaping VersionFn,
         freeBuffer: @escaping FreeBufferFn,
         createAndLoad: @escaping CreateAndLoadFn,
+        createAndLoadV2: CreateAndLoadV2Fn?,
         attachView: @escaping AttachViewFn,
         play: @escaping VoidHandleFn,
         pause: @escaping VoidHandleFn,
@@ -229,6 +247,7 @@ final class FSRuntimeAPI {
         self.version = version
         self.freeBuffer = freeBuffer
         self.createAndLoad = createAndLoad
+        self.createAndLoadV2 = createAndLoadV2
         self.attachView = attachView
         self.play = play
         self.pause = pause
@@ -360,6 +379,7 @@ final class FSPlayerEngine: ObservableObject, PlayerEngine {
     private var seekHoldTarget: Double?
     private var seekHoldDeadline: Date?
     private var hlsProxySessionId: String?
+    private var cloudProxyActive = false
 
     var secondsSinceLoad: TimeInterval {
         loadStartedAt.map { Date().timeIntervalSince($0) } ?? 0
@@ -395,7 +415,7 @@ final class FSPlayerEngine: ObservableObject, PlayerEngine {
     }
 
     deinit {
-        HLSPrefetchProxy.shared.cancelSession(hlsProxySessionId)
+        PlaybackProxy.cancel(hlsProxySessionId)
         hlsProxySessionId = nil
         if let api, handleId != 0 {
             api.destroy(handleId)
@@ -433,6 +453,9 @@ final class FSPlayerEngine: ObservableObject, PlayerEngine {
         state = .loading
 
         guard let runtime = FSRuntimeAPI.load() else {
+            PlaybackProxy.cancel(hlsProxySessionId)
+            hlsProxySessionId = nil
+            cloudProxyActive = false
             let msg = FSRuntimeAPI.loadError ?? "FSPlayer 运行时未加载"
             errorMessage = msg
             isBuffering = false
@@ -446,9 +469,13 @@ final class FSPlayerEngine: ObservableObject, PlayerEngine {
         let userdata = Unmanaged.passUnretained(box).toOpaque()
         let containerPtr = Unmanaged.passUnretained(containerView).toOpaque()
         let hwEnabled: Int32 = AppStore.shared.settings.mpvHardwareDecode ? 1 : 0
-        HLSPrefetchProxy.shared.cancelSession(hlsProxySessionId)
-        let proxied = HLSPrefetchProxy.shared.preparePlaybackURL(for: result, startAt: startAt)
+        let previousSessionId = hlsProxySessionId
+        let proxied = PlaybackProxy.prepare(for: result, startAt: startAt)
+        if previousSessionId != proxied.sessionId {
+            PlaybackProxy.cancel(previousSessionId)
+        }
         hlsProxySessionId = proxied.sessionId
+        cloudProxyActive = proxied.isCloud
         let effectiveURL = proxied.urlString
         let effectiveHeaders = proxied.sessionId != nil ? [:] : result.headers
         let headersJson: String? = {
@@ -458,38 +485,36 @@ final class FSPlayerEngine: ObservableObject, PlayerEngine {
             return text
         }()
 
+        // 网盘多连接会话走 v2 大缓冲档（packet 队列放大吃满流入）；
+        // 旧框架无 v2 符号时回退 v1 默认档，行为不回退。
+        let cloudFlag: Int32 = cloudProxyActive ? 1 : 0
+        // 闭包捕获前取本地值（withCString 闭包内引用 self 属性
+        // 需显式 self，且此处本就应以 load 时刻状态为准）。
+        let autoplayFlag: Int32 = wantsToPlay ? 1 : 0
+        let loadRate = rate
+        let loadAspect = aspectCode(currentAspect)
         let newId: Int64 = effectiveURL.withCString { urlC in
-            if let headersJson {
-                return headersJson.withCString { hdrC in
-                    runtime.createAndLoad(
-                        urlC,
-                        hdrC,
-                        max(startAt, 0),
-                        hwEnabled,
-                        wantsToPlay ? 1 : 0,
-                        rate,
-                        aspectCode(currentAspect),
-                        containerPtr,
-                        fsEventTrampoline,
-                        userdata
-                    )
+            let create: (UnsafePointer<CChar>?) -> Int64 = { hdrC in
+                if let createV2 = runtime.createAndLoadV2 {
+                    return createV2(
+                        urlC, hdrC, max(startAt, 0), hwEnabled,
+                        autoplayFlag, loadRate, loadAspect,
+                        containerPtr, fsEventTrampoline, userdata, cloudFlag)
                 }
-            } else {
                 return runtime.createAndLoad(
-                    urlC,
-                    nil,
-                    max(startAt, 0),
-                    hwEnabled,
-                    wantsToPlay ? 1 : 0,
-                    rate,
-                    aspectCode(currentAspect),
-                    containerPtr,
-                    fsEventTrampoline,
-                    userdata
-                )
+                    urlC, hdrC, max(startAt, 0), hwEnabled,
+                    autoplayFlag, loadRate, loadAspect,
+                    containerPtr, fsEventTrampoline, userdata)
             }
+            if let headersJson {
+                return headersJson.withCString { create($0) }
+            }
+            return create(nil)
         }
         guard newId != 0 else {
+            PlaybackProxy.cancel(hlsProxySessionId)
+            hlsProxySessionId = nil
+            cloudProxyActive = false
             let msg = "FSPlayer 初始化失败"
             errorMessage = msg
             isBuffering = false
@@ -497,7 +522,7 @@ final class FSPlayerEngine: ObservableObject, PlayerEngine {
             return
         }
         handleId = newId
-        AppLogger.shared.log("PLAYER", "FSPlayer load startAt=\(Int(startAt))s hw=\(hwEnabled) hlsProxy=\(proxied.sessionId != nil) url=\(result.url)")
+        AppLogger.shared.log("PLAYER", "FSPlayer load startAt=\(Int(startAt))s hw=\(hwEnabled) proxy=\(proxied.sessionId != nil) cloud=\(proxied.isCloud) host=\(URL(string: result.url)?.host ?? "local")")
     }
 
     func play() {
@@ -518,8 +543,9 @@ final class FSPlayerEngine: ObservableObject, PlayerEngine {
 
     func stop() {
         wantsToPlay = false
-        HLSPrefetchProxy.shared.cancelSession(hlsProxySessionId)
+        PlaybackProxy.cancel(hlsProxySessionId)
         hlsProxySessionId = nil
+        cloudProxyActive = false
         teardownCurrentHandle()
         loadedURL = nil
         loadStartedAt = nil
@@ -731,7 +757,14 @@ final class FSPlayerEngine: ObservableObject, PlayerEngine {
                 currentTime = d1
             }
             if d2 > 0 { bufferedTime = d2 }
-            downloadSpeed = Double(max(intVal, 0))
+            // 口径统一：网盘会话显示代理上游流入（网盘加速），
+            // FS currentDownloadSpeed 是 demux 读速，受解码消费
+            // pace 限住，旧浮层 1.7MB/s 即此口径而非流入。
+            let proxyRate = cloudProxyActive
+                ? PlaybackProxy.cloudThroughput(sessionId: hlsProxySessionId) : nil
+            let resolved = PlaybackProxy.resolveSpeed(
+                proxyRate: proxyRate, engineRate: Double(max(intVal, 0)))
+            timeline.updateDownloadSpeed(resolved.rate, label: resolved.label)
         case 6: // NATURAL_SIZE
             if d1 > 0 && d2 > 0 {
                 videoSize = CGSize(width: d1, height: d2)

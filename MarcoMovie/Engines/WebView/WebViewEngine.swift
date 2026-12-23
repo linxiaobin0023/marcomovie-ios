@@ -137,7 +137,7 @@ final class WebViewEngine: SourceEngine {
                 if !items.isEmpty { return items }
             } catch {
                 lastError = error
-                AppLogger.shared.log("WEBVIEW", "search 候选失败 url=\(url.absoluteString.prefix(100)) err=\(error.localizedDescription)")
+                AppLogger.shared.log("WEBVIEW", "search 候选失败 host=\(url.host ?? "local") err=\(error.localizedDescription)")
             }
         }
         if let lastError, candidates.count == 1 { throw lastError }

@@ -60,6 +60,8 @@ final class PlaybackTimeline: ObservableObject {
     @Published private(set) var duration: Double = 0
     @Published private(set) var bufferedTime: Double = 0
     @Published private(set) var downloadSpeed: Double = 0
+    /// 速率口径标注：「网盘加速」=代理上游流入，「引擎缓冲」=引擎读速。
+    @Published private(set) var downloadSpeedLabel: String = ""
 
     /// 最近一次时间推进锚点（系统单调时钟），供 60–120fps 弹幕 Canvas 平滑插值。
     private(set) var anchorUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
@@ -92,8 +94,11 @@ final class PlaybackTimeline: ObservableObject {
         }
     }
 
-    func updateDownloadSpeed(_ value: Double) {
+    func updateDownloadSpeed(_ value: Double, label: String = "") {
         let clamped = value.isFinite ? max(value, 0) : 0
+        if downloadSpeedLabel != label {
+            downloadSpeedLabel = label
+        }
         if clamped == 0 && downloadSpeed == 0 { return }
         if abs(clamped - downloadSpeed) >= 4096 || (clamped == 0 && downloadSpeed != 0) {
             downloadSpeed = clamped

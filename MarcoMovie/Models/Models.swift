@@ -439,6 +439,10 @@ struct AppSettings: Codable, Equatable {
     var firstFrameRaceOnCellular: Bool = false
     /// HLS (M3U8) 本地 3–4 路并发分片预拉（默认开启；关闭即无损回退直连，AirPlay 投屏异常时可关）。
     var hlsPrefetchEnabled: Bool = true
+    /// 网盘多连接加速（默认开，用户明确要求）：夸克/UC 等大文件多连接
+    /// Range 并行拉取突破单连接限速；关闭即 0 介入走旧路径。
+    /// 蜂窝/低数据模式自动降档连接数，不全速耗流量。
+    var cloudAccelEnabled: Bool = true
     /// WebDAV 同步（坚果云等）：地址/账号/应用密码，空 = 未配置。
     var webdavURL: String = ""
     var webdavUsername: String = ""
@@ -525,6 +529,7 @@ struct AppSettings: Codable, Equatable {
             && lhs.firstFrameRaceEnabled == rhs.firstFrameRaceEnabled
             && lhs.firstFrameRaceOnCellular == rhs.firstFrameRaceOnCellular
             && lhs.hlsPrefetchEnabled == rhs.hlsPrefetchEnabled
+            && lhs.cloudAccelEnabled == rhs.cloudAccelEnabled
             && lhs.webdavURL == rhs.webdavURL
             && lhs.webdavUsername == rhs.webdavUsername
             && lhs.hasCompletedOnboarding == rhs.hasCompletedOnboarding
@@ -543,7 +548,7 @@ struct AppSettings: Codable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case keepAliveEnabled, updateFeedURL, preferMPVPlayer, preferFSPlayer, mpvHardwareDecode, firstFrameRaceEnabled, firstFrameRaceOnCellular, webdavURL, webdavUsername, webdavPassword, tmdbAPIKey, hasCompletedOnboarding, dandanplayAppId, dandanplayAppSecret, assrtToken, openSubtitlesApiKey, openSubtitlesUsername, openSubtitlesPassword, aiBaseURL, aiAPIKey, aiModel, appearanceMode, hlsPrefetchEnabled
+        case keepAliveEnabled, updateFeedURL, preferMPVPlayer, preferFSPlayer, mpvHardwareDecode, firstFrameRaceEnabled, firstFrameRaceOnCellular, webdavURL, webdavUsername, webdavPassword, tmdbAPIKey, hasCompletedOnboarding, dandanplayAppId, dandanplayAppSecret, assrtToken, openSubtitlesApiKey, openSubtitlesUsername, openSubtitlesPassword, aiBaseURL, aiAPIKey, aiModel, appearanceMode, hlsPrefetchEnabled, cloudAccelEnabled
     }
 
     init(from decoder: Decoder) throws {
@@ -556,6 +561,7 @@ struct AppSettings: Codable, Equatable {
         firstFrameRaceEnabled = try container.decodeIfPresent(Bool.self, forKey: .firstFrameRaceEnabled) ?? true
         firstFrameRaceOnCellular = try container.decodeIfPresent(Bool.self, forKey: .firstFrameRaceOnCellular) ?? false
         hlsPrefetchEnabled = try container.decodeIfPresent(Bool.self, forKey: .hlsPrefetchEnabled) ?? true
+        cloudAccelEnabled = try container.decodeIfPresent(Bool.self, forKey: .cloudAccelEnabled) ?? true
         webdavURL = try container.decodeIfPresent(String.self, forKey: .webdavURL) ?? ""
         webdavUsername = try container.decodeIfPresent(String.self, forKey: .webdavUsername) ?? ""
         // 延迟解密：原样暂存密文（或旧明文），冷启动主线程零 Keychain XPC。
@@ -585,6 +591,7 @@ struct AppSettings: Codable, Equatable {
         try container.encode(firstFrameRaceEnabled, forKey: .firstFrameRaceEnabled)
         try container.encode(firstFrameRaceOnCellular, forKey: .firstFrameRaceOnCellular)
         try container.encode(hlsPrefetchEnabled, forKey: .hlsPrefetchEnabled)
+        try container.encode(cloudAccelEnabled, forKey: .cloudAccelEnabled)
         try container.encode(webdavURL, forKey: .webdavURL)
         try container.encode(webdavUsername, forKey: .webdavUsername)
         try container.encode(SecretVault.encryptCached(_webdavPassword), forKey: .webdavPassword)

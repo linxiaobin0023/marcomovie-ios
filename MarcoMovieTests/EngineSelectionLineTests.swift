@@ -7,17 +7,17 @@ final class EngineSelectionLineTests: XCTestCase {
 
     func testHLSDefaultsToAVPlayerEvenWhenPreferMPV() {
         let r = PlayResult(url: "http://h.example/play/0.m3u8?line=x", format: "m3u8")
-        XCTAssertEqual(PlayerEngineSelection.preferredKind(for: r, preferMPV: true), .avPlayer)
+        XCTAssertEqual(PlayerEngineSelection.preferredKind(for: r, preferMPV: true, preferFS: false), .avPlayer)
     }
     func testMP4KeepsPreferMPV() {
         let r = PlayResult(url: "http://h.example/play/0.mp4", format: "mp4")
-        XCTAssertEqual(PlayerEngineSelection.preferredKind(for: r, preferMPV: true),
+        XCTAssertEqual(PlayerEngineSelection.preferredKind(for: r, preferMPV: true, preferFS: false),
                        PlayerEngineSelection.isMPVAvailable ? .mpv : .avPlayer)
     }
     func testKnownFailureNotRetried() {
         let r = PlayResult(url: "http://h.example/play/0.mp4", format: "mp4")
         EngineFailureMemory.recordFailure(kind: .mpv, result: r)
-        XCTAssertEqual(PlayerEngineSelection.preferredKind(for: r, preferMPV: true), .avPlayer)
+        XCTAssertEqual(PlayerEngineSelection.preferredKind(for: r, preferMPV: true, preferFS: false), .avPlayer)
         // 不同格式类不受影响
         let hls = PlayResult(url: "http://h.example/play/0.m3u8", format: "m3u8")
         XCTAssertFalse(EngineFailureMemory.isKnownFailed(kind: .mpv, result: hls))
@@ -30,10 +30,10 @@ final class EngineSelectionLineTests: XCTestCase {
         let hls = PlayResult(url: "http://h.example/play/0.m3u8", format: "m3u8")
         let mkv = PlayResult(url: "http://h.example/play/0.mkv", format: "mkv")
         // 首帧路由：mp4 默认 FS（可用时），否则 AV。
-        XCTAssertEqual(PlayerEngineSelection.preferredKind(for: mp4, preferMPV: defaultPreferMPV),
+        XCTAssertEqual(PlayerEngineSelection.preferredKind(for: mp4, preferMPV: defaultPreferMPV, preferFS: false),
                        PlayerEngineSelection.isFSAvailable ? .fsPlayer : .avPlayer)
-        XCTAssertEqual(PlayerEngineSelection.preferredKind(for: hls, preferMPV: defaultPreferMPV), .avPlayer)
-        XCTAssertEqual(PlayerEngineSelection.preferredKind(for: mkv, preferMPV: defaultPreferMPV),
+        XCTAssertEqual(PlayerEngineSelection.preferredKind(for: hls, preferMPV: defaultPreferMPV, preferFS: false), .avPlayer)
+        XCTAssertEqual(PlayerEngineSelection.preferredKind(for: mkv, preferMPV: defaultPreferMPV, preferFS: false),
                        PlayerEngineSelection.isMPVAvailable ? .mpv : .avPlayer)
     }
 

@@ -166,6 +166,12 @@ struct DetailView: View {
 
     /// 某集的续播点：同集、进度>10s 且未看完（<95%）才续播。
     private func resumePosition(forEpisodeTitle title: String) -> Double {
+        // 验收覆盖起播点（-MMAcceptanceStartAt 秒）：同片对照须
+        // 同起播位置，历史深处续播与冷启首帧不可比。无参数不动作。
+        if let override = AcceptanceMode.arg("-MMAcceptanceStartAt")
+            .flatMap(Double.init) {
+            return max(override, 0)
+        }
         guard let record = historyRecord, record.episodeTitle == title,
               record.positionSeconds > 10 else { return 0 }
         if record.durationSeconds > 0,
@@ -532,7 +538,7 @@ struct DetailView: View {
             tmdb = await tmdbFetch
         }
         .task {
-            if AcceptanceMode.scenario == "detail" { await runAcceptanceDetail() }
+            if AcceptanceMode.scenario == "detail" || AcceptanceMode.scenario == "engine-parity" { await runAcceptanceDetail() }
         }
         .onChange(of: selectedLineIndex) { _ in
             if suppressNextLinePreload {
@@ -1851,10 +1857,18 @@ struct DetailView: View {
                                      excluding lineName: String)
         -> (line: PlayLine, episode: PlayEpisode)? {
         guard let detail, detail.lines.count > 1 else { return nil }
+        // 网盘线集名常带大小/来源后缀（如夸克「E01.mp3【新LZ】」
+        // vs 百度「S01E01.mp3【…】」），精确集名匹配不到时按集
+        // 序号兜底，否则备选竞速永远找不到候选（2026-12-23 实测）。
+        let epIndex = detail.lines.first(where: { $0.name == lineName })?
+            .episodes.firstIndex(where: { $0.id == episode.id || $0.title == episode.title })
         for line in detail.lines where line.name != lineName
             && !lineFailoverTried.contains(line.name) {
             if let ep = line.episodes.first(where: { $0.title == episode.title }) {
                 return (line, ep)
+            }
+            if let epIndex, line.episodes.indices.contains(epIndex) {
+                return (line, line.episodes[epIndex])
             }
         }
         return nil
@@ -2012,7 +2026,7 @@ struct DetailView: View {
                 ConnectionWarmer.warm(urlString: result.url, headers: result.headers)
                 guard !Task.isCancelled else { return }
                 self.preloadedResults[key] = (result, Date())
-                AppLogger.shared.log("DETAIL", "预解析完成: \(episode.title) 耗时=\(Int(Date().timeIntervalSince(startedAt) * 1000))ms -> \(result.url)")
+                AppLogger.shared.log("DETAIL", "预解析完成: \(episode.title) 耗时=\(Int(Date().timeIntervalSince(startedAt) * 1000))ms host=\(URL(string: result.url)?.host ?? "local")")
                 // 预缓冲守卫：小窗已在播/全屏中绝不劫持共享引擎
                 // （下一集预解析、切线路预解析都走这里）。
                 if prebuffer, self.prebufferGate.isCurrent(prebufferToken),
@@ -2023,7 +2037,7 @@ struct DetailView: View {
                     || self.resolvingEpisodeId == episode.id,
                    !TorrentMagnet.isMagnet(result.url) {
                     // 按首选引擎预缓冲：先彻底停掉另一引擎旧预缓冲，杜绝双路并发抢限速带宽。
-                    let kind = PlayerEngineSelection.preferredKind(for: result)
+                    let kind = PlayerEngineSelection.preferredKind(for: result, titleHint: episode.title)
                     await MainActor.run {
                         // 主线程提交前再验令牌+点播状态：await 间隙
                         // 新预缓冲/用户点播都可能已接管。
@@ -2055,7 +2069,7 @@ struct DetailView: View {
                         AppLogger.shared.log("DETAIL", "预缓冲小窗引擎(\(kind.displayName)): \(episode.title)（暂停攒首帧，点播免等）")
                     }
                 } else if (self.inline == nil || self.inlineHasFirstFrame),
-                          PlayerEngineSelection.preferredKind(for: result) == .avPlayer {
+                          PlayerEngineSelection.preferredKind(for: result, titleHint: episode.title) == .avPlayer {
                     AVPlayerEngine.prewarm(result: result)
                 }
             } catch {
@@ -2196,7 +2210,8 @@ struct DetailView: View {
         AcceptanceMode.report("fullscreenRequest", ["landscape": "\(landscape)"])
         enterFullscreen(position: pos, landscape: landscape)
         // PlayerView 验收段负责切引擎+关闭；等其返回。
-        let returned = await AcceptanceMode.waitUntil(timeout: 180) {
+        let returnTimeout: Double = AcceptanceMode.scenario == "engine-parity" ? 1200 : 180
+        let returned = await AcceptanceMode.waitUntil(timeout: returnTimeout) {
             presentation == nil && !handingOffToFullscreen
         }
         await AcceptanceMode.sleep(1)
@@ -2519,14 +2534,30 @@ struct DetailView: View {
         let epIdx = detail.lines.indices.contains(curIdx)
             ? detail.lines[curIdx].episodes.firstIndex(where: { $0.id == episode.id || $0.title == episode.title })
             : nil
-        guard let candidate = LineFailoverPolicy.nextCandidate(
+        // 跳过无账号的网盘线（如未登录百度）：换过去必然缺 Cookie
+        // 失败，还会把弹窗换成扫码提示，掩盖原线路真实错误。
+        var candidate: (lineIndex: Int, line: PlayLine, episode: PlayEpisode)?
+        while let next = LineFailoverPolicy.nextCandidate(
             lines: detail.lines,
             currentLineIndex: curIdx,
             episodeTitle: episode.title,
             episodeIndex: epIdx,
             triedLineNames: tried,
             switchesSoFar: lineFailoverCount
-        ) else {
+        ) {
+            let provider = CloudLoginDetector.inferProvider(
+                message: nil, urlHint: next.episode.urlHint,
+                lineName: next.line.name, flag: next.episode.flag, proxyURL: nil)
+            if let provider,
+               !store.cloudAccounts.contains(where: { $0.kind == provider }) {
+                tried.insert(next.line.name)
+                continue
+            }
+            candidate = next
+            break
+        }
+        guard let candidate else {
+            lineFailoverTried = tried
             return false
         }
         lineFailoverTried = tried
@@ -2774,7 +2805,7 @@ struct DetailView: View {
             preloadedResults[preloadKey(effectiveEpisode, lineName: effectiveLineName)] = (result, Date())
             // 已被更新的点击接管：结果留缓存，但不切小窗。
             guard generation == playGeneration else { return }
-            AppLogger.shared.log("DETAIL", "解析播放地址成功: \(displayItem.title) \(effectiveEpisode.title) 点播→解析=\(Int(Date().timeIntervalSince(tapAt) * 1000))ms -> \(result.url)")
+            AppLogger.shared.log("DETAIL", "解析播放地址成功: \(displayItem.title) \(effectiveEpisode.title) 点播→解析=\(Int(Date().timeIntervalSince(tapAt) * 1000))ms host=\(URL(string: result.url)?.host ?? "local")")
             await present(result, episode: effectiveEpisode, lineName: effectiveLineName,
                           generation: generation, overrideResume: overrideResume,
                           isAutoLineFailover: isAutoLineFailover || outcome.usedAlternate)
@@ -2809,7 +2840,11 @@ struct DetailView: View {
                 errorMessage = error.localizedDescription
                 return
             }
-            if isAutoLineFailover {
+            // 自动/默认选线时主线明确失败先自动换备选线（竞速规则），
+            // 换线耗尽才弹窗；用户手动选线则尊重自选、直接报错。
+            // 历史快路在详情回来前解析时备选为空，也靠这里在失败后
+            // 用已回详情（或 stale 缓存线路）补换线。
+            if isAutoLineFailover || !lineChosenByUser {
                 if tryAutoLineFailover(failedLineName: lineName, episode: episode) {
                     return
                 }
@@ -2828,7 +2863,7 @@ struct DetailView: View {
             // 切集失败恢复旧集播放（beginPlay 时已暂停旧集）。
             resumeInlinePlayback()
             failedEpisode = (episode.title, lineName)
-            errorMessage = error.localizedDescription
+            errorMessage = PlayErrorText.friendly(error.localizedDescription)
         }
     }
 
@@ -3179,7 +3214,7 @@ private struct InlineMiniPlayer: View {
                 LivePlayerLoadingOverlay(
                     title: fallbackNotice ?? autoLineNotice ?? (surfaceFrameReady ? "正在缓冲…" : "正在加载…"),
                     timeline: activeTimeline,
-                    showSpeed: activeKind == .avPlayer || activeKind == .fsPlayer)
+                    showSpeed: true)
             }
             VStack {
                 HStack(spacing: 6) {
@@ -3343,7 +3378,7 @@ private struct InlineMiniPlayer: View {
         .onChange(of: activeErrorMessage) { message in
             // 引擎明确报错先自动切另一引擎一次；双引擎耗尽且未出画则尝试死线顺延换线。
             guard let message, !isHandingOff else { return }
-            let other = PlayerEngineSelection.fallbackKind(from: activeKind)
+            let other = PlayerEngineSelection.fallbackKind(from: activeKind, for: result, titleHint: episodeTitle)
             let canSwitchEngine = !didAutoFallback
                 && other != activeKind
                 && !EngineFailureMemory.isKnownFailed(kind: other, result: result)
@@ -3416,7 +3451,7 @@ private struct InlineMiniPlayer: View {
             } else {
                 frameReady = false
                 avEngine.load(result: result, startAt: resume, forceFreshAsset: forceReload)
-                AppLogger.shared.log("DETAIL", "小窗切集加载 \(episodeTitle) -> \(result.url)")
+                AppLogger.shared.log("DETAIL", "小窗切集加载 \(episodeTitle) host=\(URL(string: result.url)?.host ?? "local")")
             }
             avEngine.play()
         case .mpv:
@@ -3429,7 +3464,7 @@ private struct InlineMiniPlayer: View {
                 if abs(mpvEngine.currentTime - resume) > 3 { mpvEngine.seek(to: resume) }
             } else {
                 mpvEngine.load(result: result, startAt: resume)
-                AppLogger.shared.log("DETAIL", "小窗切集加载(mpv) \(episodeTitle) -> \(result.url)")
+                AppLogger.shared.log("DETAIL", "小窗切集加载(mpv) \(episodeTitle) host=\(URL(string: result.url)?.host ?? "local")")
             }
             mpvEngine.play()
         case .fsPlayer:
@@ -3442,7 +3477,7 @@ private struct InlineMiniPlayer: View {
                 if abs(fsEngine.currentTime - resume) > 3 { fsEngine.seek(to: resume) }
             } else {
                 fsEngine.load(result: result, startAt: resume)
-                AppLogger.shared.log("DETAIL", "小窗切集加载(FSPlayer) \(episodeTitle) -> \(result.url)")
+                AppLogger.shared.log("DETAIL", "小窗切集加载(FSPlayer) \(episodeTitle) host=\(URL(string: result.url)?.host ?? "local")")
             }
             fsEngine.play()
         }
@@ -3507,7 +3542,7 @@ private struct InlineMiniPlayer: View {
                 case .mpv:
                     wants = mpvEngine.wantsToPlay
                     noProgress = (!mpvEngine.hasFileLoaded && duration == 0 && activeBufferedTime <= currentTime + 0.5)
-                    speed = 0
+                    speed = mpvEngine.downloadSpeed
                 case .fsPlayer:
                     wants = fsEngine.wantsToPlay
                     noProgress = (!fsEngine.hasFileLoaded && duration == 0 && activeBufferedTime <= currentTime + 0.5 && fsEngine.downloadSpeed <= 10 * 1024)
@@ -3521,7 +3556,7 @@ private struct InlineMiniPlayer: View {
                     didReportSlowFirstFrame = true
                     onSlowFirstFrame?()
                 }
-                let other = PlayerEngineSelection.fallbackKind(from: expectedKind)
+                let other = PlayerEngineSelection.fallbackKind(from: expectedKind, for: result, titleHint: episodeTitle)
                 let canAutoSwitch = !didAutoFallback
                     && other != expectedKind
                     && !EngineFailureMemory.isKnownFailed(kind: other, result: result)
@@ -3551,7 +3586,7 @@ private struct InlineMiniPlayer: View {
             let persistent = EngineFailureMemory.isPersistentFailureMessage(errorMessage)
             EngineFailureMemory.recordFailure(kind: activeKind, result: result, persistent: persistent)
         }
-        let other = PlayerEngineSelection.fallbackKind(from: activeKind)
+        let other = PlayerEngineSelection.fallbackKind(from: activeKind, for: result, titleHint: episodeTitle)
         didAutoFallback = true
         onAutoFallbackChange?(true)
         fallbackNotice = "加载缓慢，已自动切换 \(other.displayName)…"

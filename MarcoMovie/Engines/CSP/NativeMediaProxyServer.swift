@@ -105,7 +105,11 @@ final class NativeMediaProxyServer {
     }
 
     /// 注册一个上游媒体地址和请求头，返回本机原生代理 URL。
+    /// 网盘直链且加速开启时交棒多连接 Range 代理（突破单连接限速）。
     func register(url: URL, headers: [String: String]) -> String? {
+        if let cloud = CloudRangeProxy.shared.registerUpstream(url: url, headers: headers) {
+            return cloud
+        }
         guard let port = ensureStarted() else { return nil }
         let token = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
         let now = Date()

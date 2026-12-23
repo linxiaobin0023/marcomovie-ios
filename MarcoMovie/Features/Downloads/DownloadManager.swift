@@ -201,7 +201,7 @@ final class DownloadManager: NSObject, ObservableObject {
                 request.setValue(value, forHTTPHeaderField: key)
             }
             task = session.downloadTask(with: request)
-            AppLogger.shared.log("DOWNLOAD", "开始下载 \(record.title) \(record.url)")
+            AppLogger.shared.log("DOWNLOAD", "开始下载 \(record.title) host=\(URL(string: record.url)?.host ?? "local")")
         }
         task.taskDescription = record.id.uuidString
         tasks[record.id] = task

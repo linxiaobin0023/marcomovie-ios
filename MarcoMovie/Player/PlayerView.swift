@@ -20,6 +20,8 @@ import UniformTypeIdentifiers
 struct PlayerLoadingOverlay: View {
     let title: String
     var speedBytesPerSec: Double = 0
+    /// 速率口径（网盘加速=代理流入 / 引擎缓冲=引擎读速），三引擎统一标注。
+    var speedLabel: String = ""
     var bufferedAhead: Double = 0
     @State private var startedAt = Date()
 
@@ -44,7 +46,8 @@ struct PlayerLoadingOverlay: View {
     private func detail(elapsed: Int) -> String {
         var parts = ["已等待 \(elapsed)s"]
         if speedBytesPerSec > 1024 {
-            parts.append(Self.formatSpeed(speedBytesPerSec))
+            let speed = Self.formatSpeed(speedBytesPerSec)
+            parts.append(speedLabel.isEmpty ? speed : "\(speedLabel) \(speed)")
         }
         if bufferedAhead > 0.5 {
             parts.append("已缓冲 \(Int(bufferedAhead))s")
@@ -183,6 +186,16 @@ struct PlayerView: View {
     @State private var lineFailoverCount = 0
     /// 播放缺网盘 Cookie 弹窗上下文（抽屉切集解析失败三重门命中）。
     @State private var cloudLoginContext: CloudRetryContext? = nil
+    /// 手动选 AV 但容器/编码不支持或未知时的提示（不静默黑屏）。
+    @State private var avSwitchPrompt: AVSwitchPrompt? = nil
+
+    struct AVSwitchPrompt: Identifiable {
+        let id = UUID()
+        let reason: String
+        let suggested: PlayerEngineKind
+        /// 未知判定允许用户坚持用 AV；明确不支持只给一键切换/取消。
+        let allowsOverride: Bool
+    }
     @State private var pendingCloudContext: CloudRetryContext? = nil
     @State private var cloudQRContext: CloudRetryContext? = nil
     @State private var wasPlayingBeforeCloudQR = false
@@ -385,7 +398,12 @@ struct PlayerView: View {
     }
     private var activeDecodeModeLabel: String {
         switch kind {
-        case .avPlayer: return "硬解"
+        case .avPlayer:
+            #if targetEnvironment(simulator)
+            return "软解"
+            #else
+            return "硬解"
+            #endif
         case .mpv: return mpvEngine.activeDecodeMode
         case .fsPlayer: return fsEngine.activeDecodeMode
         }
@@ -548,7 +566,7 @@ struct PlayerView: View {
                 LivePlayerLoadingOverlay(
                     title: hasFirstFrameCurrent ? "正在缓冲…" : "正在加载…",
                     timeline: activeTimeline,
-                    showSpeed: kind == .avPlayer || kind == .fsPlayer)
+                    showSpeed: true)
             }
 
             if let errorMessage = timeoutMessage ?? errorMessage {
@@ -786,6 +804,8 @@ struct PlayerView: View {
         .task {
             if AcceptanceMode.scenario == "detail", returnsToInline {
                 await runAcceptanceFullscreen()
+            } else if AcceptanceMode.scenario == "engine-parity", returnsToInline {
+                await runAcceptanceEngineParity()
             }
         }
         .onChange(of: isPlaying) { playing in
@@ -931,6 +951,29 @@ struct PlayerView: View {
         } message: {
             Text(cloudAlertMessage)
         }
+        .alert("AVPlayer 可能无法播放", isPresented: Binding(
+            get: { avSwitchPrompt != nil },
+            set: { if !$0 { avSwitchPrompt = nil } })) {
+            if let prompt = avSwitchPrompt {
+                Button("切换到 \(prompt.suggested.displayName)") {
+                    avSwitchPrompt = nil
+                    if prompt.suggested == kind {
+                        showToast("已在 \(kind.displayName) 播放")
+                    } else {
+                        switchEngine(to: prompt.suggested)
+                    }
+                }
+                if prompt.allowsOverride {
+                    Button("仍用 AVPlayer") {
+                        avSwitchPrompt = nil
+                        switchEngine(to: .avPlayer, bypassAVPrompt: true)
+                    }
+                }
+                Button("取消", role: .cancel) { avSwitchPrompt = nil }
+            }
+        } message: {
+            Text(avSwitchPrompt?.reason ?? "")
+        }
         .sheet(item: $cloudQRContext) { context in
             cloudQRLoginSheet(context)
         }
@@ -938,7 +981,11 @@ struct PlayerView: View {
 
     // MARK: - 引擎调度
 
-    private var otherKind: PlayerEngineKind { PlayerEngineSelection.fallbackKind(from: kind) }
+    private var otherKind: PlayerEngineKind {
+        PlayerEngineSelection.fallbackKind(
+            from: kind, for: result, streamInfo: activeStreamInfo,
+            titleHint: "\(title) \(currentLineName)")
+    }
     private var manualNextKind: PlayerEngineKind { PlayerEngineSelection.nextManualKind(after: kind) }
 
     private func loadCurrent(startAt: Double, forceFreshAsset: Bool = false) {
@@ -1000,7 +1047,7 @@ struct PlayerView: View {
                 case .mpv:
                     buffered = mpvEngine.bufferedTime
                     noProgress = (!mpvEngine.hasFileLoaded && duration == 0 && buffered <= currentTime + 0.5)
-                    speed = 0
+                    speed = mpvEngine.downloadSpeed
                 case .fsPlayer:
                     buffered = fsEngine.bufferedTime
                     noProgress = (!fsEngine.hasFileLoaded && duration == 0 && buffered <= currentTime + 0.5)
@@ -1157,8 +1204,31 @@ struct PlayerView: View {
     /// 自动兜底（旧引擎本就卡死）与旧未出画时立即切换，并
     /// 重武装看门狗：手动切 20s 无首帧自动切回，自动兜底的
     /// 第二引擎卡死超时报错（此前自动路径不重武装）。
-    private func switchEngine(to newKind: PlayerEngineKind, isAutoFallback: Bool = false) {
+    private func switchEngine(to newKind: PlayerEngineKind,
+                              isAutoFallback: Bool = false,
+                              bypassAVPrompt: Bool = false) {
         guard newKind != kind else { cancelPendingSwitch(); return }
+        // 手动选 AV 且容器/编码不支持或未知：先提示 + 一键切换，
+        // 不静默黑屏等看门狗。自动兜底已由 fallbackKind(for:)
+        // 避开不支持的 AV，不在此拦截。
+        if !isAutoFallback, !bypassAVPrompt, newKind == .avPlayer {
+            switch PlayerEngineSelection.manualSwitchDecision(
+                to: newKind, for: result, streamInfo: activeStreamInfo,
+                titleHint: "\(title) \(currentLineName)") {
+            case .allow:
+                break
+            case .promptUnsupported(let reason, let suggested):
+                avSwitchPrompt = AVSwitchPrompt(
+                    reason: reason, suggested: suggested, allowsOverride: false)
+                AppLogger.shared.log("PLAYER", "手动选 AV 被拦截（不支持）：\(reason)，建议 \(suggested.displayName)")
+                return
+            case .promptUnknown(let reason, let suggested):
+                avSwitchPrompt = AVSwitchPrompt(
+                    reason: reason, suggested: suggested, allowsOverride: true)
+                AppLogger.shared.log("PLAYER", "手动选 AV 提示（未知）：\(reason)，建议 \(suggested.displayName)")
+                return
+            }
+        }
         cancelPendingSwitch()
         fallbackWatchdog?.cancel()
         fallbackWatchdog = nil
@@ -1826,6 +1896,168 @@ struct PlayerView: View {
 
     // MARK: - 复验收驱动（-MMAcceptance detail，无参数不动作）
     /// 全屏段：确认方向/在播/进度推进 → 切引擎验画面状态一致 → 关闭返回小窗。
+    /// 三引擎加速一致性验收（-MMAcceptance engine-parity
+    /// -MMAcceptanceEngineSteps <步骤表>）：步骤逗号分隔——
+    /// observe:<秒> 观察卡顿/速率/进度推进；<kind> 手动切引擎
+    /// 计首帧；avPrompt:<停留秒> 手动选 AV 验弹窗（停留供截图）；
+    /// avSuggested 点弹窗一键切换；autoFallback 走 otherKind
+    /// 自动兜底验不落 AV。全部走与控制层相同的 switchEngine
+    /// 路径，结果逐行写 acceptance.jsonl。无参数不动作。
+    @MainActor
+    private func runAcceptanceEngineParity() async {
+        func speedInfo() -> (mbps: Double, label: String, buffered: Double) {
+            switch kind {
+            case .avPlayer:
+                return (avEngine.downloadSpeed / 1_000_000,
+                        avEngine.timeline.downloadSpeedLabel,
+                        avEngine.bufferedTime)
+            case .mpv:
+                return (mpvEngine.downloadSpeed / 1_000_000,
+                        mpvEngine.timeline.downloadSpeedLabel,
+                        mpvEngine.bufferedTime)
+            case .fsPlayer:
+                return (fsEngine.downloadSpeed / 1_000_000,
+                        fsEngine.timeline.downloadSpeedLabel,
+                        fsEngine.bufferedTime)
+            }
+        }
+        func state() -> [String: String] {
+            let sp = speedInfo()
+            return ["kind": kind.rawValue,
+                    "playing": "\(isPlaying)",
+                    "firstFrame": "\(hasFirstFrameCurrent)",
+                    "buffering": "\(isBuffering)",
+                    "pos": String(format: "%.2f", currentTime),
+                    "duration": String(format: "%.1f", duration),
+                    "videoSize": "\(Int(videoSize.width))x\(Int(videoSize.height))",
+                    "speedMBps": String(format: "%.2f", sp.mbps),
+                    "speedLabel": sp.label,
+                    "bufferedSec": String(format: "%.1f", sp.buffered),
+                    "error": errorMessage ?? ""]
+        }
+        func waitFirstFrame(timeout: Double) async -> Bool {
+            // 只等首帧：isPlaying 是 UI 播放意图派生态，切引擎后
+            // 偶发 false 但进度持续推进（2026-12-23 实测），以
+            // 首帧+后续 observe 进度推进为准。
+            await AcceptanceMode.waitUntil(timeout: timeout) {
+                hasFirstFrameCurrent
+            }
+        }
+        func observe(seconds: Double) async {
+            var dict = state()
+            dict["observeSec"] = "\(Int(seconds))"
+            AcceptanceMode.report("parityObserveStart", dict)
+            let startPos = currentTime
+            var stalls = 0
+            var stallSec = 0.0
+            var wasBuffering = false
+            var speedSum = 0.0
+            var speedMax = 0.0
+            var speedSamples = 0
+            var elapsed = 0.0
+            while elapsed < seconds {
+                await AcceptanceMode.sleep(0.5)
+                elapsed += 0.5
+                if isBuffering, hasFirstFrameCurrent {
+                    stallSec += 0.5
+                    if !wasBuffering { stalls += 1 }
+                }
+                wasBuffering = isBuffering
+                let mbps = speedInfo().mbps
+                if mbps > 0 {
+                    speedSum += mbps
+                    speedMax = max(speedMax, mbps)
+                    speedSamples += 1
+                }
+            }
+            var end = state()
+            end["observeSec"] = "\(Int(seconds))"
+            end["posAdvance"] = String(format: "%.2f", currentTime - startPos)
+            end["stalls"] = "\(stalls)"
+            end["stallSec"] = String(format: "%.1f", stallSec)
+            end["speedAvgMBps"] = speedSamples > 0
+                ? String(format: "%.2f", speedSum / Double(speedSamples)) : "0"
+            end["speedMaxMBps"] = String(format: "%.2f", speedMax)
+            AcceptanceMode.report("parityObserveEnd", end)
+        }
+        func switchAndMeasure(to target: PlayerEngineKind,
+                              autoFallback: Bool = false) async {
+            let from = kind
+            let at = Date()
+            var start = state()
+            start["from"] = from.rawValue
+            start["to"] = target.rawValue
+            start["autoFallback"] = "\(autoFallback)"
+            AcceptanceMode.report("paritySwitchStart", start)
+            switchEngine(to: target, isAutoFallback: autoFallback)
+            let ok = await waitFirstFrame(timeout: 55)
+            var end = state()
+            end["from"] = from.rawValue
+            end["to"] = target.rawValue
+            end["autoFallback"] = "\(autoFallback)"
+            end["landedKind"] = kind.rawValue
+            end["switchToFirstFrameMs"] = "\(Int(Date().timeIntervalSince(at) * 1000))"
+            end["settled"] = "\(ok && kind == target)"
+            AcceptanceMode.report("paritySwitchEnd", end)
+        }
+
+        await AcceptanceMode.sleep(2.5)
+        AcceptanceMode.report("parityStart", state())
+        let stepsRaw = AcceptanceMode.arg("-MMAcceptanceEngineSteps") ?? ""
+        for token in stepsRaw.split(separator: ",").map(String.init) {
+            if token.hasPrefix("observe:"),
+               let sec = Double(token.dropFirst("observe:".count)) {
+                await observe(seconds: sec)
+            } else if token.hasPrefix("avPrompt") {
+                let hold = token.split(separator: ":").last
+                    .flatMap { Double($0) } ?? 3
+                let from = kind
+                switchEngine(to: .avPlayer)
+                await AcceptanceMode.sleep(1.5)
+                var dict = state()
+                dict["from"] = from.rawValue
+                dict["promptShown"] = "\(avSwitchPrompt != nil)"
+                dict["suggested"] = avSwitchPrompt?.suggested.rawValue ?? "none"
+                dict["allowsOverride"] = "\(avSwitchPrompt?.allowsOverride ?? false)"
+                dict["reason"] = avSwitchPrompt?.reason ?? ""
+                AcceptanceMode.report("parityAVPrompt", dict)
+                // 停留供外部脚本截图弹窗。
+                await AcceptanceMode.sleep(max(hold, 0))
+            } else if token == "avSuggested" {
+                // 与弹窗「切换到建议引擎」按钮同一动作。
+                guard let prompt = avSwitchPrompt else {
+                    AcceptanceMode.report("parityAVSuggested",
+                                          ["promptShown": "false"])
+                    continue
+                }
+                let suggested = prompt.suggested
+                avSwitchPrompt = nil
+                if suggested == kind {
+                    var dict = state()
+                    dict["suggested"] = suggested.rawValue
+                    dict["alreadyOnSuggested"] = "true"
+                    AcceptanceMode.report("parityAVSuggested", dict)
+                } else {
+                    await switchAndMeasure(to: suggested)
+                }
+            } else if token == "autoFallback" {
+                // 与看门狗/报错自动兜底同一入口：otherKind 判定
+                // 不支持 AV 时必须落 mpv/FS，不得落 AV 黑屏。
+                let target = otherKind
+                var dict = state()
+                dict["fallbackTarget"] = target.rawValue
+                AcceptanceMode.report("parityAutoFallbackTarget", dict)
+                await switchAndMeasure(to: target, autoFallback: true)
+            } else if let target = PlayerEngineKind(rawValue: token) {
+                await switchAndMeasure(to: target)
+            } else {
+                AcceptanceMode.report("parityUnknownStep", ["step": token])
+            }
+        }
+        AcceptanceMode.report("parityDone", state())
+        closePlayer()
+    }
+
     @MainActor
     private func runAcceptanceFullscreen() async {
         func state() -> [String: String] {

@@ -176,6 +176,19 @@ public final class SpiderHost {
         return "ok";
     }
 
+    /**
+     * 网盘上游捕获槽：action=clear 清上游（保留 __puus），action=read
+     * 返回捕获 JSON（url/provider/headers/puus），无捕获返回 {}。
+     * 供 Swift 在播放 chunk lease 前探针触发并交棒原生多连接代理。
+     */
+    public static String cloudCapture(String action, String ignored) {
+        if ("clear".equals(action)) {
+            CloudUpstreamCapture.clearUpstream();
+            return "ok";
+        }
+        return CloudUpstreamCapture.snapshotJson();
+    }
+
     public static String createSpider(String convertedJar, String payload) {
         try {
             String className;
