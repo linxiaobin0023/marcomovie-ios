@@ -83,25 +83,45 @@ final class FSPlayerEngineTests: XCTestCase {
     }
 
     func testFSDecodeLabelAndDisplayLinkFrameRateUnlock() {
-        // FSPlayer 1.1.5 真硬解返回 "avcodec-hw x.y.z"，软解返回 "avcodec x.y.z"
+        // FSPlayer 1.1.5 真硬解返回 "avcodec-hw x.y.z"，软解返回 "avcodec x.y.z"。
+        // 四态如实化：空/N/A=尚未测到真实解码器，显示检测中，
+        // 绝不按硬解偏好报 VT硬解（旧期望已纠正）。
         XCTAssertEqual(
-            FSPlayerEngine.decodeModeLabel(vdecoder: "avcodec-hw 62.28.102", isSimulator: false, hardwareDecodePreferred: true),
-            "VT硬解"
+            FSPlayerEngine.decodeModeLabel(vdecoder: nil, isSimulator: false),
+            "解码检测中"
         )
         XCTAssertEqual(
-            FSPlayerEngine.decodeModeLabel(vdecoder: "VideoToolbox", isSimulator: false, hardwareDecodePreferred: true),
-            "VT硬解"
+            FSPlayerEngine.decodeModeLabel(vdecoder: "", isSimulator: false),
+            "解码检测中"
         )
         XCTAssertEqual(
-            FSPlayerEngine.decodeModeLabel(vdecoder: "avcodec 62.28.102", isSimulator: false, hardwareDecodePreferred: true),
+            FSPlayerEngine.decodeModeLabel(vdecoder: "N/A", isSimulator: false),
+            "解码检测中"
+        )
+        XCTAssertEqual(
+            FSPlayerEngine.decodeModeLabel(vdecoder: " n/a ", isSimulator: false),
+            "解码检测中"
+        )
+        XCTAssertEqual(
+            FSPlayerEngine.decodeModeLabel(vdecoder: "avcodec 62.28.102", isSimulator: false),
             "软解"
         )
         XCTAssertEqual(
-            FSPlayerEngine.decodeModeLabel(vdecoder: "N/A", isSimulator: false, hardwareDecodePreferred: true),
+            FSPlayerEngine.decodeModeLabel(vdecoder: "avcodec-hw 62.28.102", isSimulator: false),
             "VT硬解"
         )
         XCTAssertEqual(
-            FSPlayerEngine.decodeModeLabel(vdecoder: "avcodec-hw 62.28.102", isSimulator: true, hardwareDecodePreferred: true),
+            FSPlayerEngine.decodeModeLabel(vdecoder: "VideoToolbox", isSimulator: false),
+            "VT硬解"
+        )
+        // 模拟器无 VideoToolbox：未知仍检测中，实测值带 hw
+        // 标记也如实显示软解。
+        XCTAssertEqual(
+            FSPlayerEngine.decodeModeLabel(vdecoder: nil, isSimulator: true),
+            "解码检测中"
+        )
+        XCTAssertEqual(
+            FSPlayerEngine.decodeModeLabel(vdecoder: "avcodec-hw 62.28.102", isSimulator: true),
             "软解"
         )
 

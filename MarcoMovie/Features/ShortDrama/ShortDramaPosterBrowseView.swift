@@ -732,7 +732,30 @@ struct ShortDramaPosterBrowseView: View {
         loadError = nil
         defer { isLoading = false; hasLoaded = true }
         do {
-            let page = try await provider.loadFeed(cursor: nil)
+            // 与 Feed 同口径（A03）：首批为空自动续拉后续批次；
+            // 耗尽仍为空且已有海报时保留旧列表，不清空选片页。
+            var page = try await provider.loadFeed(cursor: nil)
+            var fetchAttempts = 1
+            while true {
+                switch ShortDramaFeedLogic.emptyFirstPageAction(
+                    itemCount: page.items.count,
+                    nextCursor: page.nextCursor,
+                    hasExistingItems: !loadedItems.isEmpty,
+                    fetchAttempts: fetchAttempts) {
+                case .fetchNext(let cursor):
+                    page = try await provider.loadFeed(cursor: cursor)
+                    fetchAttempts += 1
+                case .preserveExisting:
+                    return
+                case .showEmpty:
+                    loadedItems = []
+                    nextCursor = nil
+                    return
+                case .usePage:
+                    break
+                }
+                if !page.items.isEmpty { break }
+            }
             loadedItems = page.items
             nextCursor = page.nextCursor
         } catch {

@@ -399,11 +399,10 @@ struct PlayerView: View {
     private var activeDecodeModeLabel: String {
         switch kind {
         case .avPlayer:
-            #if targetEnvironment(simulator)
-            return "软解"
-            #else
-            return "硬解"
-            #endif
+            // AVPlayer 没有向我们回报实际解码器；顶栏与更多
+            // 面板共用此标签，无实测信号不冒充硬解，模拟器
+            // 与真机同口径。
+            return "系统解码"
         case .mpv: return mpvEngine.activeDecodeMode
         case .fsPlayer: return fsEngine.activeDecodeMode
         }
@@ -526,7 +525,6 @@ struct PlayerView: View {
                 decodeModeLabel: activeDecodeModeLabel,
                 streamInfo: activeStreamInfo,
                 lineName: currentLineName,
-                mpvHardwareDecodeEnabled: mpvHardwareDecodeEnabled,
                 onToggleMPVHardwareDecode: { toggleMPVHardwareDecode() },
                 onMorePanelChange: { showMorePanel = $0 }
             )
@@ -809,6 +807,9 @@ struct PlayerView: View {
             }
         }
         .onChange(of: isPlaying) { playing in
+            // 锁屏信息随播放/暂停即时刷新（此前只在播放中定时器
+            // 更新，暂停后锁屏仍显示在播、按键状态对不上）。
+            updateNowPlaying()
             if playing {
                 // 只有真出画才取消看门狗：isPlaying 状态在黑屏时
                 // 也可为 true（假在播），取消了就无人兜底。
@@ -836,6 +837,7 @@ struct PlayerView: View {
             else { stallWatchdog?.cancel(); stallWatchdog = nil }
         }
         .onChange(of: wantsToPlayCurrent) { wants in
+            updateNowPlaying()
             // 暂停恢复重武装：暂停期间看门狗可能已结束/被取消，
             // 恢复播放且未出首帧时重新武装；中途缓冲则武装 stall。
             guard wants, isViewVisible else { return }
@@ -1382,9 +1384,10 @@ struct PlayerView: View {
         mpvEngine.setHardwareDecode(enabled: updated.mpvHardwareDecode)
         fsEngine.setHardwareDecode(enabled: updated.mpvHardwareDecode)
         if MPVPlayerEngine.isSimulatorBuild {
-            showToast(updated.mpvHardwareDecode ? "已开启硬解偏好（模拟器仅软解）" : "已切换为软解")
+            showToast(updated.mpvHardwareDecode ? "已开启硬解偏好（模拟器仅软解）" : "已关闭硬解偏好")
         } else {
-            showToast(updated.mpvHardwareDecode ? "已切换为硬解 (VideoToolbox)" : "已切换为软解")
+            // 开关只下发偏好，真实解码器以引擎回报标签为准。
+            showToast(updated.mpvHardwareDecode ? "已开启硬解偏好" : "已关闭硬解偏好")
         }
     }
 
@@ -1684,6 +1687,9 @@ struct PlayerView: View {
             MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? Double(rate) : 0,
         ]
         if duration > 0 { info[MPMediaItemPropertyPlaybackDuration] = duration }
+        if !currentEpisodeTitle.isEmpty {
+            info[MPMediaItemPropertyAlbumTitle] = currentEpisodeTitle
+        }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
     }
 

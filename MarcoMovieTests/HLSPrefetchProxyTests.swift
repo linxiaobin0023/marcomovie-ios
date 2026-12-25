@@ -467,6 +467,63 @@ final class HLSPrefetchProxyTests: XCTestCase {
         XCTAssertTrue(proxy.circuitBreaker.isDegraded(host: "127.0.0.1"), "429 应触发限流熔断退回单连接")
     }
 
+    // MARK: - 短剧首段预拉：预建会话拉首片，播放 prepare 接管复用
+
+    func testPrewarmAdoptionReusesCachedSegments() async throws {
+        let upstream = try MockHLSUpstream()
+        defer { upstream.stop() }
+        let proxy = HLSPrefetchProxy()
+        let entry = PlayResult(
+            url: "http://127.0.0.1:\(upstream.port)/vod/index.m3u8", format: "m3u8")
+        XCTAssertTrue(proxy.prewarm(result: entry, maxSegments: 3,
+                                    byteCap: 4 * 1024 * 1024, enabled: true,
+                                    allowLoopbackUpstreamForTests: true))
+        // 等清单+首 3 片预拉入缓（mock 单片 180ms 并发）。
+        try await Task.sleep(nanoseconds: 700_000_000)
+        let stats = proxy.prewarmStats()
+        XCTAssertEqual(stats.sessions, 1)
+        XCTAssertGreaterThan(stats.bytes, 0, "预拉应已拉到首段字节")
+
+        // 播放接管：同一会话、清单已缓存、首片命中不回源。
+        let prepared = proxy.preparePlaybackURL(
+            for: entry, enabled: true, allowLoopbackUpstreamForTests: true)
+        let sid = try XCTUnwrap(prepared.sessionId)
+        defer { proxy.cancelSession(sid) }
+        XCTAssertEqual(proxy.prewarmStats().sessions, 0, "接管后登记应移除")
+        let (plData, _) = try await URLSession.shared.data(
+            from: try XCTUnwrap(URL(string: prepared.urlString)))
+        let segURLs = (String(data: plData, encoding: .utf8) ?? "")
+            .components(separatedBy: "\n")
+            .filter { $0.hasPrefix("http://127.0.0.1:") }
+        XCTAssertEqual(segURLs.count, 6)
+        let before = upstream.snapshot().counts.values.reduce(0, +)
+        let (segData, segResp) = try await URLSession.shared.data(
+            from: try XCTUnwrap(URL(string: segURLs[0])))
+        XCTAssertEqual((segResp as? HTTPURLResponse)?.statusCode, 200)
+        XCTAssertEqual(segData.count, 1024)
+        XCTAssertEqual(upstream.snapshot().counts.values.reduce(0, +), before,
+                       "首片应命中预拉缓存不再回源")
+        let st = try XCTUnwrap(proxy.stats(for: sid))
+        XCTAssertGreaterThanOrEqual(st.hits, 1)
+    }
+
+    func testPrewarmByteCapStopsFurtherSegments() async throws {
+        let upstream = try MockHLSUpstream()
+        defer { upstream.stop() }
+        let proxy = HLSPrefetchProxy()
+        let entry = PlayResult(
+            url: "http://127.0.0.1:\(upstream.port)/vod/index.m3u8", format: "m3u8")
+        // cap 小于单片大小：首片拉完即超限，其余预拉应被取消/拦截。
+        XCTAssertTrue(proxy.prewarm(result: entry, maxSegments: 3,
+                                    byteCap: 100, enabled: true,
+                                    allowLoopbackUpstreamForTests: true))
+        try await Task.sleep(nanoseconds: 900_000_000)
+        let stats = proxy.prewarmStats()
+        XCTAssertEqual(stats.sessions, 1)
+        XCTAssertLessThanOrEqual(stats.bytes, 3 * 1024)
+        proxy.cancelPrewarmInFlight()
+    }
+
     private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate {
         func urlSession(
             _ session: URLSession,

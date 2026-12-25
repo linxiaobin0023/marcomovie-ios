@@ -418,7 +418,7 @@ final class JSScriptCache {
                 do {
                     let script = try await HTTPClient.shared.getString(url: url, headers: headers)
                     guard !script.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                        throw EngineError.emptyResult("JS 脚本下载为空：\(urlString)")
+                        throw EngineError.emptyResult("JS 脚本下载为空（\(SensitiveDataRedactor.displayHost(for: urlString))）")
                     }
                     let now = Date()
                     self.storeMemory(urlString: urlString, code: script, modifiedAt: now)

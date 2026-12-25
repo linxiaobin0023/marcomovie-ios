@@ -140,12 +140,12 @@ final class PythonSpiderEngine: SourceEngine {
         let api = config.api.trimmingCharacters(in: .whitespacesAndNewlines)
         guard api.hasPrefix("http://") || api.hasPrefix("https://") else {
             guard FileManager.default.fileExists(atPath: api) else {
-                throw EngineError.invalidConfig("Python 脚本不存在：\(api)")
+                throw EngineError.invalidConfig("Python 脚本不存在（\(SensitiveDataRedactor.displayHost(for: api))）")
             }
             return api
         }
         guard let url = URL(string: api) else {
-            throw EngineError.invalidConfig("Python 脚本地址不合法：\(api)")
+            throw EngineError.invalidConfig("Python 脚本地址不合法（\(SensitiveDataRedactor.displayHost(for: api))）")
         }
         let cacheFile = cacheDirectory
             .appendingPathComponent(Self.md5Hex(api) + ".py")

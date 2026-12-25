@@ -68,6 +68,21 @@ struct ShortDramaFeedEpisodeRef: Identifiable, Equatable {
     var id: String { "\(index)|\(episode.id)" }
 }
 
+/// 一集的已播进度（本会话内，选集格「已播 0:24 / 已看」
+/// 标记用）：位置与播放器进度同源保存，切集后不丢；
+/// 只含秒数，不含直链/凭据。
+struct ShortDramaEpisodeProgress: Equatable {
+    var positionSeconds: Double
+    var durationSeconds: Double
+
+    /// 看至九成即已看（与切走记已看同口径）。
+    var isNearEnd: Bool {
+        durationSeconds.isFinite && durationSeconds > 0
+            && positionSeconds.isFinite
+            && positionSeconds / durationSeconds >= 0.9
+    }
+}
+
 /// 一页 Feed。nextCursor 为 nil 表示没有更多（视图层不再预取分页）。
 struct ShortDramaFeedPage: Equatable {
     var items: [ShortDramaFeedItem]
@@ -139,15 +154,22 @@ struct ShortDramaActions {
             openPosterPicker: nil,
             importSource: nil,
             recordProgress: { feedItem, position, duration in
-                guard let episode = feedItem.episode else { return }
+                // 推荐模式条目 episode 常为 nil（解析在供给层
+                // 内部选集）：不能因此丢弃进度写回，否则旧
+                // 历史永不覆盖、重进总续到旧集（S6）。集名按
+                // 当前集号合成，episode 本体可空。
                 AppStore.shared.recordHistory(
                     item: feedItem.item,
                     source: feedItem.source,
-                    episodeTitle: episode.title,
-                    episode: episode,
+                    episodeTitle: ShortDramaFeedLogic
+                        .historyEpisodeTitle(
+                            episodeTitle: feedItem.episode?.title,
+                            episodeIndex: feedItem.episodeIndex),
+                    episode: feedItem.episode,
                     lineName: feedItem.lineName,
                     positionSeconds: position,
-                    durationSeconds: duration)
+                    durationSeconds: duration,
+                    playbackMode: .shortDrama)
             })
     }
 }
@@ -371,7 +393,79 @@ enum ShortDramaFeedLogic {
         hasCursor && count > 0 && current >= count - 2
     }
 
-    // MARK: 失败跳过
+    // MARK: 续播定位 / 首批空页 / 失败跳过
+
+    /// 历史续播定位：集号与秒数必须来自同一集。历史集名解析
+    /// 不出、或集号已超出已知总集数时回首集且秒数归零，禁止
+    /// 「第 1 集 + 历史集秒数」的错位 seek（UX-01）。
+    struct ResumePlacement: Equatable {
+        var episodeIndex: Int
+        var resumeSeconds: Double
+    }
+
+    static func resumePlacement(episodeTitle: String?,
+                                positionSeconds: Double?,
+                                totalEpisodes: Int?) -> ResumePlacement {
+        guard let index = ShortDramaFormPolicy.watchedEpisodeIndex(
+            episodeTitle: episodeTitle) else {
+            return ResumePlacement(episodeIndex: 0, resumeSeconds: 0)
+        }
+        if let totalEpisodes, totalEpisodes > 0, index >= totalEpisodes {
+            return ResumePlacement(episodeIndex: 0, resumeSeconds: 0)
+        }
+        let seconds = positionSeconds.flatMap {
+            $0.isFinite ? max($0, 0) : nil
+        } ?? 0
+        return ResumePlacement(episodeIndex: index,
+                               resumeSeconds: seconds)
+    }
+
+    /// 首批/刷新空页处置（A03）：空页且还有 cursor 时自动续拉
+    /// 后续批次；续拉耗尽后已有内容保留旧 Feed，只有本无内容
+    /// 才进空态。fetchAttempts 上限防供给层 cursor 不推进时
+    /// 无限循环（慢源后补会合法地同 cursor 返回一次，故不用
+    /// 「cursor 见过即停」）。
+    enum EmptyFirstPageAction: Equatable {
+        case usePage
+        case fetchNext(cursor: String)
+        case preserveExisting
+        case showEmpty
+    }
+
+    static func emptyFirstPageAction(itemCount: Int,
+                                     nextCursor: String?,
+                                     hasExistingItems: Bool,
+                                     fetchAttempts: Int,
+                                     maxFetchAttempts: Int = 32)
+        -> EmptyFirstPageAction {
+        if itemCount > 0 { return .usePage }
+        if let nextCursor, fetchAttempts < maxFetchAttempts {
+            return .fetchNext(cursor: nextCursor)
+        }
+        return hasExistingItems ? .preserveExisting : .showEmpty
+    }
+
+    /// 连续自动跳过计数事件（A02）：解析成功不算播通、不清零；
+    /// 首帧确认或用户手动切条才清零；每次自动跳过加一。否则
+    /// 「解析成功+播放失败」会把计数永远打回 0→1，连跳整页。
+    enum AutoSkipEvent: Equatable {
+        case resolved
+        case firstFrame
+        case manualNavigation
+        case autoSkipped
+    }
+
+    static func consecutiveAutoSkips(after event: AutoSkipEvent,
+                                     current: Int) -> Int {
+        switch event {
+        case .resolved:
+            return max(current, 0)
+        case .firstFrame, .manualNavigation:
+            return 0
+        case .autoSkipped:
+            return max(current, 0) + 1
+        }
+    }
 
     enum FailureAction: Equatable {
         /// 自动跳到该下标，并给用户一句已跳过的提示。
@@ -395,6 +489,296 @@ enum ShortDramaFeedLogic {
               let next = nextPlayableIndex(after: current, count: count, failed: failed)
         else { return .stayWithError }
         return .autoSkip(to: next)
+    }
+
+    // MARK: 整批供给失败换源（B1）
+
+    /// 同源连续失败达到该阈值即判定「这一批源播不了」，
+    /// 不再逐条往下跳同源坏条目（Blind Press 实按：同源连
+    /// 续 5 条全失败，手动跳过也只是落到下一条同源坏条目）。
+    static let supplyEscapeThreshold = 3
+    /// 一轮连败里最多自动拉几批新供给找异源条目，防 cursor
+    /// 不推进/每批同源时无限召回。
+    static let maxSupplyEscapeBatchAttempts = 2
+
+    enum SupplyEscapeAction: Equatable {
+        /// 跳到已加载的异源未失败条目（先向前找，再回绕）。
+        case jumpToDifferentSource(Int)
+        /// 已加载条目里没有异源可播项：拉下一批召回再找。
+        case loadNextBatch
+        /// 未达阈值/已达自动跳过上限/无异源且无下一批：
+        /// 走原 failureAction（自动跳过或停错误卡）。
+        case none
+    }
+
+    /// 同源连败换供给判定。仍受连续自动跳过上限 8 约束：
+    /// 换供给本身也算一次自动推进，达上限停错误卡不空转。
+    static func supplyEscapeAction(
+        current: Int,
+        sourceIDs: [UUID],
+        failed: Set<Int>,
+        sameSourceStreak: Int,
+        consecutiveAutoSkips: Int,
+        hasNextCursor: Bool,
+        batchAttempts: Int = 0,
+        threshold: Int = supplyEscapeThreshold,
+        maxConsecutiveAutoSkips: Int = 8,
+        maxBatchAttempts: Int = maxSupplyEscapeBatchAttempts)
+        -> SupplyEscapeAction {
+        guard sourceIDs.indices.contains(current),
+              sameSourceStreak >= threshold,
+              consecutiveAutoSkips < maxConsecutiveAutoSkips
+        else { return .none }
+        let failedSource = sourceIDs[current]
+        // 先向前找异源未失败条目，再回绕到前面没试过的异源条目。
+        let order = Array((current + 1)..<sourceIDs.count)
+            + Array(0..<current)
+        if let target = order.first(where: {
+            !failed.contains($0) && sourceIDs[$0] != failedSource
+        }) {
+            return .jumpToDifferentSource(target)
+        }
+        if hasNextCursor, batchAttempts < maxBatchAttempts {
+            return .loadNextBatch
+        }
+        return .none
+    }
+
+    // MARK: 手动重试有界（B1）
+
+    /// 单条手动重试上限：超过后不再原地重解析，改走换供给/
+    /// 跳过，避免用户反复点重试每次等约 20 秒回同一张错误卡。
+    static let maxManualRetriesPerItem = 2
+    /// 重试解析超时（秒）：详情+播放解析串行卡住时到点按
+    /// 失败处理，不无限等供给层自身超时。
+    static let retryResolveTimeoutSeconds: Double = 5
+    /// 重试首帧总期限（秒，含换引擎兜底）：双引擎看门狗
+    /// 共用这一期限，不再 12 秒×2 叠加。
+    static let retryFirstFrameDeadlineSeconds: Double = 10
+    /// 重试单引擎首帧看门狗（秒）。
+    static let retryFirstFrameWatchdogSeconds: Double = 6
+
+    enum RetryDecision: Equatable {
+        case retry(attempt: Int)
+        case giveUpAndEscape
+    }
+
+    static func retryDecision(attemptsSoFar: Int) -> RetryDecision {
+        let attempts = max(attemptsSoFar, 0)
+        guard attempts < maxManualRetriesPerItem else {
+            return .giveUpAndEscape
+        }
+        return .retry(attempt: attempts + 1)
+    }
+
+    // MARK: 剧集模式失败脱困（Blind Press 复按 B1）
+
+    /// 剧集模式同剧连续失败达该数即判定这部剧播不了，退出
+    /// 剧集模式换供给。复按实证：全 2 集的剧第 1、2 集连败，
+    /// 旧逻辑剧集模式不计连败、不换供给，末集跳过只弹
+    /// toast，用户卡死只能手动刷新/换频道。
+    static let seriesFailureEscapeThreshold = 2
+
+    /// 是否已知末集：总集数已知且当前集是最后一集。
+    static func isLastEpisode(episodeIndex: Int,
+                              totalEpisodes: Int?) -> Bool {
+        guard let totalEpisodes, totalEpisodes > 0 else { return false }
+        return episodeIndex >= totalEpisodes - 1
+    }
+
+    /// 剧集模式一集失败后是否自动脱困换供给：同剧连败达
+    /// 阈值（含连败 2 集正好到末集）才自动换；单集失败仍
+    /// 停错误卡给重试/跳过，不擅自把用户甩出剧集模式。
+    static func shouldEscapeSeriesOnFailure(
+        seriesFailureStreak: Int) -> Bool {
+        seriesFailureStreak >= seriesFailureEscapeThreshold
+    }
+
+    /// 失败态点「跳过这一集」/上滑的处置：已知末集且当前
+    /// 集已失败时跳过必须脱困换供给（永远有反应）；末集
+    /// 正常播放时仍只提示已是最新集（锁定行为不变）；
+    /// 非末集照常切下一集。总集数未知时返回切集，由集表
+    /// 确认无下一集后再脱困。
+    enum SeriesSkipAction: Equatable {
+        case nextEpisode
+        case escapeToSupply
+        case alreadyLatest
+    }
+
+    static func seriesSkipAction(episodeIndex: Int,
+                                 totalEpisodes: Int?,
+                                 hasError: Bool) -> SeriesSkipAction {
+        guard isLastEpisode(episodeIndex: episodeIndex,
+                            totalEpisodes: totalEpisodes)
+        else { return .nextEpisode }
+        return hasError ? .escapeToSupply : .alreadyLatest
+    }
+
+    // MARK: 失败态如实文案（S4）+ 已播进度（Blind Press 复按）
+
+    /// 选集格状态文案：当前集只有真正在播（有首帧且在播）
+    /// 才写「播放中」；失败写「播放失败」，加载中/暂停如实
+    /// 写，不给假播放状态。positionSeconds 与播放进度同源
+    /// （当前集取播放器实时位置、切走的集取模型保存的同一
+    /// 位置）：已播到 0:24 后暂停/切走都写「已播 0:24」，
+    /// 不能因为 isPlaying=false 就写「未播放」；看至九成
+    /// 写「已看」。当前集已选中尝试播放，永不写「未播放」。
+    static func episodeStatusText(isCurrent: Bool,
+                                  isWatched: Bool,
+                                  hasError: Bool,
+                                  isPlaying: Bool,
+                                  hasFirstFrame: Bool,
+                                  isResolving: Bool,
+                                  positionSeconds: Double = 0,
+                                  durationSeconds: Double = 0) -> String {
+        let played = positionSeconds.isFinite && positionSeconds >= 1
+        let nearEnd = played && durationSeconds.isFinite
+            && durationSeconds > 0
+            && positionSeconds / durationSeconds >= 0.9
+        if isCurrent {
+            if hasError { return "播放失败" }
+            if isPlaying, hasFirstFrame { return "播放中" }
+            if nearEnd || isWatched { return "已看" }
+            if played { return "已播 \(timeLabel(positionSeconds))" }
+            if isResolving || !hasFirstFrame { return "加载中" }
+            return "已暂停"
+        }
+        if isWatched || nearEnd { return "已看" }
+        if played { return "已播 \(timeLabel(positionSeconds))" }
+        return " "
+    }
+
+    /// 选集格无障碍后缀（与可见文案同口径）。
+    static func episodeAccessibilitySuffix(isCurrent: Bool,
+                                           isWatched: Bool,
+                                           hasError: Bool,
+                                           isPlaying: Bool,
+                                           hasFirstFrame: Bool,
+                                           isResolving: Bool,
+                                           positionSeconds: Double = 0,
+                                           durationSeconds: Double = 0)
+        -> String {
+        let text = episodeStatusText(
+            isCurrent: isCurrent, isWatched: isWatched,
+            hasError: hasError, isPlaying: isPlaying,
+            hasFirstFrame: hasFirstFrame, isResolving: isResolving,
+            positionSeconds: positionSeconds,
+            durationSeconds: durationSeconds)
+            .trimmingCharacters(in: .whitespaces)
+        return text.isEmpty ? "" : "，\(text)"
+    }
+
+    /// 合并一集的已播进度（模型保存、选集格展示与播放
+    /// 进度同源）：位置以最新一次为准（拖回开头标签跟随
+    /// 回退，不留旧秒数冒充当前进度）；时长取已知最大值
+    /// （引擎偶发回 0 不冲掉已知的总时长）；非法位置不
+    /// 覆盖已有记录。
+    static func mergedEpisodeProgress(
+        existing: ShortDramaEpisodeProgress?,
+        positionSeconds: Double,
+        durationSeconds: Double) -> ShortDramaEpisodeProgress? {
+        guard positionSeconds.isFinite, positionSeconds >= 0 else {
+            return existing
+        }
+        let duration = durationSeconds.isFinite && durationSeconds > 0
+            ? max(durationSeconds, existing?.durationSeconds ?? 0)
+            : (existing?.durationSeconds ?? 0)
+        return ShortDramaEpisodeProgress(
+            positionSeconds: positionSeconds,
+            durationSeconds: duration)
+    }
+
+    // MARK: 手动刷新换批（Blind Press 复按）
+
+    /// 点刷新后的处置。旧逻辑刷新真召回了首批，但首批源
+    /// 序/排序确定性、供给没变时新页与旧页几乎同序，又
+    /// keepPosition 跟随当前剧 id、同条在播直接早退且无
+    /// 提示——用户看到的就是点刷新停同一剧、像没反应。
+    enum RefreshOutcome: Equatable {
+        /// 切到新页该下标（保证不是当前剧）；isNewSupply
+        /// 表示该条不在旧供给里（真新内容），false 表示
+        /// 供给无新条目、轮换到供给内另一部，调用方应
+        /// 明示「暂无新剧，已为你换一条」。
+        case switchTo(index: Int, isNewSupply: Bool)
+        /// 新页只有当前剧一部：停原地但必须给「已是
+        /// 最新」反馈，不静默。
+        case keepCurrentLatest
+        /// 剧集模式正常播放中刷新：不把用户从锁定剧集
+        /// 里甩走，供给在后台换新并明示当前剧继续播。
+        case keepSeriesCurrent(hasNewSupply: Bool)
+    }
+
+    /// 刷新选条：推荐模式优先真新条目（不在旧供给里），
+    /// 其次异源条目（当前源整批坏时刷新能脱困），供给
+    /// 完全没变也轮换到另一部，绝不停在同一剧装刷新
+    /// 成功。剧集模式且当前集正常时保留锁定；当前集已
+    /// 失败时刷新按推荐模式换条脱困。当前剧不在新页时
+    /// 从新页首条开始。
+    static func refreshOutcome(oldIDs: [String],
+                               newIDs: [String],
+                               newSourceIDs: [UUID],
+                               currentID: String?,
+                               currentSourceID: UUID?,
+                               isSeriesMode: Bool,
+                               hasError: Bool) -> RefreshOutcome {
+        guard !newIDs.isEmpty else { return .keepCurrentLatest }
+        let oldSet = Set(oldIDs)
+        guard let currentID, newIDs.contains(currentID) else {
+            return .switchTo(index: 0,
+                             isNewSupply: !oldSet.contains(newIDs[0]))
+        }
+        if isSeriesMode, !hasError {
+            return .keepSeriesCurrent(
+                hasNewSupply: newIDs.contains { !oldSet.contains($0) })
+        }
+        let candidates = newIDs.indices.filter { newIDs[$0] != currentID }
+        guard !candidates.isEmpty else { return .keepCurrentLatest }
+        func isNew(_ index: Int) -> Bool {
+            !oldSet.contains(newIDs[index])
+        }
+        func isDifferentSource(_ index: Int) -> Bool {
+            guard let currentSourceID,
+                  newSourceIDs.indices.contains(index) else { return false }
+            return newSourceIDs[index] != currentSourceID
+        }
+        let tiers: [(Int) -> Bool] = [
+            { isNew($0) && isDifferentSource($0) },
+            { isNew($0) },
+            { isDifferentSource($0) },
+            { _ in true },
+        ]
+        for tier in tiers {
+            if let index = candidates.first(where: tier) {
+                return .switchTo(index: index, isNewSupply: isNew(index))
+            }
+        }
+        return .keepCurrentLatest
+    }
+
+    /// 进度条显隐：失败态或时长未知时不展示 0:00/0:00 假进度。
+    static func shouldShowPlaybackProgress(hasError: Bool,
+                                           duration: Double) -> Bool {
+        !hasError && duration.isFinite && duration > 0
+    }
+
+    /// 历史集名：集表未到（推荐模式 episode 为 nil）时按当前
+    /// 集号合成「第N集」，保证进度能写回历史；否则旧历史
+    /// （如最后一集）永远不被覆盖、每次重进都续到旧集（S6）。
+    static func historyEpisodeTitle(episodeTitle: String?,
+                                    episodeIndex: Int) -> String {
+        if let episodeTitle {
+            let trimmed = episodeTitle.trimmingCharacters(
+                in: .whitespacesAndNewlines)
+            // 总集数文案不是集名，写进历史会被续播误读/拒绝，
+            // 按当前集号合成。
+            let isTotalCount = !trimmed.contains("第")
+                && (trimmed.hasPrefix("全") || trimmed.hasPrefix("共")
+                    || trimmed.contains("更新至"))
+            if !trimmed.isEmpty, !isTotalCount {
+                return episodeTitle
+            }
+        }
+        return "第\(max(episodeIndex, 0) + 1)集"
     }
 
     // MARK: 播完

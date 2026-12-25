@@ -101,11 +101,15 @@ final class ShortDramaIsolationTests: XCTestCase {
     // MARK: 主页历史过滤（短剧不展示、数据不删）
 
     private func historyEntry(
-        _ media: MediaItem, source: SourceConfig
+        _ media: MediaItem, source: SourceConfig,
+        mode: HistoryPlaybackMode? = nil,
+        durationSeconds: Double = 100
     ) -> (record: HistoryRecord, source: SourceConfig) {
         (HistoryRecord(sourceId: source.id, sourceName: source.name,
                        item: media, episodeTitle: "第1集",
-                       positionSeconds: 10, durationSeconds: 100),
+                       positionSeconds: 10,
+                       durationSeconds: durationSeconds,
+                       playbackMode: mode),
          source)
     }
 
@@ -114,20 +118,23 @@ final class ShortDramaIsolationTests: XCTestCase {
             historyEntry(item("确认短剧", typeName: "短剧",
                               remarks: "全80集"), source: ordinary),
             historyEntry(item("长河落日", typeName: "电视剧",
-                              remarks: "全60集"), source: ordinary),
+                              remarks: "全60集"), source: ordinary,
+                         durationSeconds: 45 * 60),
             // 专用短剧源弱信号条目整源算短剧，主页历史同样过滤。
             historyEntry(item("都市夜归人", typeName: "都市",
                               remarks: "全80集"), source: dedicatedPlugin),
-            // 普通源 candidate 信号不足以定性，保留防误杀影视剧。
+            // 普通源 candidate：主页历史口径比首页条目更严，
+            // 不再保留（2026-12-23 真机漏检根因）。
             historyEntry(item("疑似条目", typeName: "短剧"),
                          source: ordinary),
             historyEntry(item("普通电影", typeName: "电影",
-                              remarks: "HD"), source: ordinary),
+                              remarks: "HD"), source: ordinary,
+                         durationSeconds: 110 * 60),
         ]
         XCTAssertEqual(
             ShortDramaIsolationPolicy.homeHistoryEntries(entries)
                 .map(\.record.item.title),
-            ["长河落日", "疑似条目", "普通电影"])
+            ["长河落日", "普通电影"])
         // 只过滤主页展示：入参历史本身不被删除/改动。
         XCTAssertEqual(entries.count, 5)
     }
@@ -147,6 +154,127 @@ final class ShortDramaIsolationTests: XCTestCase {
             ShortDramaIsolationPolicy.homeHistoryEntries(entries).isEmpty)
         XCTAssertTrue(
             ShortDramaIsolationPolicy.homeHistoryEntries([]).isEmpty)
+    }
+
+    func testHomeHistoryPlaybackModeTagging() {
+        // 打标为准：普通源弱信号条目在短剧 Tab 播过（标
+        // .shortDrama）主页一律不展示，不分源——真机漏检的
+        // 《被双双放鸽子》形态（普通源、信号弱、单集很短）。
+        let weakShort = item("被双双放鸽子，我们领证了",
+                             typeName: "都市", remarks: "更新至30集")
+        let entries = [
+            historyEntry(weakShort, source: ordinary,
+                         mode: .shortDrama, durationSeconds: 74),
+            // 同条目影视详情播（标 .series）且形态未确认：保留。
+            historyEntry(item("都市夜归人", typeName: "都市",
+                              remarks: "全40集"), source: ordinary,
+                         mode: .series, durationSeconds: 42 * 60),
+            // 已确认短剧形态哪怕从影视详情播，主页仍不展示。
+            historyEntry(item("确认短剧", typeName: "短剧",
+                              remarks: "全80集"), source: ordinary,
+                         mode: .series, durationSeconds: 90),
+        ]
+        XCTAssertEqual(
+            ShortDramaIsolationPolicy.homeHistoryEntries(entries)
+                .map(\.record.item.title),
+            ["都市夜归人"])
+        // 只过滤主页展示，历史数据本身不删：短剧 Tab 追剧与
+        // 历史总页读的是同一份 store.history，未被改动。
+        XCTAssertEqual(entries.count, 3)
+    }
+
+    func testFavoritesHistoryOpenFormUsesPlaybackModeTag() {
+        // A09：历史总页徽标与点按分流共用同一判定，播放模式
+        // 打标优先于条目形态信号。
+        let weakShort = item("被双双放鸽子，我们领证了",
+                             typeName: "都市", remarks: "更新至30集")
+        let weakRecord = historyEntry(
+            weakShort, source: ordinary,
+            mode: .shortDrama, durationSeconds: 74).record
+        // 普通源弱信号但已打标短剧：总页按短剧形态续播。
+        XCTAssertTrue(FavoritesOpenFormPolicy.isShortDrama(
+            item: weakShort, source: ordinary,
+            historyRecord: weakRecord))
+        // 同一条目无打标（收藏）：保持形态判定，不误判短剧。
+        XCTAssertFalse(FavoritesOpenFormPolicy.isShortDrama(
+            item: weakShort, source: ordinary, historyRecord: nil))
+        // 标影视且形态未确认：进影视详情。
+        let series = item("都市夜归人", typeName: "都市",
+                          remarks: "全40集")
+        let seriesRecord = historyEntry(
+            series, source: ordinary,
+            mode: .series, durationSeconds: 42 * 60).record
+        XCTAssertFalse(FavoritesOpenFormPolicy.isShortDrama(
+            item: series, source: ordinary,
+            historyRecord: seriesRecord))
+        // 标影视但已确认短剧形态：仍按短剧形态，不进详情。
+        let confirmed = item("确认短剧", typeName: "短剧",
+                             remarks: "全80集")
+        let confirmedRecord = historyEntry(
+            confirmed, source: ordinary,
+            mode: .series, durationSeconds: 90).record
+        XCTAssertTrue(FavoritesOpenFormPolicy.isShortDrama(
+            item: confirmed, source: ordinary,
+            historyRecord: confirmedRecord))
+        // 存量无标历史：保持形态判定（不借主页启发式改分流）。
+        let legacyRecord = historyEntry(
+            weakShort, source: ordinary,
+            mode: nil, durationSeconds: 74).record
+        XCTAssertFalse(FavoritesOpenFormPolicy.isShortDrama(
+            item: weakShort, source: ordinary,
+            historyRecord: legacyRecord))
+    }
+
+    func testHomeHistoryLegacyUntaggedHeuristics() {
+        // 存量无标：普通源短剧靠单集时长/集数形态识别，
+        // 典型影视剧（负向 typeName + 长时长）保留不误杀。
+        let entries = [
+            // 无短剧词、集数信号弱，但单集 74 秒 → 短剧。
+            historyEntry(item("被双双放鸽子，我们领证了",
+                              typeName: "都市", remarks: "更新至30集"),
+                         source: ordinary, durationSeconds: 74),
+            // 时长未知但全100集无负向形态 → 短剧。
+            historyEntry(item("百集小剧", typeName: "爱情",
+                              remarks: "全100集"),
+                         source: ordinary, durationSeconds: 0),
+            // 长剧：电视剧 + 全60集 + 单集 45 分钟 → 保留。
+            historyEntry(item("长河落日", typeName: "电视剧",
+                              remarks: "全60集"),
+                         source: ordinary, durationSeconds: 45 * 60),
+            // 电影：负向形态保护，哪怕时长异常短也不误杀。
+            historyEntry(item("短片集", typeName: "电影", remarks: "HD"),
+                         source: ordinary, durationSeconds: 8 * 60),
+            // 标题含短剧词、时长不短、无负向形态 → 短剧
+            // （模拟器实测漏检形态）。
+            historyEntry(item("短剧画江湖之不良人 第二季",
+                              typeName: "国产动漫", remarks: "更新至12集"),
+                         source: generalPlugin, durationSeconds: 20 * 60),
+            // 无信号普通剧集、时长正常 → 保留。
+            historyEntry(item("都市夜归人", typeName: "都市",
+                              remarks: "全40集"),
+                         source: ordinary, durationSeconds: 42 * 60),
+        ]
+        XCTAssertEqual(
+            ShortDramaIsolationPolicy.homeHistoryEntries(entries)
+                .map(\.record.item.title),
+            ["长河落日", "短片集", "都市夜归人"])
+    }
+
+    func testHistoryRecordLegacyDecodeWithoutPlaybackMode() throws {
+        // 旧版本落盘 JSON 无 playbackMode 字段：解码为 nil
+        // 不抛错（向后兼容），新记录往返保留打标。
+        let legacy = """
+        {"id":"00000000-0000-0000-0000-000000000001",        "sourceId":"00000000-0000-0000-0000-000000000002",        "sourceName":"普通源","item":{"id":"a","title":"旧剧"},        "episodeTitle":"第1集","positionSeconds":10,        "durationSeconds":100,"updatedAt":0}
+        """
+        let decoded = try JSONDecoder().decode(
+            HistoryRecord.self, from: Data(legacy.utf8))
+        XCTAssertNil(decoded.playbackMode)
+        var tagged = decoded
+        tagged.playbackMode = .shortDrama
+        let roundTrip = try JSONDecoder().decode(
+            HistoryRecord.self,
+            from: JSONEncoder().encode(tagged))
+        XCTAssertEqual(roundTrip.playbackMode, .shortDrama)
     }
 
     // MARK: 短剧 Tab 隔离（负向过滤 + candidate 收紧）

@@ -209,3 +209,27 @@ final class ShortDramaFullscreenTests: XCTestCase {
                                              totalEpisodes: 0))
     }
 }
+
+extension ShortDramaFullscreenTests {
+    /// 全屏安全区：geo inset 被 ignoresSafeArea 清零时兜底下限
+    /// 保顶栏在灵动岛以下、底栏在 Home 条以上；横屏尊重岛侧 inset。
+    func testChromeInsetsSafeAreaFallback() {
+        let portraitZero = ShortDramaFullscreenLogic.chromeInsets(
+            safeTop: 0, safeBottom: 0, safeLeading: 0, safeTrailing: 0,
+            isLandscape: false)
+        XCTAssertGreaterThanOrEqual(portraitZero.top, 54)
+        XCTAssertGreaterThanOrEqual(portraitZero.bottom, 24)
+        let portraitReal = ShortDramaFullscreenLogic.chromeInsets(
+            safeTop: 59, safeBottom: 34, safeLeading: 0, safeTrailing: 0,
+            isLandscape: false)
+        XCTAssertEqual(portraitReal.top, 63)
+        XCTAssertEqual(portraitReal.bottom, 34)
+        let landscape = ShortDramaFullscreenLogic.chromeInsets(
+            safeTop: 0, safeBottom: 21, safeLeading: 59, safeTrailing: 59,
+            isLandscape: true)
+        XCTAssertEqual(landscape.leading, 59)
+        XCTAssertEqual(landscape.trailing, 59)
+        XCTAssertEqual(landscape.bottom, 21)
+        XCTAssertLessThan(landscape.top, portraitZero.top)
+    }
+}

@@ -596,7 +596,9 @@ final class FSPlayerEngine: ObservableObject, PlayerEngine {
         guard let api, handleId != 0 else { return }
         let ok = api.switchHWDec(handleId, enabled ? 1 : 0) != 0
         if ok {
-            activeDecodeMode = enabled ? "VT硬解" : "软解"
+            // switchHWDec 成功只说明偏好已下发；真实解码器以
+            // monitor.vdecoder 回报为准，未回报前不冒充硬/软解。
+            activeDecodeMode = "解码检测中"
         }
     }
 
@@ -856,8 +858,7 @@ final class FSPlayerEngine: ObservableObject, PlayerEngine {
         #endif
         activeDecodeMode = Self.decodeModeLabel(
             vdecoder: raw,
-            isSimulator: isSim,
-            hardwareDecodePreferred: AppStore.shared.settings.mpvHardwareDecode
+            isSimulator: isSim
         )
     }
 
@@ -936,19 +937,21 @@ final class FSPlayerEngine: ObservableObject, PlayerEngine {
 
 extension FSPlayerEngine {
     /// 将 FSPlayer `monitor.vdecoder` 真实值（硬解为 `avcodec-hw x.y.z`，软解为 `avcodec x.y.z`）映射为解码模式标签。
+    /// 空/N/A 表示尚未测到真实解码器，显示检测中，绝不按
+    /// 硬解偏好推测。模拟器无 VideoToolbox，实测值即使带
+    /// hw 标记也如实显示软解。
     static func decodeModeLabel(vdecoder: String?,
-                                isSimulator: Bool,
-                                hardwareDecodePreferred: Bool) -> String {
-        if isSimulator { return "软解" }
+                                isSimulator: Bool) -> String {
         let lower = (vdecoder ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
+        if lower.isEmpty || lower == "n/a" {
+            return "解码检测中"
+        }
+        if isSimulator { return "软解" }
         if lower.contains("-hw") || lower.contains("videotoolbox") {
             return "VT硬解"
         }
-        if !lower.isEmpty && lower != "n/a" {
-            return "软解"
-        }
-        return hardwareDecodePreferred ? "VT硬解" : "软解"
+        return "软解"
     }
 }

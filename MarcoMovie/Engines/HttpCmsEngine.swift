@@ -132,7 +132,7 @@ final class HttpCmsEngine: SourceEngine {
               var components = URLComponents(string: trimmed),
               components.scheme == "http" || components.scheme == "https",
               components.host != nil else {
-            throw EngineError.invalidConfig("api 不是合法的 http(s) 地址：\(api)")
+            throw EngineError.invalidConfig("api 不是合法的 http(s) 地址（\(SensitiveDataRedactor.displayHost(for: api))）")
         }
         var items = components.queryItems ?? []
         // 同名参数以本次请求为准，避免 api 自带 ac 与请求 ac 冲突。
@@ -141,7 +141,7 @@ final class HttpCmsEngine: SourceEngine {
         items.append(contentsOf: query.map { URLQueryItem(name: $0.0, value: $0.1) })
         components.queryItems = items
         guard let url = components.url else {
-            throw EngineError.invalidConfig("api 拼接失败：\(api)")
+            throw EngineError.invalidConfig("api 拼接失败（\(SensitiveDataRedactor.displayHost(for: api))）")
         }
         return url
     }

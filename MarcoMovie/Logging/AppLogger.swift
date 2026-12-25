@@ -99,7 +99,13 @@ final class AppLogger: ObservableObject {
 
     func log(_ tag: String, _ message: String) {
         let ts = Self.formatTimestamp()
-        let line = "[\(ts)] [\(tag)] \(message)"
+        // 写入前脱敏（A13）：完整 URL host 化、短参数名等凭据遮蔽，
+        // 环形缓冲与落盘文件都不存原文；换行压平防伪造日志行，单行封顶。
+        var safe = SensitiveDataRedactor.redactLogText(message)
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+        if safe.count > 4000 { safe = String(safe.prefix(4000)) + "…[截断]" }
+        let line = "[\(ts)] [\(tag)] \(safe)"
 
         var shouldScheduleUI = false
         ringLock.lock()
@@ -193,21 +199,22 @@ final class AppLogger: ObservableObject {
         log("LOG", "日志已清空")
     }
 
+    /// 全量日志文本一律脱敏返回：新写入已脱敏，旧版本遗留的原始
+    /// 日志文件读出时再过一遍，不给任何调用方原文。
     func allText() -> String {
         flushSync()
         if let text = try? String(contentsOf: fileURL, encoding: .utf8), !text.isEmpty {
-            return text
+            return SensitiveDataRedactor.redactLogText(text)
         }
         ringLock.lock()
         let snap = currentRingLocked()
         ringLock.unlock()
-        return snap.joined(separator: "\n")
+        return SensitiveDataRedactor.redactLogText(snap.joined(separator: "\n"))
     }
 
-    /// 导出/复制专用脱敏文本：日志含全 URL 与请求头，可能带 token/Cookie，
-    /// 离开本机前一律脱敏（本机日志页查看仍为原文）。
+    /// 导出/复制专用脱敏文本（与 allText 同口径，保留旧入口）。
     func redactedAllText() -> String {
-        SensitiveDataRedactor.redactLogText(allText())
+        allText()
     }
 
     /// 写脱敏日志到临时文件供分享，绝不直接分享原始日志文件。
@@ -309,7 +316,8 @@ struct LogView: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 2) {
                         ForEach(Array(logger.lines.enumerated()), id: \.offset) { pair in
-                            Text(pair.element)
+                            // 日志页展示也脱敏（截图分享不泄漏完整地址/参数）。
+                            Text(SensitiveDataRedactor.redactLogText(pair.element))
                                 .font(.system(size: 12, design: .monospaced))
                                 .foregroundColor(MMDesign.textSecondary)
                                 .frame(maxWidth: .infinity, alignment: .leading)

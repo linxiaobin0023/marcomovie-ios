@@ -1,6 +1,67 @@
 import SwiftUI
 import UIKit
 
+/// 首页下拉刷新反馈态（Blind Press 复按 2026-12-25）：旧浮层挂在
+/// ScrollView 上 + glassEffect 压海报，截图 39/44 里与 Hero 类型行
+/// 重叠、faint 无字。改为挂 NavigationStack 顶部（安全区下沿，
+/// 避开 Hero 底部类型行）、实心墨色胶囊白/黑字，Hero 贴顶不变。
+enum HomeRefreshFeedback: Equatable {
+    case refreshing
+    case done
+    case failed
+
+    var text: String {
+        switch self {
+        case .refreshing: return "正在刷新"
+        case .done: return "已刷新"
+        case .failed: return "刷新失败，先看现在的"
+        }
+    }
+}
+
+/// Hero 文案去重纯逻辑：源数据常把类型重复塞进 meta 与标签串
+/// （如 meta「电视剧」+ 标签串再来「电视剧」，或「剧情·剧情」），
+/// 展示层按序去重、标签串再剔除已在 meta 行出现的词；
+/// 描述是散文（非短标签串）时原样保留，不动正文。
+enum HeroTextPolicy {
+    /// meta 行（年·地区·类型）：去空白、去空、按序去重。
+    static func dedupedParts(_ parts: [String?]) -> [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for part in parts {
+            let value = (part ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !value.isEmpty, seen.insert(value).inserted else { continue }
+            result.append(value)
+        }
+        return result
+    }
+
+    /// 「国产剧 / 连续剧 / 剧情 / …」式标签串去重并剔除 meta 已有词；
+    /// 不是短标签串（无斜杠/词太长/词太少）按散文原样返回。
+    /// 全部被剔除时返回空串，调用方整行隐藏。
+    static func dedupedTagDescription(_ description: String,
+                                      excluding excluded: [String] = []) -> String {
+        let trimmed = description
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.contains("/") else { return description }
+        let tokens = trimmed.split(separator: "/").map {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard tokens.count >= 3,
+              tokens.allSatisfy({ !$0.isEmpty && $0.count <= 12 })
+        else { return description }
+        var seen = Set(excluded
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty })
+        var result: [String] = []
+        for token in tokens where seen.insert(token).inserted {
+            result.append(token)
+        }
+        return result.joined(separator: " / ")
+    }
+}
+
 /// 首页与分类数据二级 SWR 缓存（内存 + 磁盘快照）：
 /// 切源、切分类、冷启动 1 帧内瞬出上次内容，过期数据在后台静默刷新。
 final class HomeDataCache {
@@ -116,6 +177,11 @@ struct HomeView: View {
     @State private var loadMoreToken = 0
     /// 加载失败单独态（与「暂无内容」空态区分，带重试）。
     @State private var loadFailure: String? = nil
+    /// 下拉刷新可见反馈（复按：Hero 贴顶时系统刷新指示被
+    /// 压住、内容不变时用户以为没触发）。刷新真走网络
+    /// （force），此处明示进行中/完成/失败，自动消失。
+    @State private var refreshFeedback: HomeRefreshFeedback? = nil
+    @State private var lastReloadFailed = false
     /// 接着看点按目标：主页历史已过滤短剧条目，只进影视详情。
     @State private var continueDetailTarget: ContinueDetailTarget?
 
@@ -355,7 +421,9 @@ struct HomeView: View {
                     if store.currentSource == nil {
                         // 无源空状态对齐安卓：文案 + 导入入口 + 推荐榜单
                         VStack(alignment: .leading, spacing: 0) {
-                            Text("尚未导入片源配置，可先导入订阅源或查看推荐榜单")
+                            Text(store.allSourcesDisabled
+                                 ? "所有源都已停用，启用任意一个源后即可继续观看"
+                                 : "尚未导入片源配置，可先导入订阅源或查看推荐榜单")
                                 .font(.subheadline)
                                 .foregroundColor(MMDesign.textSecondary)
                                 .padding(.horizontal, MMDesign.Space.page)
@@ -365,6 +433,23 @@ struct HomeView: View {
                                     .transition(.mmFloatUp)
                                     .padding(.horizontal, MMDesign.Space.page)
                                     .padding(.top, 16)
+                            }
+                            if store.allSourcesDisabled {
+                                NavigationLink { SourceListView() } label: {
+                                    Text("去启用源")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundColor(MMDesign.onInk)
+                                        .multilineTextAlignment(.center)
+                                        .padding(.horizontal, 28)
+                                        .padding(.vertical, 10)
+                                        .frame(minHeight: 54)
+                                        .background(MMDesign.ink, in: Capsule())
+                                        .contentShape(Capsule())
+                                }
+                                .buttonStyle(MMPressStyle(scale: 0.98))
+                                .padding(.horizontal, MMDesign.Space.page)
+                                .padding(.top, 16)
+                                .accessibilityHint("打开源管理启用一个源")
                             }
                             Button { showImport = true } label: {
                                 Text("导入订阅源")
@@ -438,7 +523,15 @@ struct HomeView: View {
                 }
                 .padding(.bottom, MMDesign.Layout.pageBottomInset)
             }
-            .refreshable { await reload(force: true) }
+            .refreshable {
+                refreshFeedback = .refreshing
+                await reload(force: true)
+                refreshFeedback = lastReloadFailed ? .failed : .done
+                try? await Task.sleep(nanoseconds: 1_600_000_000)
+                if refreshFeedback != .refreshing {
+                    refreshFeedback = nil
+                }
+            }
             // Hero 沉浸到屏幕顶端：忽略顶部安全区，海报从状态栏
             // 之下延伸（状态栏叠加在海报上）；无 Hero 时保留安全区，
             // 问候头不被状态栏压住。
@@ -513,6 +606,50 @@ struct HomeView: View {
                         DetailView(item: target.item, source: target.source)
                     }
                 } label: { EmptyView() }.hidden()
+            }
+        }
+        // 刷新浮层挂导航栈顶部（安全区下沿居中），不随 ScrollView
+        // 内容走、不压 Hero 底部类型行；实心墨色胶囊保证压海报
+        // 也读得清（深色白底黑字/浅色黑底白字，D4 黑白灰）。
+        // Hero 贴顶不变，浮层只是 transient 覆盖且不拦点按。
+        .overlay(alignment: .top) {
+            if let refreshFeedback {
+                HStack(spacing: 8) {
+                    if refreshFeedback == .refreshing {
+                        ProgressView()
+                            .tint(MMDesign.onInk)
+                            .scaleEffect(0.85)
+                            .accessibilityHidden(true)
+                    } else {
+                        Image(systemName: refreshFeedback == .done
+                              ? "checkmark" : "exclamationmark.triangle")
+                            .font(.footnote.weight(.semibold))
+                            .accessibilityHidden(true)
+                    }
+                    Text(refreshFeedback.text)
+                        .font(.footnote.weight(.semibold))
+                }
+                .foregroundColor(MMDesign.onInk)
+                .padding(.horizontal, 16)
+                .frame(minHeight: 40)
+                .background(MMDesign.ink.opacity(0.92), in: Capsule())
+                .overlay(Capsule()
+                    .strokeBorder(MMDesign.onInk.opacity(0.14), lineWidth: 0.5))
+                .shadow(color: .black.opacity(0.25), radius: 14, y: 6)
+                .padding(.top, 10)
+                .allowsHitTesting(false)
+                .transition(MMDesign.Motion.reduceMotion
+                            ? .opacity
+                            : .opacity.combined(with: .offset(y: -8)))
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(refreshFeedback.text)
+            }
+        }
+        .mmAnimation(MMDesign.Motion.spring, value: refreshFeedback)
+        .onChange(of: refreshFeedback) { feedback in
+            if let feedback {
+                UIAccessibility.post(notification: .announcement,
+                                     argument: feedback.text)
             }
         }
     }
@@ -846,7 +983,7 @@ struct HomeView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("检测到剪贴板链接")
                     .font(.subheadline.weight(.semibold))
-                Text(clipboardURL ?? "")
+                Text(SensitiveDataRedactor.displayHost(for: clipboardURL))
                     .font(.caption)
                     .foregroundColor(MMDesign.textSecondary)
                     .lineLimit(2)
@@ -1100,6 +1237,7 @@ struct HomeView: View {
             SourceHealthTracker.shared.record(sourceId: source.id, elapsedMs: elapsedMs, succeeded: !result.items.isEmpty)
             // 代际+源+指纹三校验：切源/改配/新刷新后旧结果整批丢弃。
             guard generation == loadGeneration, isStillCurrent(source) else { return }
+            lastReloadFailed = false
             // 空结果不覆盖已有海报（源站偶发空返回 != 真没内容）。
             if result.items.isEmpty, !visibleHomeItems.isEmpty {
                 loadFailure = nil
@@ -1115,6 +1253,7 @@ struct HomeView: View {
             let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000
             SourceHealthTracker.shared.record(sourceId: source.id, elapsedMs: elapsedMs, succeeded: false)
             guard generation == loadGeneration, isStillCurrent(source) else { return }
+            lastReloadFailed = true
             AppLogger.shared.log("HOME", "源 \(source.name) 首页加载失败: \(error.localizedDescription)")
             // 失败单独态（带重试），不与「暂无内容」混同；有缓存上屏时静默。
             if !hasDisplayedCache {
@@ -1365,10 +1504,15 @@ private struct HeroCarouselView: View {
     @State private var heroAutoAdvancing = false
 
     private func heroAccessibilityLabel(_ item: MediaItem) -> String {
-        var parts = [item.title]
-        parts += [item.year, item.area, item.typeName].compactMap { $0 }.filter { !$0.isEmpty }
+        let meta = HeroTextPolicy.dedupedParts(
+            [item.year, item.area, item.typeName])
+        var parts = [item.title] + meta
         if let remarks = item.remarks, !remarks.isEmpty { parts.append(remarks) }
-        if let description = item.description, !description.isEmpty { parts.append(description) }
+        if let description = item.description, !description.isEmpty {
+            let deduped = HeroTextPolicy.dedupedTagDescription(
+                description, excluding: meta)
+            if !deduped.isEmpty { parts.append(deduped) }
+        }
         return parts.joined(separator: "，")
     }
 
@@ -1402,8 +1546,8 @@ private struct HeroCarouselView: View {
                                     .fixedSize(horizontal: false, vertical: true)
                                     .shadow(color: .black.opacity(0.75), radius: 10, y: 2)
                                     .padding(.top, 10)
-                                let meta = [item.year, item.area, item.typeName]
-                                    .compactMap { $0 }.filter { !$0.isEmpty }
+                                let meta = HeroTextPolicy.dedupedParts(
+                                    [item.year, item.area, item.typeName])
                                 if !meta.isEmpty {
                                     Text(meta.joined(separator: " · "))
                                         .font(.footnote.weight(.medium))
@@ -1412,8 +1556,14 @@ private struct HeroCarouselView: View {
                                         .shadow(color: .black.opacity(0.7), radius: 6, y: 1)
                                         .padding(.top, 7)
                                 }
-                                if let description = item.description, !description.isEmpty {
-                                    Text(description)
+                                // 标签串去重并剔除 meta 已有词（防「电视剧」
+                                // 两行重复）；散文描述原样，空则整行隐藏。
+                                let heroDescription = item.description.map {
+                                    HeroTextPolicy.dedupedTagDescription(
+                                        $0, excluding: meta)
+                                } ?? ""
+                                if !heroDescription.isEmpty {
+                                    Text(heroDescription)
                                         .font(.footnote).lineSpacing(4)
                                         .foregroundColor(.white.opacity(0.88))
                                         .shadow(color: .black.opacity(0.7), radius: 6, y: 1)

@@ -284,6 +284,21 @@ final class ShortDramaDataLayerTests: XCTestCase {
                                        sourceSetFingerprint: "other"), .miss)
         XCTAssertEqual(policy.decision(snapshot: nil, now: now,
                                        sourceSetFingerprint: "fp"), .miss)
+        // 封面几乎全缺的大快照是坏快照：fresh 期内也强制重召回。
+        var broken = snapshot
+        broken.items = (0..<30).map {
+            ShortDramaItem(dedupKey: "k\($0)", title: "剧\($0)",
+                           posterURL: nil, remarks: nil, year: nil,
+                           episodeCount: nil, isFinished: false, score: 60,
+                           signals: [], entries: [], firstSeenIndex: $0)
+        }
+        XCTAssertEqual(policy.decision(snapshot: broken, now: now,
+                                       sourceSetFingerprint: "fp"), .miss)
+        broken.items[0].posterURL = "https://pic.example.com/a.jpg"
+        broken.items[1].posterURL = "https://pic.example.com/b.jpg"
+        broken.items[2].posterURL = "https://pic.example.com/c.jpg"
+        XCTAssertEqual(policy.decision(snapshot: broken, now: now,
+                                       sourceSetFingerprint: "fp"), .fresh)
     }
 
     // MARK: 聚合器（合成提供方）

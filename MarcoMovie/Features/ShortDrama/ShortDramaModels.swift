@@ -729,6 +729,14 @@ struct ShortDramaCachePolicy: Equatable {
         guard let snapshot,
               snapshot.sourceSetFingerprint == sourceSetFingerprint,
               !snapshot.items.isEmpty else { return .miss }
+        // 封面几乎全缺的快照视为坏快照（域名策略误杀期烘焙的 nil
+        // 封面会 fresh 30 分钟不自愈，剧场全占位）：强制重召回。
+        if snapshot.items.count >= 20 {
+            let withPoster = snapshot.items.filter {
+                !($0.posterURL ?? "").isEmpty
+            }.count
+            if withPoster * 10 < snapshot.items.count { return .miss }
+        }
         let age = now.timeIntervalSince(snapshot.storedAt)
         if age < 0 { return .miss }
         if age <= freshTTL { return .fresh }

@@ -249,13 +249,19 @@ final class ShortDramaLiveProvider: ShortDramaFeedProviding {
                 else { return nil }
                 let history = store.historyRecord(itemId: entry.item.id,
                                                   sourceId: source.id)
+                // 续播集号与秒数同源定位（UX-01）：Feed 首条与
+                // 剧场海报共用本组装，解析不到集号回首集零秒。
+                let resume = ShortDramaFeedLogic.resumePlacement(
+                    episodeTitle: history?.episodeTitle,
+                    positionSeconds: history?.positionSeconds,
+                    totalEpisodes: card.episodeCount)
                 return ShortDramaFeedItem(
                     id: "\(source.id.uuidString)|\(entry.item.id)",
                     source: source,
                     item: entry.item,
-                    episodeIndex: 0,
+                    episodeIndex: resume.episodeIndex,
                     totalEpisodes: card.episodeCount,
-                    resumeSeconds: history?.positionSeconds ?? 0)
+                    resumeSeconds: resume.resumeSeconds)
             })
     }
 

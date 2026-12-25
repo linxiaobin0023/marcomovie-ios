@@ -189,6 +189,108 @@ final class ShortDramaFeedLogicTests: XCTestCase {
             .stayWithError)
     }
 
+    // MARK: 批次1三项（UX-01 / A02 / A03）
+
+    func testResumePlacementKeepsEpisodeAndSecondsTogether() {
+        typealias L = ShortDramaFeedLogic
+        // 历史第30集90秒：集号与秒数同集续播。
+        XCTAssertEqual(
+            L.resumePlacement(episodeTitle: "第30集",
+                              positionSeconds: 90,
+                              totalEpisodes: 80),
+            .init(episodeIndex: 29, resumeSeconds: 90))
+        // 集名解析不到：回首集且秒数归零，不错位 seek。
+        XCTAssertEqual(
+            L.resumePlacement(episodeTitle: "正片",
+                              positionSeconds: 90,
+                              totalEpisodes: 80),
+            .init(episodeIndex: 0, resumeSeconds: 0))
+        XCTAssertEqual(
+            L.resumePlacement(episodeTitle: nil,
+                              positionSeconds: 90,
+                              totalEpisodes: nil),
+            .init(episodeIndex: 0, resumeSeconds: 0))
+        // 集号超出已知总集数（供给变更）：同样回首集零秒。
+        XCTAssertEqual(
+            L.resumePlacement(episodeTitle: "第90集",
+                              positionSeconds: 90,
+                              totalEpisodes: 80),
+            .init(episodeIndex: 0, resumeSeconds: 0))
+        // 无历史秒数：集号保留、秒数零。
+        XCTAssertEqual(
+            L.resumePlacement(episodeTitle: "第12集",
+                              positionSeconds: nil,
+                              totalEpisodes: nil),
+            .init(episodeIndex: 11, resumeSeconds: 0))
+    }
+
+    func testAutoSkipChainResolveSuccessDoesNotResetCap() {
+        typealias L = ShortDramaFeedLogic
+        // 连续「解析成功+播放失败」：解析不清零，跳满8次后
+        // 第9条失败停错误卡，不连跳整页。
+        var skips = 0
+        var failed: Set<Int> = []
+        for index in 0..<9 {
+            skips = L.consecutiveAutoSkips(after: .resolved,
+                                           current: skips)
+            failed.insert(index)
+            let action = L.failureAction(
+                current: index, count: 20, failed: failed,
+                consecutiveAutoSkips: skips, manual: false)
+            if index < 8 {
+                XCTAssertEqual(action, .autoSkip(to: index + 1),
+                               "第\(index + 1)条失败应自动跳过")
+                skips = L.consecutiveAutoSkips(after: .autoSkipped,
+                                               current: skips)
+            } else {
+                XCTAssertEqual(action, .stayWithError,
+                               "跳满上限后应停错误卡")
+            }
+        }
+        XCTAssertEqual(skips, 8)
+        // 首帧确认与手动切条才清零。
+        XCTAssertEqual(
+            L.consecutiveAutoSkips(after: .firstFrame, current: skips), 0)
+        XCTAssertEqual(
+            L.consecutiveAutoSkips(after: .manualNavigation,
+                                   current: skips), 0)
+        XCTAssertEqual(
+            L.consecutiveAutoSkips(after: .resolved, current: skips), 8)
+    }
+
+    func testEmptyFirstPageContinuesThenPreservesExisting() {
+        typealias L = ShortDramaFeedLogic
+        // 首批空且有 cursor：自动续拉后续批次。
+        XCTAssertEqual(
+            L.emptyFirstPageAction(itemCount: 0, nextCursor: "8",
+                                   hasExistingItems: false,
+                                   fetchAttempts: 1),
+            .fetchNext(cursor: "8"))
+        // 续拉到有供给：用该页。
+        XCTAssertEqual(
+            L.emptyFirstPageAction(itemCount: 12, nextCursor: "24",
+                                   hasExistingItems: false,
+                                   fetchAttempts: 2),
+            .usePage)
+        // 耗尽仍为空：已有内容保留旧 Feed，本无内容才空态。
+        XCTAssertEqual(
+            L.emptyFirstPageAction(itemCount: 0, nextCursor: nil,
+                                   hasExistingItems: true,
+                                   fetchAttempts: 3),
+            .preserveExisting)
+        XCTAssertEqual(
+            L.emptyFirstPageAction(itemCount: 0, nextCursor: nil,
+                                   hasExistingItems: false,
+                                   fetchAttempts: 3),
+            .showEmpty)
+        // cursor 不推进也防无限续拉：达上限按耗尽处置。
+        XCTAssertEqual(
+            L.emptyFirstPageAction(itemCount: 0, nextCursor: "8",
+                                   hasExistingItems: true,
+                                   fetchAttempts: 32),
+            .preserveExisting)
+    }
+
     func testEndedAdvancesOrLoops() {
         XCTAssertEqual(
             ShortDramaFeedLogic.endedAction(current: 1, count: 4, failed: [2]),
@@ -727,6 +829,9 @@ final class ShortDramaSeriesModeModelTests: XCTestCase {
         }
         func resolvePlayable(_ item: ShortDramaFeedItem) async throws
             -> PlayResult {
+            // 延迟失败模拟正常播放中切集：恒即时失败会触发
+            // 同剧连败脱困（复按 B1 新行为），导航断言无从测。
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
             throw EngineError.network("synthetic")
         }
         func episodes(for item: ShortDramaFeedItem) async throws
@@ -884,5 +989,637 @@ final class ShortDramaSeriesModeModelTests: XCTestCase {
         model.handleSwipe(direction: 1)
         XCTAssertEqual(model.toast, "已是最新集 · 点左上角返回回推荐")
         XCTAssertEqual(model.currentItem?.episodeIndex, 2)
+    }
+}
+
+/// 首段分片预拉策略与健康门控（2026-12-24）。
+final class ShortDramaSegmentPrefetchTests: XCTestCase {
+    func testPolicyByNetworkClass() {
+        let wifi = ShortDramaSegmentPrefetchPolicy.plan(network: .wifi)
+        XCTAssertEqual(wifi?.maxSegments, 3)
+        XCTAssertEqual(wifi?.byteCap, 4 * 1024 * 1024)
+        let cell = ShortDramaSegmentPrefetchPolicy.plan(network: .cellular)
+        XCTAssertEqual(cell?.maxSegments, 1)
+        XCTAssertEqual(cell?.byteCap, 1024 * 1024)
+        XCTAssertEqual(ShortDramaSegmentPrefetchPolicy.plan(network: .unknown),
+                       cell)
+        XCTAssertNil(ShortDramaSegmentPrefetchPolicy.plan(network: .lowData))
+    }
+
+    func testHealthGate() throws {
+        let plan = try XCTUnwrap(
+            ShortDramaSegmentPrefetchPolicy.plan(network: .wifi))
+        XCTAssertFalse(ShortDramaSegmentPrefetchPolicy.shouldStart(
+            plan: plan, hasFirstFrame: false, isBuffering: false,
+            isPlaying: true, healthySeconds: 10))
+        XCTAssertFalse(ShortDramaSegmentPrefetchPolicy.shouldStart(
+            plan: plan, hasFirstFrame: true, isBuffering: true,
+            isPlaying: true, healthySeconds: 10))
+        XCTAssertFalse(ShortDramaSegmentPrefetchPolicy.shouldStart(
+            plan: plan, hasFirstFrame: true, isBuffering: false,
+            isPlaying: false, healthySeconds: 10))
+        XCTAssertFalse(ShortDramaSegmentPrefetchPolicy.shouldStart(
+            plan: plan, hasFirstFrame: true, isBuffering: false,
+            isPlaying: true, healthySeconds: 1.9))
+        XCTAssertTrue(ShortDramaSegmentPrefetchPolicy.shouldStart(
+            plan: plan, hasFirstFrame: true, isBuffering: false,
+            isPlaying: true, healthySeconds: 2))
+    }
+
+    @MainActor
+    func testCoordinatorWaitsForHealthAndCancelStops() async throws {
+        let coordinator = ShortDramaPrewarmCoordinator(
+            resolve: { _ in PlayResult(url: "https://cdn.example.com/a.m3u8") },
+            episodes: { _ in [] })
+        var fired: [String] = []
+        var cancelled = 0
+        coordinator.segmentPrefetcher = { result, _ in fired.append(result.url) }
+        coordinator.segmentPrefetchCanceller = { cancelled += 1 }
+        // 当前集缓冲中：健康门控不放行。
+        coordinator.healthProvider = {
+            (hasFirstFrame: true, isBuffering: true, isPlaying: true)
+        }
+        coordinator.scheduleSegmentPrefetch(
+            result: PlayResult(url: "https://cdn.example.com/a.m3u8"),
+            network: .wifi)
+        try await Task.sleep(nanoseconds: 1_200_000_000)
+        XCTAssertTrue(fired.isEmpty, "卡顿时不应启动分片预拉")
+        // 取消后即使恢复健康也不再启动。
+        coordinator.cancelSegmentPrefetch()
+        XCTAssertEqual(cancelled, 1)
+        coordinator.healthProvider = {
+            (hasFirstFrame: true, isBuffering: false, isPlaying: true)
+        }
+        try await Task.sleep(nanoseconds: 2_600_000_000)
+        XCTAssertTrue(fired.isEmpty, "取消后不应再启动")
+        // 健康持续达标后启动一次；低数据永不启动。
+        coordinator.scheduleSegmentPrefetch(
+            result: PlayResult(url: "https://cdn.example.com/b.m3u8"),
+            network: .wifi)
+        try await Task.sleep(nanoseconds: 2_800_000_000)
+        XCTAssertEqual(fired, ["https://cdn.example.com/b.m3u8"])
+        coordinator.scheduleSegmentPrefetch(
+            result: PlayResult(url: "https://cdn.example.com/c.m3u8"),
+            network: .lowData)
+        try await Task.sleep(nanoseconds: 600_000_000)
+        XCTAssertEqual(fired.count, 1, "低数据不应分片预拉")
+    }
+}
+
+// MARK: - B1 整批供给失败换源 / 重试有界 / S4 失败态 / S6 续播
+
+final class ShortDramaSupplyEscapeLogicTests: XCTestCase {
+
+    func testSupplyEscapeJumpsToDifferentSourceAfterThreeFailures() {
+        typealias L = ShortDramaFeedLogic
+        let a = UUID(), b = UUID()
+        // 同源连败 3 条：第 4 条同源不跳，直接跳异源条目。
+        XCTAssertEqual(
+            L.supplyEscapeAction(
+                current: 2, sourceIDs: [a, a, a, a, b],
+                failed: [0, 1, 2], sameSourceStreak: 3,
+                consecutiveAutoSkips: 2, hasNextCursor: true),
+            .jumpToDifferentSource(4))
+        // 异源条目已失败则跳过它找下一个异源。
+        XCTAssertEqual(
+            L.supplyEscapeAction(
+                current: 2, sourceIDs: [a, a, a, b, b],
+                failed: [0, 1, 2, 3], sameSourceStreak: 3,
+                consecutiveAutoSkips: 2, hasNextCursor: false),
+            .jumpToDifferentSource(4))
+        // 向前无异源时回绕到前面未试过的异源条目。
+        XCTAssertEqual(
+            L.supplyEscapeAction(
+                current: 3, sourceIDs: [b, a, a, a],
+                failed: [1, 2, 3], sameSourceStreak: 3,
+                consecutiveAutoSkips: 2, hasNextCursor: false),
+            .jumpToDifferentSource(0))
+    }
+
+    func testSupplyEscapeLoadsNextBatchWhenNoDifferentSourceLoaded() {
+        typealias L = ShortDramaFeedLogic
+        let a = UUID()
+        XCTAssertEqual(
+            L.supplyEscapeAction(
+                current: 2, sourceIDs: [a, a, a, a],
+                failed: [0, 1, 2], sameSourceStreak: 3,
+                consecutiveAutoSkips: 2, hasNextCursor: true),
+            .loadNextBatch)
+        // 拉批次数有界：达上限不再召回。
+        XCTAssertEqual(
+            L.supplyEscapeAction(
+                current: 2, sourceIDs: [a, a, a, a],
+                failed: [0, 1, 2], sameSourceStreak: 3,
+                consecutiveAutoSkips: 2, hasNextCursor: true,
+                batchAttempts: L.maxSupplyEscapeBatchAttempts),
+            .none)
+        // 无下一批且无异源：走原自动跳过/错误卡，不空转。
+        XCTAssertEqual(
+            L.supplyEscapeAction(
+                current: 2, sourceIDs: [a, a, a, a],
+                failed: [0, 1, 2], sameSourceStreak: 3,
+                consecutiveAutoSkips: 2, hasNextCursor: false),
+            .none)
+    }
+
+    func testSupplyEscapeRespectsThresholdAndAutoSkipCap() {
+        typealias L = ShortDramaFeedLogic
+        let a = UUID(), b = UUID()
+        // 连败未达阈值不换供给（单条坏集走普通跳过）。
+        XCTAssertEqual(
+            L.supplyEscapeAction(
+                current: 1, sourceIDs: [a, a, b],
+                failed: [0, 1], sameSourceStreak: 2,
+                consecutiveAutoSkips: 1, hasNextCursor: true),
+            .none)
+        // 连续自动跳过达上限 8：换供给也不再推进，停错误卡。
+        XCTAssertEqual(
+            L.supplyEscapeAction(
+                current: 2, sourceIDs: [a, a, a, b],
+                failed: [0, 1, 2], sameSourceStreak: 3,
+                consecutiveAutoSkips: 8, hasNextCursor: true),
+            .none)
+    }
+
+    func testManualRetryIsBounded() {
+        typealias L = ShortDramaFeedLogic
+        XCTAssertEqual(L.retryDecision(attemptsSoFar: 0), .retry(attempt: 1))
+        XCTAssertEqual(L.retryDecision(attemptsSoFar: 1), .retry(attempt: 2))
+        XCTAssertEqual(
+            L.retryDecision(attemptsSoFar: L.maxManualRetriesPerItem),
+            .giveUpAndEscape)
+        // 解析超时 + 首帧总期限有界，不再约 20 秒回错误卡。
+        XCTAssertLessThan(
+            L.retryResolveTimeoutSeconds
+                + L.retryFirstFrameDeadlineSeconds, 20)
+    }
+
+    func testEpisodeStatusTextIsHonestWhenFailed() {
+        typealias L = ShortDramaFeedLogic
+        // 失败态：不写播放中（S4 选集面板假状态）。
+        XCTAssertEqual(
+            L.episodeStatusText(isCurrent: true, isWatched: false,
+                                hasError: true, isPlaying: false,
+                                hasFirstFrame: false, isResolving: false),
+            "播放失败")
+        XCTAssertEqual(
+            L.episodeAccessibilitySuffix(
+                isCurrent: true, isWatched: false, hasError: true,
+                isPlaying: false, hasFirstFrame: false,
+                isResolving: false),
+            "，播放失败")
+        // 真正在播才写播放中；暂停/加载如实写。
+        XCTAssertEqual(
+            L.episodeStatusText(isCurrent: true, isWatched: false,
+                                hasError: false, isPlaying: true,
+                                hasFirstFrame: true, isResolving: false),
+            "播放中")
+        // 当前集已出首帧暂停在开头：写已暂停，不写未播放。
+        XCTAssertEqual(
+            L.episodeStatusText(isCurrent: true, isWatched: false,
+                                hasError: false, isPlaying: false,
+                                hasFirstFrame: true, isResolving: false),
+            "已暂停")
+        XCTAssertEqual(
+            L.episodeStatusText(isCurrent: true, isWatched: false,
+                                hasError: false, isPlaying: false,
+                                hasFirstFrame: false, isResolving: true),
+            "加载中")
+        XCTAssertEqual(
+            L.episodeStatusText(isCurrent: false, isWatched: true,
+                                hasError: true, isPlaying: false,
+                                hasFirstFrame: false, isResolving: false),
+            "已看")
+        // 失败/时长未知不展示假进度。
+        XCTAssertFalse(L.shouldShowPlaybackProgress(
+            hasError: true, duration: 120))
+        XCTAssertFalse(L.shouldShowPlaybackProgress(
+            hasError: false, duration: 0))
+        XCTAssertTrue(L.shouldShowPlaybackProgress(
+            hasError: false, duration: 120))
+    }
+
+    func testEpisodeStatusTextShowsPlayedProgress() {
+        typealias L = ShortDramaFeedLogic
+        // 复按实证：当前集已播 0:24 打开选集写「未播放」。
+        // 暂停后必须按播放进度写已播秒数。
+        XCTAssertEqual(
+            L.episodeStatusText(isCurrent: true, isWatched: false,
+                                hasError: false, isPlaying: false,
+                                hasFirstFrame: true, isResolving: false,
+                                positionSeconds: 24,
+                                durationSeconds: 120),
+            "已播 0:24")
+        XCTAssertEqual(
+            L.episodeAccessibilitySuffix(
+                isCurrent: true, isWatched: false, hasError: false,
+                isPlaying: false, hasFirstFrame: true,
+                isResolving: false, positionSeconds: 24,
+                durationSeconds: 120),
+            "，已播 0:24")
+        // 切走的集保留已播秒数；看至九成写已看。
+        XCTAssertEqual(
+            L.episodeStatusText(isCurrent: false, isWatched: false,
+                                hasError: false, isPlaying: false,
+                                hasFirstFrame: false, isResolving: false,
+                                positionSeconds: 24,
+                                durationSeconds: 120),
+            "已播 0:24")
+        XCTAssertEqual(
+            L.episodeStatusText(isCurrent: false, isWatched: false,
+                                hasError: false, isPlaying: false,
+                                hasFirstFrame: false, isResolving: false,
+                                positionSeconds: 114,
+                                durationSeconds: 120),
+            "已看")
+        // 没播过的集仍空白；重播已看集解析中不回退未播放。
+        XCTAssertEqual(
+            L.episodeStatusText(isCurrent: false, isWatched: false,
+                                hasError: false, isPlaying: false,
+                                hasFirstFrame: false, isResolving: false),
+            " ")
+        XCTAssertEqual(
+            L.episodeStatusText(isCurrent: true, isWatched: false,
+                                hasError: false, isPlaying: false,
+                                hasFirstFrame: false, isResolving: true,
+                                positionSeconds: 24,
+                                durationSeconds: 120),
+            "已播 0:24")
+        // 失败优先于已播秒数，不掩盖播放失败。
+        XCTAssertEqual(
+            L.episodeStatusText(isCurrent: true, isWatched: false,
+                                hasError: true, isPlaying: false,
+                                hasFirstFrame: true, isResolving: false,
+                                positionSeconds: 24,
+                                durationSeconds: 120),
+            "播放失败")
+    }
+
+    func testMergedEpisodeProgressFollowsLatestPosition() {
+        typealias L = ShortDramaFeedLogic
+        let first = L.mergedEpisodeProgress(
+            existing: nil, positionSeconds: 24, durationSeconds: 120)
+        XCTAssertEqual(first, .init(positionSeconds: 24,
+                                    durationSeconds: 120))
+        // 拖回开头：标签跟随最新位置；时长回 0 不冲掉已知时长。
+        XCTAssertEqual(
+            L.mergedEpisodeProgress(existing: first,
+                                    positionSeconds: 3,
+                                    durationSeconds: 0),
+            .init(positionSeconds: 3, durationSeconds: 120))
+        // 非法位置不覆盖已有记录。
+        XCTAssertEqual(
+            L.mergedEpisodeProgress(existing: first,
+                                    positionSeconds: .nan,
+                                    durationSeconds: 120),
+            first)
+        XCTAssertTrue(ShortDramaEpisodeProgress(
+            positionSeconds: 114, durationSeconds: 120).isNearEnd)
+        XCTAssertFalse(ShortDramaEpisodeProgress(
+            positionSeconds: 24, durationSeconds: 120).isNearEnd)
+    }
+
+    func testRefreshOutcomePrefersNewSupplyAndNeverStaysOnSame() {
+        typealias L = ShortDramaFeedLogic
+        let a = UUID(), b = UUID()
+        // 有真新条目：优先切新条目（异源新条目最优先）。
+        XCTAssertEqual(
+            L.refreshOutcome(oldIDs: ["1", "2"],
+                             newIDs: ["1", "2", "3", "4"],
+                             newSourceIDs: [a, a, a, b],
+                             currentID: "1", currentSourceID: a,
+                             isSeriesMode: false, hasError: false),
+            .switchTo(index: 3, isNewSupply: true))
+        // 供给完全没变（确定性首批同序）：轮换到另一部，
+        // 不停同一剧；isNewSupply=false 供调用方明示。
+        XCTAssertEqual(
+            L.refreshOutcome(oldIDs: ["1", "2", "3"],
+                             newIDs: ["1", "2", "3"],
+                             newSourceIDs: [a, a, a],
+                             currentID: "1", currentSourceID: a,
+                             isSeriesMode: false, hasError: false),
+            .switchTo(index: 1, isNewSupply: false))
+        // 当前条失败且无新条目：优先异源脱困。
+        XCTAssertEqual(
+            L.refreshOutcome(oldIDs: ["1", "2", "3"],
+                             newIDs: ["1", "2", "3"],
+                             newSourceIDs: [a, a, b],
+                             currentID: "1", currentSourceID: a,
+                             isSeriesMode: false, hasError: true),
+            .switchTo(index: 2, isNewSupply: false))
+        // 当前剧不在新页：从新页首条开始。
+        XCTAssertEqual(
+            L.refreshOutcome(oldIDs: ["1"],
+                             newIDs: ["9", "8"],
+                             newSourceIDs: [a, a],
+                             currentID: "1", currentSourceID: a,
+                             isSeriesMode: false, hasError: false),
+            .switchTo(index: 0, isNewSupply: true))
+    }
+
+    func testRefreshOutcomeKeepCasesGiveFeedback() {
+        typealias L = ShortDramaFeedLogic
+        let a = UUID()
+        // 新页只有当前剧：停原地走「已是最新」反馈分支。
+        XCTAssertEqual(
+            L.refreshOutcome(oldIDs: ["1"],
+                             newIDs: ["1"],
+                             newSourceIDs: [a],
+                             currentID: "1", currentSourceID: a,
+                             isSeriesMode: false, hasError: false),
+            .keepCurrentLatest)
+        // 剧集模式正常播放：不甩出锁定剧集，后台换供给
+        // 并明示；有无新条目如实区分。
+        XCTAssertEqual(
+            L.refreshOutcome(oldIDs: ["1", "2"],
+                             newIDs: ["1", "2", "3"],
+                             newSourceIDs: [a, a, a],
+                             currentID: "1", currentSourceID: a,
+                             isSeriesMode: true, hasError: false),
+            .keepSeriesCurrent(hasNewSupply: true))
+        XCTAssertEqual(
+            L.refreshOutcome(oldIDs: ["1", "2"],
+                             newIDs: ["1", "2"],
+                             newSourceIDs: [a, a],
+                             currentID: "1", currentSourceID: a,
+                             isSeriesMode: true, hasError: false),
+            .keepSeriesCurrent(hasNewSupply: false))
+        // 剧集模式当前集已失败：刷新换条脱困，不保留锁定。
+        XCTAssertEqual(
+            L.refreshOutcome(oldIDs: ["1", "2"],
+                             newIDs: ["1", "2"],
+                             newSourceIDs: [a, a],
+                             currentID: "1", currentSourceID: a,
+                             isSeriesMode: true, hasError: true),
+            .switchTo(index: 1, isNewSupply: false))
+    }
+
+    func testResumePlacementRejectsTotalEpisodeCountTitles() {
+        typealias L = ShortDramaFeedLogic
+        // 总集数文案不是当前集：不能续到最后一集（S6）。
+        for title in ["全47集", "更新至47集", "共47集", "HD1080"] {
+            XCTAssertEqual(
+                L.resumePlacement(episodeTitle: title,
+                                  positionSeconds: 30,
+                                  totalEpisodes: 47),
+                .init(episodeIndex: 0, resumeSeconds: 0),
+                "\(title) 不应解析成集号")
+        }
+        // 真集号仍认：季号不抢先，裸集号/EP 形态保留。
+        XCTAssertEqual(
+            L.resumePlacement(episodeTitle: "第1季第47集",
+                              positionSeconds: 30, totalEpisodes: 47),
+            .init(episodeIndex: 46, resumeSeconds: 30))
+        XCTAssertEqual(
+            ShortDramaFormPolicy.watchedEpisodeIndex(
+                episodeTitle: "47集"), 46)
+        XCTAssertEqual(
+            ShortDramaFormPolicy.watchedEpisodeIndex(
+                episodeTitle: "EP47"), 46)
+    }
+
+    func testHistoryEpisodeTitleFallsBackToEpisodeIndex() {
+        typealias L = ShortDramaFeedLogic
+        // 推荐模式 episode 为 nil 时按集号合成，保证历史写回。
+        XCTAssertEqual(
+            L.historyEpisodeTitle(episodeTitle: nil, episodeIndex: 0),
+            "第1集")
+        XCTAssertEqual(
+            L.historyEpisodeTitle(episodeTitle: "  ", episodeIndex: 46),
+            "第47集")
+        XCTAssertEqual(
+            L.historyEpisodeTitle(episodeTitle: "第12集", episodeIndex: 0),
+            "第12集")
+        // 总集数文案不写进历史，按当前集号合成。
+        XCTAssertEqual(
+            L.historyEpisodeTitle(episodeTitle: "全47集", episodeIndex: 0),
+            "第1集")
+    }
+}
+
+/// B1 模型行为测：同源连败自动换异源/拉下一批、重试有界。
+/// 解析恒抛错，不触碰真实引擎拉流。
+@MainActor
+final class ShortDramaSupplyEscapeModelTests: XCTestCase {
+
+    private final class PagedFailingProvider: ShortDramaFeedProviding {
+        private(set) var resolvedIDs: [String] = []
+        private(set) var loadCursors: [String?] = []
+        let pages: [String?: [ShortDramaFeedItem]]
+        let nextCursors: [String?: String?]
+
+        init(pages: [String?: [ShortDramaFeedItem]],
+             nextCursors: [String?: String?] = [:]) {
+            self.pages = pages
+            self.nextCursors = nextCursors
+        }
+
+        func loadFeed(cursor: String?) async throws -> ShortDramaFeedPage {
+            loadCursors.append(cursor)
+            return ShortDramaFeedPage(
+                items: pages[cursor] ?? [],
+                nextCursor: nextCursors[cursor] ?? nil)
+        }
+
+        func resolvePlayable(_ item: ShortDramaFeedItem) async throws
+            -> PlayResult {
+            resolvedIDs.append(item.id)
+            throw EngineError.network("synthetic")
+        }
+    }
+
+    private func items(prefix: String, count: Int,
+                       source: SourceConfig) -> [ShortDramaFeedItem] {
+        (0..<count).map { index in
+            ShortDramaFeedItem(
+                id: "\(prefix)-\(index)", source: source,
+                item: MediaItem(id: "\(prefix)-\(index)",
+                                title: "合成剧\(prefix)\(index)"),
+                episode: PlayEpisode(id: "ep-\(prefix)-\(index)",
+                                     title: "第1集", urlHint: "preview"))
+        }
+    }
+
+    private func makeModel(provider: ShortDramaFeedProviding)
+        -> ShortDramaFeedModel {
+        ShortDramaFeedModel(
+            provider: provider,
+            actions: ShortDramaActions(
+                isFavorite: { _ in false },
+                toggleFavorite: { _ in true },
+                openPosterPicker: nil, importSource: nil,
+                recordProgress: { _, _, _ in }))
+    }
+
+    private func waitForError(_ model: ShortDramaFeedModel) async {
+        for _ in 0..<100 where model.itemError == nil {
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+    }
+
+    func testSameSourceStreakEscapesToDifferentSource() async {
+        let sourceA = SourceConfig(name: "合成源A", kind: .httpCms,
+                                   api: "a.example.invalid")
+        let sourceB = SourceConfig(name: "合成源B", kind: .httpCms,
+                                   api: "b.example.invalid")
+        let provider = PagedFailingProvider(pages: [
+            nil: items(prefix: "a", count: 6, source: sourceA)
+                + items(prefix: "b", count: 6, source: sourceB),
+        ])
+        let model = makeModel(provider: provider)
+        model.startIfNeeded()
+        await waitForError(model)
+        // 前 3 条同源连败后直接换异源，不逐条跳完同源 6 条。
+        XCTAssertEqual(Array(provider.resolvedIDs.prefix(4)),
+                       ["a-0", "a-1", "a-2", "b-0"])
+        XCTAssertNotNil(model.itemError)
+    }
+
+    func testSameSourceStreakLoadsNextBatchForDifferentSource() async {
+        let sourceA = SourceConfig(name: "合成源A", kind: .httpCms,
+                                   api: "a.example.invalid")
+        let sourceB = SourceConfig(name: "合成源B", kind: .httpCms,
+                                   api: "b.example.invalid")
+        let provider = PagedFailingProvider(
+            pages: [
+                nil: items(prefix: "a", count: 3, source: sourceA),
+                "next": items(prefix: "b", count: 3, source: sourceB),
+            ],
+            nextCursors: [nil: "next"])
+        let model = makeModel(provider: provider)
+        model.startIfNeeded()
+        await waitForError(model)
+        // 首批全同源连败：自动拉下一批并换到异源条目。
+        XCTAssertTrue(provider.loadCursors.contains("next"))
+        XCTAssertTrue(provider.resolvedIDs.contains("b-0"))
+    }
+
+    func testManualRetryStopsAfterBound() async {
+        let source = SourceConfig(name: "合成源", kind: .httpCms,
+                                  api: "example.invalid")
+        let provider = PagedFailingProvider(pages: [
+            nil: items(prefix: "a", count: 1, source: source),
+        ])
+        let model = makeModel(provider: provider)
+        model.startIfNeeded()
+        await waitForError(model)
+        XCTAssertEqual(provider.resolvedIDs.count, 1)
+        for _ in 0..<ShortDramaFeedLogic.maxManualRetriesPerItem {
+            model.retryCurrent()
+            await waitForError(model)
+        }
+        let callsAfterRetries = provider.resolvedIDs.count
+        XCTAssertEqual(
+            callsAfterRetries,
+            1 + ShortDramaFeedLogic.maxManualRetriesPerItem)
+        // 超上限再点重试：不再原地重解析，停明确错误文案。
+        model.retryCurrent()
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertEqual(provider.resolvedIDs.count, callsAfterRetries)
+        XCTAssertNotNil(model.itemError)
+    }
+
+    // MARK: 剧集模式末集失败脱困（Blind Press 复按 B1）
+
+    func testSeriesSkipActionLogic() {
+        typealias L = ShortDramaFeedLogic
+        // 全 2 集：第 2 集（末集）失败跳过必须脱困。
+        XCTAssertEqual(
+            L.seriesSkipAction(episodeIndex: 1, totalEpisodes: 2,
+                               hasError: true), .escapeToSupply)
+        // 末集正常播放跳过/上滑仍只提示（锁定行为）。
+        XCTAssertEqual(
+            L.seriesSkipAction(episodeIndex: 1, totalEpisodes: 2,
+                               hasError: false), .alreadyLatest)
+        // 非末集失败照常切下一集。
+        XCTAssertEqual(
+            L.seriesSkipAction(episodeIndex: 0, totalEpisodes: 2,
+                               hasError: true), .nextEpisode)
+        // 总集数未知先切集，集表确认无下一集后再脱困。
+        XCTAssertEqual(
+            L.seriesSkipAction(episodeIndex: 5, totalEpisodes: nil,
+                               hasError: true), .nextEpisode)
+        XCTAssertFalse(L.shouldEscapeSeriesOnFailure(
+            seriesFailureStreak: 1))
+        XCTAssertTrue(L.shouldEscapeSeriesOnFailure(
+            seriesFailureStreak: 2))
+    }
+
+    /// 解析延迟供给：给测试在首集失败前进入剧集模式的窗口，
+    /// 集表全 2 集，复现复按「全 2 集连败到末集卡死」。
+    private final class DelayedSeriesProvider: ShortDramaFeedProviding {
+        private(set) var resolvedIDs: [String] = []
+        let feedItems: [ShortDramaFeedItem]
+        init(feedItems: [ShortDramaFeedItem]) {
+            self.feedItems = feedItems
+        }
+        func loadFeed(cursor: String?) async throws
+            -> ShortDramaFeedPage {
+            ShortDramaFeedPage(items: feedItems, nextCursor: nil)
+        }
+        func resolvePlayable(_ item: ShortDramaFeedItem) async throws
+            -> PlayResult {
+            resolvedIDs.append("\(item.id)#\(item.episodeIndex)")
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            throw EngineError.network("synthetic")
+        }
+        func episodes(for item: ShortDramaFeedItem) async throws
+            -> [ShortDramaFeedEpisodeRef] {
+            (0..<2).map { index in
+                ShortDramaFeedEpisodeRef(
+                    index: index,
+                    episode: PlayEpisode(
+                        id: "ep-\(item.id)-\(index)",
+                        title: "第\(index + 1)集", urlHint: "preview"),
+                    lineName: "合成线路")
+            }
+        }
+    }
+
+    func testSeriesTwoEpisodeStreakEscapesToDifferentSource() async {
+        let sourceA = SourceConfig(name: "合成源A", kind: .httpCms,
+                                   api: "a.example.invalid")
+        let sourceB = SourceConfig(name: "合成源B", kind: .httpCms,
+                                   api: "b.example.invalid")
+        var feed = items(prefix: "a", count: 1, source: sourceA)
+        feed[0].totalEpisodes = 2
+        feed += items(prefix: "b", count: 2, source: sourceB)
+        let provider = DelayedSeriesProvider(feedItems: feed)
+        let model = makeModel(provider: provider)
+        model.startIfNeeded()
+        for _ in 0..<100 where model.currentItem == nil {
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        // 首集解析完成前进入剧集模式（等同静默锁定）。
+        model.enterSeriesMode(trigger: .dwell)
+        await waitForError(model)
+        XCTAssertTrue(model.isSeriesMode)
+        XCTAssertEqual(model.currentItem?.episodeIndex, 0)
+        // 跳过第 1 集到末集，末集再失败连败 2 自动脱困：
+        // 退出剧集模式并换到异源条目，不卡死在末集错误卡。
+        model.skipCurrent()
+        for _ in 0..<100 where model.isSeriesMode {
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        XCTAssertFalse(model.isSeriesMode)
+        XCTAssertTrue(provider.resolvedIDs.contains("a-0#1"))
+        XCTAssertTrue(provider.resolvedIDs.contains("b-0#0"))
+    }
+
+    func testDetailEpisodeCardNumberDedup() {
+        typealias P = DetailEpisodeCardPolicy
+        XCTAssertNil(P.gridSubtitle(title: "第1集", number: 1))
+        XCTAssertNil(P.gridSubtitle(title: "第 2 集", number: 2))
+        XCTAssertNil(P.gridSubtitle(title: "EP3", number: 3))
+        XCTAssertNil(P.gridSubtitle(title: "04", number: 4))
+        XCTAssertEqual(P.gridSubtitle(title: "大结局", number: 5),
+                       "大结局")
+        XCTAssertFalse(P.showsPosterNumberBadge(
+            title: "第1集", number: 1))
+        XCTAssertTrue(P.showsPosterNumberBadge(
+            title: "大结局", number: 5))
+        // 集号与位置不一致时不误判为重复（标题保留）。
+        XCTAssertEqual(P.gridSubtitle(title: "第9集", number: 1),
+                       "第9集")
     }
 }

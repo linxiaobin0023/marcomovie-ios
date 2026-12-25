@@ -259,16 +259,28 @@ final class PosterImageLoader {
                 }
                 // 插件源封面解密标记（#hgdecrypt=<pluginId>）：请求前剥离
                 // fragment，按 manifest 声明加请求头并 AES-128-CBC 解密。
+                // 存量收藏/历史里的旧封面 URL 也在此按当前 manifest 媒体
+                // 白名单复核，不合规直接占位、不发请求；重定向逐跳同校验。
                 var requestURL = url
                 var decryptSpec: (key: Data, iv: Data, headers: [String: String])?
+                var pluginSession: URLSession?
                 if let fragment = url.fragment, fragment.hasPrefix("hgdecrypt=") {
                     let pluginId = String(fragment.dropFirst("hgdecrypt=".count))
+                    guard let policy = HGPluginStore.mediaPolicy(id: pluginId),
+                          policy.isAllowedMedia(url) else { return nil }
                     decryptSpec = HGPluginStore.imageDecrypt(id: pluginId)
                     var comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
                     comps?.fragment = nil
                     if let stripped = comps?.url { requestURL = stripped }
+                    let config = URLSessionConfiguration.ephemeral
+                    config.timeoutIntervalForRequest = 10
+                    pluginSession = URLSession(
+                        configuration: config,
+                        delegate: HGPluginCoverRedirectGuard(policy: policy),
+                        delegateQueue: nil)
                 }
-                let session = self.getSession()
+                defer { pluginSession?.finishTasksAndInvalidate() }
+                let session = pluginSession ?? self.getSession()
                 var request = URLRequest(url: requestURL)
                 request.timeoutInterval = 10
                 request.cachePolicy = .returnCacheDataElseLoad

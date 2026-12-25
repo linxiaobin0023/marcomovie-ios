@@ -682,7 +682,8 @@ struct HGAccountItemsView: View {
         ScrollView {
             if let errorMessage {
                 EmptyStateView(title: "加载失败", message: errorMessage,
-                               systemImage: "wifi.exclamationmark") {
+                               systemImage: "wifi.exclamationmark",
+                               actionTitle: "重试") {
                     Task { await load() }
                 }
                 .frame(minHeight: 320)
@@ -732,7 +733,8 @@ struct HGTopicsView: View {
             LazyVStack(spacing: 14) {
                 if let errorMessage {
                     EmptyStateView(title: "专题加载失败", message: errorMessage,
-                                   systemImage: "wifi.exclamationmark") {
+                                   systemImage: "wifi.exclamationmark",
+                                   actionTitle: "重试") {
                         Task { await load() }
                     }
                     .frame(minHeight: 320)
@@ -824,7 +826,8 @@ struct HGTopicDetailView: View {
                 }
                 if let errorMessage {
                     EmptyStateView(title: "加载失败", message: errorMessage,
-                                   systemImage: "wifi.exclamationmark") {
+                                   systemImage: "wifi.exclamationmark",
+                                   actionTitle: "重试") {
                         Task { await load() }
                     }
                     .frame(minHeight: 280)
@@ -872,7 +875,8 @@ struct HGAuthorsView: View {
             MMFormSection {
                 if let errorMessage {
                     EmptyStateView(title: "作者加载失败", message: errorMessage,
-                                   systemImage: "wifi.exclamationmark") {
+                                   systemImage: "wifi.exclamationmark",
+                                   actionTitle: "重试") {
                         Task { await load() }
                     }
                     .frame(minHeight: 280)
@@ -1012,7 +1016,8 @@ struct HGAuthorView: View {
                 }
                 if let errorMessage {
                     EmptyStateView(title: "作品加载失败", message: errorMessage,
-                                   systemImage: "wifi.exclamationmark") {
+                                   systemImage: "wifi.exclamationmark",
+                                   actionTitle: "重试") {
                         Task { await load() }
                     }
                     .frame(minHeight: 260)
@@ -1088,7 +1093,8 @@ struct HGCommentsView: View {
                     LazyVStack(alignment: .leading, spacing: 16) {
                         if let errorMessage {
                             EmptyStateView(title: "评论加载失败", message: errorMessage,
-                                           systemImage: "wifi.exclamationmark") {
+                                           systemImage: "wifi.exclamationmark",
+                                           actionTitle: "重试") {
                                 Task { await load() }
                             }
                             .frame(minHeight: 260)

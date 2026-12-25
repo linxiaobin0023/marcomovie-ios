@@ -82,27 +82,70 @@ enum ShortDramaFormPolicy {
     }
 
     /// 已看进度文案（红果式「看到第X集」）：从历史集名解析集号，
-    /// 解析不出返回 nil。集名形态「第12集」「12」「EP12」都认，
-    /// 只取第一个整数且须在合理集数范围内，防把年份当集号。
+    /// 解析不出返回 nil。只认明确集号形态「第12集」「12」
+    /// 「12集」「EP12」；总集数文案（全47集/更新至47集/共47集）
+    /// 不是当前集，绝不能解析成最后一集续播（S6）；画质/年份等
+    /// 任意内嵌数字（HD1080）也不认。
     static func watchedEpisodeIndex(episodeTitle: String?) -> Int? {
         guard let episodeTitle else { return nil }
-        // 「第12集」优先认「第」后集号，避免 S01E12/季号抢先。
-        let text: Substring
-        if let marker = episodeTitle.firstIndex(of: "第") {
-            text = episodeTitle[episodeTitle.index(after: marker)...]
-        } else {
-            text = episodeTitle[...]
+        let title = episodeTitle.trimmingCharacters(
+            in: .whitespacesAndNewlines)
+        guard !title.isEmpty else { return nil }
+
+        func validIndex(_ value: Int) -> Int? {
+            (1...2000).contains(value) ? value - 1 : nil
         }
-        var digits = ""
-        for ch in text {
-            if ch.isNumber {
-                digits.append(ch)
-            } else if !digits.isEmpty {
-                break
+        func leadingNumber(_ text: Substring) -> (value: Int, rest: Substring)? {
+            var digits = ""
+            var index = text.startIndex
+            while index < text.endIndex, text[index].isNumber {
+                digits.append(text[index])
+                index = text.index(after: index)
+            }
+            guard let value = Int(digits) else { return nil }
+            return (value, text[index...])
+        }
+
+        // 「第N集/话/期」：逐个「第」找集号形态，季号
+        // （第1季第47集）不抢先。
+        var searchFrom = title.startIndex
+        while let marker = title[searchFrom...].firstIndex(of: "第") {
+            let after = title[title.index(after: marker)...]
+            if let parsed = leadingNumber(after),
+               let unit = parsed.rest.first,
+               unit == "集" || unit == "话" || unit == "期" {
+                return validIndex(parsed.value)
+            }
+            searchFrom = title.index(after: marker)
+        }
+        // 无「第N集」时，总集数/更新文案一律不算集号。
+        if title.contains("更新至") || title.hasPrefix("全")
+            || title.hasPrefix("共") {
+            return nil
+        }
+        // EP12 / E12 / S01E12（大小写不敏感，集号紧跟 E）。
+        let upper = title.uppercased()
+        for prefix in ["EP", "E"] where upper.hasPrefix(prefix) {
+            let rest = upper.dropFirst(prefix.count)
+            if let parsed = leadingNumber(rest) {
+                return validIndex(parsed.value)
             }
         }
-        guard let value = Int(digits), (1...2000).contains(value) else { return nil }
-        return value - 1 // 转 0 基下标，与 Feed episodeIndex 同口径
+        if upper.hasPrefix("S"),
+           let season = leadingNumber(upper.dropFirst()),
+           season.rest.hasPrefix("E"),
+           let parsed = leadingNumber(season.rest.dropFirst()) {
+            return validIndex(parsed.value)
+        }
+        // 裸集号「12」或「12集」：数字须在标题开头。
+        if let parsed = leadingNumber(title[...]) {
+            let rest = parsed.rest.trimmingCharacters(in: .whitespaces)
+            if rest.isEmpty || rest.hasPrefix("集")
+                || rest.hasPrefix("话") {
+                return validIndex(parsed.value)
+            }
+        }
+        return nil
     }
 
     static func watchedText(episodeTitle: String?,
@@ -189,15 +232,82 @@ enum ShortDramaIsolationPolicy {
 
     /// 首页「历史观看/接着看」展示过滤（2026-12-23 用户决定：
     /// 主页历史不要展示短剧观看历史）。只过滤主页展示，不删
-    /// 历史数据——短剧 Tab 追剧与收藏/历史总页仍可见。判定与
-    /// 首页条目排除共用 isShortDramaForm，不另写一套；全是短剧
-    /// 时返回空，首页整区隐藏不留空壳。
+    /// 历史数据——短剧 Tab 追剧与收藏/历史总页仍可见；全是
+    /// 短剧时返回空，首页整区隐藏不留空壳。
+    ///
+    /// 判定以播放模式打标为准（2026-12-23 22:45 真机漏检根因：
+    /// 只按源类型/条目信号判定，普通源短剧信号弱漏进主页）：
+    /// 短剧 Tab 播放写入的历史标 .shortDrama 一律过滤，不分源；
+    /// 影视详情写入的 .series 保留，但条目本身已确认短剧形态
+    /// （专用源/confirmed）仍过滤——主页不展示短剧记录与从哪
+    /// 个入口播的无关。存量无标记录走
+    /// isLegacyShortDramaHistory 启发式，宁可多过滤主页展示。
     static func homeHistoryEntries(
         _ entries: [(record: HistoryRecord, source: SourceConfig)]
     ) -> [(record: HistoryRecord, source: SourceConfig)] {
         entries.filter {
-            !isShortDramaForm(item: $0.record.item, source: $0.source)
+            !isShortDramaHistory(record: $0.record, source: $0.source)
         }
+    }
+
+    /// 历史条目是否短剧观看记录（主页过滤专用，比条目形态
+    /// 判定更严：历史有播放模式与真实时长可用）。
+    static func isShortDramaHistory(record: HistoryRecord,
+                                    source: SourceConfig?) -> Bool {
+        switch record.playbackMode {
+        case .shortDrama: return true
+        case .series:
+            return isShortDramaForm(item: record.item, source: source)
+        case nil: break
+        }
+        return isLegacyShortDramaHistory(record: record, source: source)
+    }
+
+    /// 存量无标历史启发式（打标上线前写入的记录）：
+    /// - 专用短剧源整源算短剧；
+    /// - typeName 明示电影/电视剧/综艺/纪录片/动漫/直播且不含
+    ///   短剧词 → 影视剧保留（防误杀长剧/电影）；
+    /// - 分类器 candidate 及以上（typeName 短剧词、标题词+集数
+    ///   等）算短剧——主页历史口径比首页条目更严，candidate
+    ///   不再保留；标题本身含短剧强/中关键词也算（模拟器实测
+    ///   《短剧画江湖…》标题词单独只有 25 分 rejected 漏过，
+    ///   负向形态已在上一步保护《短剧之王》这类电影）；
+    /// - 单集真实时长 ≤12 分钟且集名是剧集形态（第N集等）算
+    ///   短剧：短剧单集多为 1–7 分钟，影视剧单集/电影远长于
+    ///   此；时长未知（0）不靠此条；
+    /// - remarks 集数 ≥80 且无负向形态算短剧（短剧常见
+    ///   80–100 集；长剧有 typeName 负向保护，见上）。
+    /// 误杀代价仅主页不展示该条，历史数据与总页入口不受影响。
+    static func isLegacyShortDramaHistory(record: HistoryRecord,
+                                          source: SourceConfig?) -> Bool {
+        let item = record.item
+        if isDedicatedShortDramaSource(source) { return true }
+        // 电影负向保护最强：《短剧之王》这类标题蹭词的电影保留。
+        if let typeName = item.typeName, typeName.contains("电影"),
+           ShortDramaClassifier.keywordLevel(typeName) == nil {
+            return false
+        }
+        // 标题强关键词（短剧/微短剧/竖屏剧）压过电视剧/动漫等
+        // 负向形态：漫剧/短剧形态常挂动漫分类。
+        if ShortDramaClassifier.keywordLevel(item.title) == 0 {
+            return true
+        }
+        if hasNegativeForm(item: item) { return false }
+        let classification = ShortDramaClassifier.classify(item: item)
+        if classification.tier != .rejected { return true }
+        if ShortDramaClassifier.keywordLevel(item.title) != nil {
+            return true
+        }
+        if record.durationSeconds > 0,
+           record.durationSeconds <= 12 * 60,
+           ShortDramaFormPolicy.watchedEpisodeIndex(
+               episodeTitle: record.episodeTitle) != nil {
+            return true
+        }
+        if let episodes = classification.episodeCount, episodes >= 80 {
+            return true
+        }
+        return false
     }
 
     // MARK: 短剧 Tab 隔离（短剧模式不混影视剧）
@@ -603,11 +713,17 @@ struct ShortDramaModeTarget: Identifiable {
     /// 从历史记录组装（收藏/搜索无历史时 episodeIndex=0）。
     static func make(item: MediaItem, source: SourceConfig,
                      history: HistoryRecord?) -> ShortDramaModeTarget {
-        ShortDramaModeTarget(
+        // 与 Feed/剧场同一续播口径（UX-01）：集号解析不到时
+        // 秒数一并归零，不把历史集进度 seek 到首集。
+        let resume = ShortDramaFeedLogic.resumePlacement(
+            episodeTitle: history?.episodeTitle,
+            positionSeconds: history?.positionSeconds,
+            totalEpisodes: ShortDramaClassifier.episodeCount(
+                fromRemarks: item.remarks))
+        return ShortDramaModeTarget(
             item: item, source: source,
-            episodeIndex: ShortDramaFormPolicy.watchedEpisodeIndex(
-                episodeTitle: history?.episodeTitle) ?? 0,
-            resumeSeconds: history?.positionSeconds ?? 0)
+            episodeIndex: resume.episodeIndex,
+            resumeSeconds: resume.resumeSeconds)
     }
 }
 

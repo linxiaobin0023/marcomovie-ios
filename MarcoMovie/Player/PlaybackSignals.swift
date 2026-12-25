@@ -154,10 +154,63 @@ enum PlayErrorText {
                 return "夸克登录状态可能已失效（接口返回 \(raw.contains("401") ? "401" : "403")）。可重新扫码登录夸克后再试。"
             }
         }
-        if raw.contains("detail 返回空") || raw.contains("返回空 list") {
-            return "源站详情没有返回数据（条目可能已下架）。可换源再试。"
+        if raw.contains("detail 返回空") || raw.contains("返回空 list")
+            || raw.contains("详情没有返回") {
+            return "这条内容在当前源里找不到了，可能已下架或链接已过期。可以继续播放上次的进度，或换个源再试。"
+        }
+        if raw.contains("play 返回空") || raw.contains("返回空 url") {
+            return "当前线路没有给出可播放的地址，可能已失效。可以换一条线路，或换个源再试。"
+        }
+        // 「结果为空：<spider 原文>」不把内部说法露给用户。
+        for prefix in ["结果为空：", "结果为空:"] where raw.hasPrefix(prefix) {
+            let rest = String(raw.dropFirst(prefix.count))
+                .trimmingCharacters(in: .whitespaces)
+            if rest.isEmpty || rest.lowercased().contains("csp")
+                || rest.lowercased().contains("list")
+                || rest.lowercased().contains("url") {
+                return "这条内容在当前源里找不到了，可能已下架或链接已过期。可以继续播放上次的进度，或换个源再试。"
+            }
+            return friendly(rest)
         }
         return raw
+    }
+}
+
+/// 详情加载失败时的备选源匹配（纯逻辑，单测覆盖）：当前源详情
+/// 返回空（分享失效/id 过期/下架）时，按片名在其他启用源里找
+/// 同名同年条目，给可用换源入口，不停死在错误卡。
+enum DetailFallbackPolicy {
+    static let maxCandidateSources = 12
+    static let maxCandidates = 6
+
+    static func normalizedTitle(_ title: String) -> String {
+        title.lowercased()
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .joined()
+    }
+
+    /// 同名（归一后相等）且年份不冲突才算同一条；年份任一缺失放行，
+    /// 两边都有年份且不同拒绝（同名不同年多为翻拍/续作）。
+    static func isMatch(candidate: MediaItem, target: MediaItem) -> Bool {
+        let a = normalizedTitle(candidate.title)
+        let b = normalizedTitle(target.title)
+        guard !a.isEmpty, a == b else { return false }
+        let yearA = candidate.year?.filter(\.isNumber) ?? ""
+        let yearB = target.year?.filter(\.isNumber) ?? ""
+        if yearA.count >= 4, yearB.count >= 4 {
+            return String(yearA.prefix(4)) == String(yearB.prefix(4))
+        }
+        return true
+    }
+
+    static func candidateSources(from sources: [SourceConfig],
+                                 excluding currentId: UUID) -> [SourceConfig] {
+        sources
+            .filter { $0.id != currentId && $0.enabled && $0.isEngineReady
+                && $0.searchable != false }
+            .sorted { $0.order < $1.order }
+            .prefix(maxCandidateSources)
+            .map { $0 }
     }
 }
 

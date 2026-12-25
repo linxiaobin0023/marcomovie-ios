@@ -162,6 +162,9 @@ struct ShortDramaView: View {
     @State private var showFullscreen = false
     @State private var autoHideTask: Task<Void, Never>?
     @State private var immersiveHintTask: Task<Void, Never>?
+    /// 预拉首帧对比验收（-MMShortPrefetchBench）状态文案；
+    /// 正常启动恒 nil，不影响 Feed。
+    @State private var benchStatus: String?
 
     /// 全屏观看入口回调（主线接线：线 C 横屏播放）。nil 时点按
     /// 全屏退化为进入沉浸模式。调用前本视图不暂停 Feed，接线方
@@ -200,7 +203,23 @@ struct ShortDramaView: View {
         GeometryReader { geo in
             ZStack {
                 Color.black.ignoresSafeArea()
-                content(geo: geo)
+                if ShortDramaPrefetchBench.isEnabled {
+                    // 验收基准：同一播放表面出画，状态文案叠加；
+                    // 不拉真实供给，避免供给播放抢会话污染样本。
+                    playerSurface(geo: geo)
+                    VStack {
+                        Spacer()
+                        Text(benchStatus ?? "预拉首帧对比准备中…")
+                            .font(.footnote)
+                            .foregroundColor(.white)
+                            .padding(10)
+                            .background(Color.black.opacity(0.55),
+                                        in: Capsule())
+                            .padding(.bottom, 90)
+                    }
+                } else {
+                    content(geo: geo)
+                }
                 // 空态/失败态也保留顶栏：海报选片与刷新入口不消失，
                 // 外部选片页有供给时可从空态直接进某剧剧集模式。
                 if model.feedState != .idle, model.feedState != .loading,
@@ -228,10 +247,19 @@ struct ShortDramaView: View {
         // VoiceOver 标签不受影响。
         .dynamicTypeSize(...DynamicTypeSize.accessibility2)
         .onAppear {
-            model.startIfNeeded()
+            if !ShortDramaPrefetchBench.isEnabled {
+                model.startIfNeeded()
+            }
             model.show()
         }
         .task {
+            if ShortDramaPrefetchBench.isEnabled {
+                _ = await ShortDramaPrefetchBench.run(
+                    controller: model.player) { benchStatus = $0 }
+                // 基准跑完恢复正常 Feed（最新版留短剧 Tab 打开）。
+                model.startIfNeeded()
+                return
+            }
             // 验收序列（无 GUI 点击）：-MMShortAccept 自动切下一条
             // 并打开选集面板，正常启动无此参数不动作。
             let args = ProcessInfo.processInfo.arguments
@@ -242,7 +270,8 @@ struct ShortDramaView: View {
                 || args.contains("-MMShortAcceptPoster")
                 || args.contains("-MMShortAcceptInfo")
                 || args.contains("-MMShortAcceptExit")
-                || args.contains("-MMShortAcceptFullscreen") else { return }
+                || args.contains("-MMShortAcceptFullscreen")
+                || args.contains("-MMShortAcceptFullscreenNext") else { return }
             for _ in 0..<60 where model.feedState != .ready {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
             }
@@ -268,6 +297,16 @@ struct ShortDramaView: View {
                 }
                 model.toggleMute()
                 AppLogger.shared.log("SHORT", "accept mute muted=\(model.player.isMuted) kind=\(model.player.kind.rawValue)")
+                return
+            }
+            if args.contains("-MMShortAcceptFullscreenNext") {
+                // 竖屏全屏安全区验收：先滑下一条再进全屏。
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                model.handleSwipe(direction: 1)
+                try? await Task.sleep(nanoseconds: 6_000_000_000)
+                var t = Transaction(); t.disablesAnimations = true
+                withTransaction(t) { showFullscreen = true }
+                AppLogger.shared.log("SHORT", "accept fullscreen-next opened index=\(model.currentIndex)")
                 return
             }
             if args.contains("-MMShortAcceptFullscreen") {
@@ -784,6 +823,7 @@ struct ShortDramaView: View {
             watchFullBar(item: item)
             ShortDramaProgressBar(
                 timeline: model.player.timeline,
+                hasError: model.itemError != nil,
                 onSeek: { fraction in
                     model.seek(toFraction: fraction)
                     refreshAutoHideTimer()
@@ -1240,6 +1280,28 @@ struct ShortDramaView: View {
                 .buttonStyle(MMPressStyle())
                 .accessibilityLabel("刷新短剧")
             }
+        // 刷新文字说明：右上刷新钮刷新中只剩转圈（复按：剧集
+        // 模式刷新无说明），顶栏下补「正在刷新…」玻璃胶囊，
+        // 与首页刷新浮层同口径，不拦点按。
+        if model.isRefreshing {
+            HStack(spacing: 7) {
+                ProgressView().tint(.white).scaleEffect(0.8)
+                    .accessibilityHidden(true)
+                Text("正在刷新…")
+                    .font(MMDesign.Typography.scaled(
+                        size: 12, weight: .semibold, relativeTo: .footnote))
+                    .foregroundColor(.white)
+            }
+            .padding(.horizontal, 14)
+            .frame(minHeight: 34)
+            .mmGlass(radius: 17, dark: true)
+            .frame(maxWidth: .infinity, alignment: .center)
+            .padding(.top, 8)
+            .allowsHitTesting(false)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("正在刷新短剧")
+            .transition(.opacity)
+        }
             Spacer()
         }
         .padding(.horizontal, MMDesign.Space.page)
@@ -1574,13 +1636,20 @@ struct ShortDramaView: View {
     private func episodeCell(_ ref: ShortDramaFeedEpisodeRef) -> some View {
         let isCurrent = ref.index == model.currentItem?.episodeIndex
         let isWatched = model.isWatched(episodeIndex: ref.index)
+        // 已播秒数与播放进度同源（当前集实时位置/切走时
+        // 保存位置），暂停或切走后不写「未播放」。
+        let progress = model.episodeProgress(episodeIndex: ref.index)
         return Button {
             model.selectEpisode(ref)
             closeEpisodePanel()
         } label: {
             VStack(spacing: 2) {
                 HStack(spacing: 3) {
-                    if isCurrent {
+                    if isCurrent, model.itemError != nil {
+                        Image(systemName: "play.slash")
+                            .font(.system(size: 9, weight: .bold))
+                    } else if isCurrent, model.player.isPlaying,
+                              model.player.hasFirstFrame {
                         Image(systemName: "play.fill")
                             .font(.system(size: 9, weight: .bold))
                     } else if isWatched {
@@ -1592,7 +1661,14 @@ struct ShortDramaView: View {
                             size: 15, weight: .semibold,
                             relativeTo: .subheadline))
                 }
-                Text(isCurrent ? "播放中" : (isWatched ? "已看" : " "))
+                Text(ShortDramaFeedLogic.episodeStatusText(
+                        isCurrent: isCurrent, isWatched: isWatched,
+                        hasError: model.itemError != nil,
+                        isPlaying: model.player.isPlaying,
+                        hasFirstFrame: model.player.hasFirstFrame,
+                        isResolving: model.isResolving,
+                        positionSeconds: progress?.positionSeconds ?? 0,
+                        durationSeconds: progress?.durationSeconds ?? 0))
                     .font(MMDesign.Typography.scaled(
                         size: 10, weight: .medium, relativeTo: .caption2))
             }
@@ -1608,7 +1684,7 @@ struct ShortDramaView: View {
         }
         .buttonStyle(MMPressStyle())
         .accessibilityLabel(
-            "第 \(ref.index + 1) 集\(isCurrent ? "，正在播放" : (isWatched ? "，已看" : ""))")
+            "第 \(ref.index + 1) 集\(ShortDramaFeedLogic.episodeAccessibilitySuffix(isCurrent: isCurrent, isWatched: isWatched, hasError: model.itemError != nil, isPlaying: model.player.isPlaying, hasFirstFrame: model.player.hasFirstFrame, isResolving: model.isResolving, positionSeconds: progress?.positionSeconds ?? 0, durationSeconds: progress?.durationSeconds ?? 0))")
     }
 
     private func closeEpisodePanel() {
@@ -1657,6 +1733,9 @@ private struct ShortDramaImmersiveTabBarModifier: ViewModifier {
 
 private struct ShortDramaProgressBar: View {
     @ObservedObject var timeline: PlaybackTimeline
+    /// 失败态不展示假进度（S4）；显隐在本叶节点判定，
+    /// 随 timeline 时长到达自动出现。
+    let hasError: Bool
     let onSeek: (Double) -> Void
     /// 拖进度期间通知父层暂停沉浸自动隐藏，不在拖拽中途抽走控件。
     let onScrubbingChanged: (Bool) -> Void
@@ -1665,6 +1744,11 @@ private struct ShortDramaProgressBar: View {
     var body: some View {
         let fraction = scrubFraction ?? ShortDramaFeedLogic.progressFraction(
             position: timeline.currentTime, duration: timeline.duration)
+        if !ShortDramaFeedLogic.shouldShowPlaybackProgress(
+            hasError: hasError, duration: timeline.duration) {
+            Color.clear.frame(height: 44)
+                .accessibilityHidden(true)
+        } else {
         HStack(spacing: 10) {
             Text(ShortDramaFeedLogic.timeLabel(
                 scrubFraction.map {
@@ -1718,6 +1802,7 @@ private struct ShortDramaProgressBar: View {
         .accessibilityLabel("播放进度")
         .accessibilityValue(
             "\(ShortDramaFeedLogic.timeLabel(timeline.currentTime))，共 \(ShortDramaFeedLogic.timeLabel(timeline.duration))")
+        }
     }
 }
 

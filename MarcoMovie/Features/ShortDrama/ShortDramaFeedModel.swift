@@ -20,6 +20,18 @@ final class ShortDramaPlayerController: ObservableObject {
     @Published private(set) var isMuted = false
 
     /// 播完 / 双引擎都失败时回调 Feed 模型（切下一条 / 错误卡）。
+    /// 外部意图变化（中断/耳机拔出暂停、锁屏键）同步到 Feed 层。
+    var onExternalIntentChanged: ((Bool) -> Void)?
+
+    init() {
+        session.onExternalIntentChanged = { [weak self] play in
+            guard let self else { return }
+            wantsPlay = play
+            if !play { firstFrameWatchdog?.cancel() }
+            onExternalIntentChanged?(play)
+        }
+    }
+
     var onEnded: (() -> Void)?
     /// 当前条首帧出画（每代一次）：预热下一条/下一集在此后才启动，不抢首帧带宽。
     var onFirstFrame: (() -> Void)?
@@ -37,6 +49,10 @@ final class ShortDramaPlayerController: ObservableObject {
     /// 首帧看门狗：引擎不报错也不出帧时（2026-12-23 实测 mpv
     /// 兜底后 >60 秒无首帧）超时按失败换引擎/跳条，不无限加载。
     private var firstFrameWatchdog: Task<Void, Never>?
+    /// 本次 load 的首帧期限：单引擎看门狗秒数 + 双引擎总期限
+    /// （重试时收紧，见 ShortDramaFeedLogic 重试有界常量）。
+    private var firstFrameWatchdogSeconds: Double = 12
+    private var firstFrameDeadlineAt: Date?
     /// 经系统音量静音（mpv/FS 无公开静音 API）时记下的原音量，
     /// 取消静音/离页时恢复，绝不把用户手机留在静音状态。
     private var volumeBeforeMute: Float?
@@ -57,7 +73,9 @@ final class ShortDramaPlayerController: ObservableObject {
     /// PlayerEngineSelection.preferredKind（HLS→AV、mp4→FS、
     /// 网盘非 HLS→mpv/FS 吃多连接加速、失败记忆跳过坏组合）。
     func load(result: PlayResult, titleHint: String,
-              resumeSeconds: Double, autoplay: Bool) {
+              resumeSeconds: Double, autoplay: Bool,
+              firstFrameWatchdogSeconds: Double = 12,
+              firstFrameDeadlineSeconds: Double = 24) {
         generation += 1
         currentResult = result
         currentTitleHint = titleHint
@@ -66,6 +84,9 @@ final class ShortDramaPlayerController: ObservableObject {
         hasFirstFrame = false
         videoSize = .zero
         wantsPlay = autoplay
+        self.firstFrameWatchdogSeconds = max(firstFrameWatchdogSeconds, 1)
+        firstFrameDeadlineAt = Date().addingTimeInterval(
+            max(firstFrameDeadlineSeconds, 1))
         let resume = ShortDramaFeedLogic.resumePosition(saved: resumeSeconds,
                                                         duration: 0)
         startEngine(kind: PlayerEngineSelection.preferredKind(
@@ -97,8 +118,15 @@ final class ShortDramaPlayerController: ObservableObject {
         firstFrameWatchdog?.cancel()
         guard wantsPlay else { return }
         let gen = generation
+        // 单引擎看门狗与双引擎总期限取小：兜底引擎只剩总
+        // 期限余额，不再叠加一整段等待（重试约 20 秒根因）。
+        let remaining = firstFrameDeadlineAt.map {
+            max($0.timeIntervalSinceNow, 0.5)
+        } ?? firstFrameWatchdogSeconds
+        let waitSeconds = min(firstFrameWatchdogSeconds, remaining)
         firstFrameWatchdog = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 12_000_000_000)
+            try? await Task.sleep(
+                nanoseconds: UInt64(waitSeconds * 1_000_000_000))
             guard let self, !Task.isCancelled,
                   gen == self.generation, armedKind == self.kind,
                   self.wantsPlay, !self.hasFirstFrame else { return }
@@ -289,6 +317,32 @@ final class ShortDramaPlayerController: ObservableObject {
 
 // MARK: - Feed 模型
 
+/// 解析超时竞速的单次恢复盒（MainActor 串行，无数据竞争）。
+@MainActor
+private final class ResolveRaceBox {
+    private var continuation: CheckedContinuation<PlayResult, Error>?
+
+    init(continuation: CheckedContinuation<PlayResult, Error>) {
+        self.continuation = continuation
+    }
+
+    @discardableResult
+    func resume(returning result: PlayResult) -> Bool {
+        guard let continuation else { return false }
+        self.continuation = nil
+        continuation.resume(returning: result)
+        return true
+    }
+
+    @discardableResult
+    func resume(throwing error: Error) -> Bool {
+        guard let continuation else { return false }
+        self.continuation = nil
+        continuation.resume(throwing: error)
+        return true
+    }
+}
+
 @MainActor
 final class ShortDramaFeedModel: ObservableObject {
     enum FeedState: Equatable {
@@ -358,6 +412,7 @@ final class ShortDramaFeedModel: ObservableObject {
         currentIndex = 0
         failedIndices = []
         consecutiveAutoSkips = 0
+        resetFailureStreak()
         userPaused = false
         refreshFavoriteMirror()
         playCurrent(manual: false)
@@ -369,6 +424,13 @@ final class ShortDramaFeedModel: ObservableObject {
     /// 按「小于最后集即已看」会把跳集误标，故不借用该口径）。
     /// key 为 Feed 条目 id，value 为 0 基集下标集合。
     @Published private(set) var watchedEpisodes: [String: Set<Int>] = [:]
+    /// 本会话各集已播进度（与播放器位置同源保存）：选集格
+    /// 「已播 0:24 / 已看」标记的数据源。旧逻辑只有播完/
+    /// 九成才记已看、当前集暂停一律写「未播放」，播到
+    /// 0:24 打开选集也写未播放（Blind Press 复按）。
+    /// key 为 Feed 条目 id，内层 key 为 0 基集下标。
+    @Published private(set) var episodeProgressByItem:
+        [String: [Int: ShortDramaEpisodeProgress]] = [:]
     /// 未筛选的已加载条目全集，筛选只改展示子集不丢供给。
     private var allLoadedItems: [ShortDramaFeedItem] = []
     private var lockMachine = ShortDramaSeriesLockMachine()
@@ -411,6 +473,7 @@ final class ShortDramaFeedModel: ObservableObject {
         currentIndex = 0
         failedIndices = []
         consecutiveAutoSkips = 0
+        resetFailureStreak()
         userPaused = false
         refreshFavoriteMirror()
         playCurrent(manual: false)
@@ -428,6 +491,19 @@ final class ShortDramaFeedModel: ObservableObject {
     private var resolvedCacheOrder: [String] = []
     private var generation = 0
     private var consecutiveAutoSkips = 0
+    /// 同源连续失败计数（B1 换供给判定）：首帧确认清零，
+    /// 手动切条不清——手动跳过落到同源坏条目同样计入连败。
+    private var failureStreakSourceID: UUID?
+    private var failureStreakCount = 0
+    /// 本轮连败已自动拉过的下一批次数（有界，防无限召回）。
+    private var supplyEscapeBatchAttempts = 0
+    private var supplyEscapeInFlight = false
+    /// 剧集模式同剧连续失败计数（复按 B1）：首帧/换剧清零，
+    /// 连败达阈值退出剧集模式换供给，不卡死在末集错误卡。
+    private var seriesFailureItemID: String?
+    private var seriesFailureStreak = 0
+    /// 单条手动重试次数（key 同 resolvedCache），首帧清零。
+    private var manualRetryAttempts: [String: Int] = [:]
     private var userPaused = false
     private var lastNavigationWasManual = false
     private var wasPlayingBeforeHide = false
@@ -450,8 +526,25 @@ final class ShortDramaFeedModel: ObservableObject {
         playerChangeCancellable = player.objectWillChange.sink { [weak self] _ in
             self?.objectWillChange.send()
         }
+        // 中断/耳机拔出暂停按用户暂停记：回前台/切 Tab 不擅自续播；
+        // 锁屏按播放则清掉，恢复正常续播口径。
+        player.onExternalIntentChanged = { [weak self] play in
+            self?.userPaused = !play
+            if !play { self?.wasPlayingBeforeHide = false }
+        }
         player.onFirstFrame = { [weak self] in
             guard let self else { return }
+            // A02：首帧确认才清零连续自动跳过计数，解析成功不清。
+            consecutiveAutoSkips = ShortDramaFeedLogic
+                .consecutiveAutoSkips(after: .firstFrame,
+                                      current: consecutiveAutoSkips)
+            // 播通即供给恢复：连败/换批/重试计数一并清零。
+            failureStreakSourceID = nil
+            failureStreakCount = 0
+            supplyEscapeBatchAttempts = 0
+            seriesFailureItemID = nil
+            seriesFailureStreak = 0
+            manualRetryAttempts = [:]
             AppLogger.shared.log(
                 "SHORT", "first frame index=\(currentIndex) episode=\((currentItem?.episodeIndex ?? 0) + 1) series=\(isSeriesMode)")
             schedulePrefetch()
@@ -466,6 +559,15 @@ final class ShortDramaFeedModel: ObservableObject {
         }
         coordinator.onNextEpisodeResolved = { [weak self] item, result in
             self?.storeCache(result, for: item)
+        }
+        // 分片预拉健康门控：当前集首帧后、未缓冲、在播才放行。
+        coordinator.healthProvider = { [weak self] in
+            guard let self else {
+                return (hasFirstFrame: false, isBuffering: true, isPlaying: false)
+            }
+            return (hasFirstFrame: player.hasFirstFrame,
+                    isBuffering: player.isBuffering,
+                    isPlaying: player.isPlaying && player.wantsToPlay)
         }
         prewarm = coordinator
         // 线C接线：快照 SWR 后台刷新/慢源后补合并（不重置当前条）。
@@ -504,6 +606,13 @@ final class ShortDramaFeedModel: ObservableObject {
         lastDwellTickAt = now
         guard feedState == .ready, !isHidden, itemError == nil,
               let item = currentItem else { return }
+        // 已播进度与播放位置同源同步（暂停时 tick 也跑，
+        // 打开选集看到的秒数就是当前进度）。
+        captureCurrentEpisodeProgress()
+        // 当前集卡顿立即停分片预拉，不抢带宽（已拉缓存保留）。
+        if player.isBuffering {
+            prewarm?.suspendSegmentPrefetchForBuffering()
+        }
         let trigger = lockMachine.observeTick(
             itemID: item.id, episodeIndex: item.episodeIndex,
             totalEpisodes: item.totalEpisodes,
@@ -566,55 +675,141 @@ final class ShortDramaFeedModel: ObservableObject {
 
     private func loadFirstPage(keepPosition: Bool = false) {
         feedState = items.isEmpty ? .loading : feedState
-        let keepID = keepPosition ? currentItem?.id : nil
-        let keepItem = keepPosition ? currentItem : nil
+        // keepPosition 只来自用户点刷新：旧供给 id 集合用来
+        // 判定新页有没有真新条目（刷新换批判定，见
+        // ShortDramaFeedLogic.refreshOutcome）。
+        let oldIDs = keepPosition ? items.map(\.id) : []
         loadTask?.cancel()
         loadTask = Task { [weak self] in
             guard let self else { return }
             do {
-                let page = try await provider.loadFeed(cursor: nil)
+                // A03：首批为空但还有后续批次时自动续拉，不误导
+                // 用户去导入源；续拉耗尽仍为空且已有内容时保留
+                // Feed/当前位置/在播集并提示，与抛错路径一致。
+                var page = try await provider.loadFeed(cursor: nil)
+                var fetchAttempts = 1
+                while true {
+                    guard !Task.isCancelled else { return }
+                    switch ShortDramaFeedLogic.emptyFirstPageAction(
+                        itemCount: page.items.count,
+                        nextCursor: page.nextCursor,
+                        hasExistingItems: !items.isEmpty,
+                        fetchAttempts: fetchAttempts) {
+                    case .fetchNext(let cursor):
+                        page = try await provider.loadFeed(cursor: cursor)
+                        fetchAttempts += 1
+                    case .preserveExisting:
+                        isRefreshing = false
+                        AppLogger.shared.log(
+                            "SHORT", "feed refresh empty keep existing count=\(items.count)")
+                        showToast("刷新失败，先看现在的")
+                        return
+                    case .showEmpty:
+                        isRefreshing = false
+                        nextCursor = nil
+                        failedIndices = []
+                        consecutiveAutoSkips = 0
+                        resetFailureStreak()
+                        allLoadedItems = []
+                        items = []
+                        currentIndex = 0
+                        lockMachine.resetToRecommend()
+                        playbackMode = .recommend
+                        feedState = .empty
+                        player.stop()
+                        return
+                    case .usePage:
+                        break
+                    }
+                    if !page.items.isEmpty { break }
+                }
                 guard !Task.isCancelled else { return }
                 isRefreshing = false
                 nextCursor = page.nextCursor
                 failedIndices = []
                 consecutiveAutoSkips = 0
-                if page.items.isEmpty {
-                    allLoadedItems = []
-                    items = []
-                    currentIndex = 0
-                    lockMachine.resetToRecommend()
-                    playbackMode = .recommend
-                    feedState = .empty
-                    player.stop()
-                    return
-                }
+                resetFailureStreak()
                 let wasReady = feedState == .ready
-                allLoadedItems = page.items
-                items = displayItems(from: page.items, channel: channel,
-                                     sourceFilter: sourceFilter)
-                if items.isEmpty {
-                    items = page.items; sourceFilter = .all
+                var newItems = displayItems(
+                    from: page.items, channel: channel,
+                    sourceFilter: sourceFilter)
+                if newItems.isEmpty {
+                    newItems = page.items; sourceFilter = .all
                     channel = ShortDramaPosterBrowseLogic.channelAll
                 }
-                feedState = .ready
-                if let keepID, let index = items.firstIndex(where: { $0.id == keepID }) {
-                    currentIndex = index
-                } else {
-                    currentIndex = 0
-                }
-                AppLogger.shared.log("SHORT", "feed loaded count=\(items.count) firstSource=\(items.first?.source.name ?? "-") pluginItems=\(items.filter { $0.source.kind == .hgPlugin }.count)")
-                refreshFavoriteMirror()
-                // 刷新后当前条没变且在播：不重载打断，只更新供给顺序。
-                if wasReady, keepID != nil, keepID == currentItem?.id,
-                   itemError == nil {
-                    // 保留正在播的集号/线路，不让刷新把剧集模式
-                    // 当前集重置成供给层的首集标签。
-                    if let keepItem {
-                        items[currentIndex] = keepItem
+                AppLogger.shared.log("SHORT", "feed loaded count=\(newItems.count) firstSource=\(newItems.first?.source.name ?? "-") pluginItems=\(newItems.filter { $0.source.kind == .hgPlugin }.count) refresh=\(keepPosition)")
+                // 用户点刷新（keepPosition）且已有内容在播：
+                // 按 refreshOutcome 处置，不再跟随当前剧
+                // 早退静默停原地（复按：连点刷新三次都停
+                // 同一剧）。判定用完成时刻的当前条，用户
+                // 在召回期间滑走也以他现在看的为准。
+                if keepPosition, wasReady, let before = currentItem {
+                    let outcome = ShortDramaFeedLogic.refreshOutcome(
+                        oldIDs: oldIDs,
+                        newIDs: newItems.map(\.id),
+                        newSourceIDs: newItems.map { $0.source.id },
+                        currentID: before.id,
+                        currentSourceID: before.source.id,
+                        isSeriesMode: isSeriesMode,
+                        hasError: itemError != nil)
+                    switch outcome {
+                    case .switchTo(let index, let isNewSupply):
+                        // 先把当前集进度/已看记下再换条。
+                        markWatchedIfNearEnd()
+                        recordCurrentProgress()
+                        allLoadedItems = page.items
+                        items = newItems
+                        feedState = .ready
+                        currentIndex = index
+                        episodePanelRefs = []
+                        lockMachine.resetToRecommend()
+                        playbackMode = .recommend
+                        userPaused = false
+                        refreshFavoriteMirror()
+                        playCurrent(manual: false)
+                        loadMoreIfNeeded()
+                        if !isNewSupply {
+                            showToast("暂无新剧，已为你换一条")
+                        }
+                        return
+                    case .keepCurrentLatest, .keepSeriesCurrent:
+                        allLoadedItems = page.items
+                        items = newItems
+                        feedState = .ready
+                        if let index = items.firstIndex(
+                            where: { $0.id == before.id }) {
+                            currentIndex = index
+                            // 保留正在播的集号/线路，不让刷新
+                            // 把当前集重置成供给层首集标签。
+                            items[currentIndex] = before
+                            syncAllLoadedCurrent()
+                        }
+                        refreshFavoriteMirror()
+                        if case .keepSeriesCurrent(let hasNew) = outcome {
+                            showToast(hasNew
+                                ? "已刷新供给，当前剧继续播"
+                                : "已是最新，当前剧继续播")
+                        } else if itemError != nil {
+                            // 只有这一部且播不了：明示最新
+                            // 并重试一次，不静默停错误卡。
+                            showToast("已是最新，正在重试")
+                            lockMachine.resetToRecommend()
+                            playbackMode = .recommend
+                            userPaused = false
+                            playCurrent(manual: false)
+                            return
+                        } else {
+                            showToast("已是最新，暂无新剧")
+                        }
+                        loadMoreIfNeeded()
+                        return
                     }
-                    loadMoreIfNeeded()
-                    return
                 }
+                allLoadedItems = page.items
+                items = newItems
+                feedState = .ready
+                currentIndex = 0
+                refreshFavoriteMirror()
                 // 整页供给替换：回推荐模式重新按停留判定，
                 // 不把上一页的剧集锁定带到新条目上。
                 lockMachine.resetToRecommend()
@@ -700,7 +895,13 @@ final class ShortDramaFeedModel: ObservableObject {
             case .alreadyFirst:
                 showToast("已是第一集")
             case .alreadyLatest:
-                showToast("已是最新集 · 点左上角返回回推荐")
+                // 末集失败态上滑同跳过：脱困换供给，不卡死；
+                // 正常播放末集上滑仍只提示（锁定行为）。
+                if itemError != nil {
+                    escapeSeriesFailure()
+                } else {
+                    showToast("已是最新集 · 点左上角返回回推荐")
+                }
             case .needEpisodeList:
                 // 总集数未知：拉集表确认有没有下一集再切，
                 // 拉取期间不把用户甩去别的剧。
@@ -715,7 +916,12 @@ final class ShortDramaFeedModel: ObservableObject {
                        refs.indices.contains(item.episodeIndex + 1) {
                         goToEpisode(item.episodeIndex + 1, manual: true)
                     } else if currentItem?.id == requestedID {
-                        showToast("已是最新集 · 点左上角返回回推荐")
+                        // 集表确认无下一集：失败态脱困，正常态提示。
+                        if itemError != nil {
+                            escapeSeriesFailure()
+                        } else {
+                            showToast("已是最新集 · 点左上角返回回推荐")
+                        }
                     }
                 }
             }
@@ -739,7 +945,12 @@ final class ShortDramaFeedModel: ObservableObject {
         AppLogger.shared.log("SHORT", "moved index=\(index) source=\(currentItem?.source.name ?? "-")")
         lastNavigationWasManual = manual
         userPaused = false
-        consecutiveAutoSkips = 0
+        // 手动切条清零保留；自动推进（播完下一条）不清，靠首帧清。
+        if manual {
+            consecutiveAutoSkips = ShortDramaFeedLogic
+                .consecutiveAutoSkips(after: .manualNavigation,
+                                      current: consecutiveAutoSkips)
+        }
         if let item = currentItem {
             lockMachine.beginRecommendItem(
                 itemID: item.id, episodeIndex: item.episodeIndex,
@@ -752,26 +963,243 @@ final class ShortDramaFeedModel: ObservableObject {
 
     func skipCurrent() {
         if isSeriesMode {
+            // 末集已失败时跳过必须脱困换供给，永远有反应
+            // （复按 B1：旧逻辑只弹 toast，用户以为按钮死了）。
+            if let item = currentItem,
+               ShortDramaFeedLogic.seriesSkipAction(
+                   episodeIndex: item.episodeIndex,
+                   totalEpisodes: item.totalEpisodes,
+                   hasError: itemError != nil) == .escapeToSupply {
+                escapeSeriesFailure()
+                return
+            }
             handleSwipe(direction: 1)
             return
         }
+        guard !supplyEscapeInFlight else { return }
+        // 已连败 2 条同源时手动跳过直接换供给，不再落到
+        // 下一条同源坏条目（B1：跳过无效根因）。
+        if attemptSupplyEscape(threshold: 2) { return }
         if let next = ShortDramaFeedLogic.nextPlayableIndex(
             after: currentIndex, count: items.count, failed: failedIndices) {
             move(to: next)
+        } else if nextCursor != nil {
+            // 已加载条目跳完但还有下一批：拉新供给而不是报到头。
+            escapeToNextBatch()
         } else {
             showToast("已经是最后一条了")
         }
     }
 
     func retryCurrent() {
-        failedIndices.remove(currentIndex)
-        if let currentItem {
-            evictCache(for: currentItem)
+        guard let item = currentItem, !supplyEscapeInFlight else { return }
+        let key = cacheKey(for: item)
+        switch ShortDramaFeedLogic.retryDecision(
+            attemptsSoFar: manualRetryAttempts[key] ?? 0) {
+        case .retry(let attempt):
+            manualRetryAttempts[key] = attempt
+            failedIndices.remove(currentIndex)
+            evictCache(for: item)
+            itemError = nil
+            lockMachine.resetDwell()
+            userPaused = false
+            playCurrent(manual: true, isRetry: true)
+        case .giveUpAndEscape:
+            // 重试有界：不再原地重解析，换供给/跳过并明示。
+            manualRetryAttempts[key] = nil
+            if isSeriesMode {
+                // 重试耗尽同脱困：换供给，不停死在错误卡。
+                escapeSeriesFailure()
+                return
+            }
+            showToast("重试多次仍播不了，已为你换一条")
+            if attemptSupplyEscape(threshold: 1) { return }
+            if let next = ShortDramaFeedLogic.nextPlayableIndex(
+                after: currentIndex, count: items.count,
+                failed: failedIndices) {
+                move(to: next, manual: false)
+            } else if nextCursor != nil {
+                escapeToNextBatch()
+            } else {
+                itemError = "这一批源播不了，换个来源或稍后再试"
+            }
         }
+    }
+
+    private func resetFailureStreak() {
+        failureStreakSourceID = nil
+        failureStreakCount = 0
+        supplyEscapeBatchAttempts = 0
+        seriesFailureItemID = nil
+        seriesFailureStreak = 0
+        manualRetryAttempts = [:]
+    }
+
+    /// 剧集模式脱困（复按 B1）：这部剧连败/末集失败跳过时
+    /// 退出剧集模式，把当前条目标记失败后换供给——先异源
+    /// 条目，再拉下一批，再普通下一条；都无可换时停明确
+    /// 错误文案。跳过按钮与上滑永远有反应，不卡死。
+    private func escapeSeriesFailure() {
+        guard isSeriesMode, let item = currentItem else { return }
+        failedIndices.insert(currentIndex)
+        evictCache(for: item)
+        // 计入同源连败，让换供给判定直接生效。
+        if failureStreakSourceID == item.source.id {
+            failureStreakCount = max(failureStreakCount, 2)
+        } else {
+            failureStreakSourceID = item.source.id
+            failureStreakCount = 2
+            supplyEscapeBatchAttempts = 0
+        }
+        seriesFailureItemID = nil
+        seriesFailureStreak = 0
+        lockMachine.exitSeries()
+        playbackMode = .recommend
         itemError = nil
-        lockMachine.resetDwell()
+        AppLogger.shared.log(
+            "SHORT", "series failure escape index=\(currentIndex) episode=\(item.episodeIndex + 1)")
+        if attemptSupplyEscape(threshold: 1) { return }
+        if let next = ShortDramaFeedLogic.nextPlayableIndex(
+            after: currentIndex, count: items.count,
+            failed: failedIndices) {
+            showToast("这部剧播不了，已为你换一条")
+            move(to: next, manual: false)
+        } else if nextCursor != nil {
+            escapeToNextBatch()
+        } else {
+            itemError = "这部剧播不了，换个来源或稍后再试"
+            showToast("这部剧播不了")
+            player.pause()
+        }
+    }
+
+    /// 换供给尝试（B1）：达阈值时跳异源条目或拉下一批。
+    /// 返回 true 表示已接管推进，调用方不要再走原跳过逻辑。
+    @discardableResult
+    private func attemptSupplyEscape(threshold: Int) -> Bool {
+        guard !isSeriesMode, !supplyEscapeInFlight,
+              currentItem != nil else { return false }
+        switch ShortDramaFeedLogic.supplyEscapeAction(
+            current: currentIndex,
+            sourceIDs: items.map { $0.source.id },
+            failed: failedIndices,
+            sameSourceStreak: failureStreakCount,
+            consecutiveAutoSkips: consecutiveAutoSkips,
+            hasNextCursor: nextCursor != nil,
+            batchAttempts: supplyEscapeBatchAttempts,
+            threshold: threshold) {
+        case .jumpToDifferentSource(let target):
+            jumpToSupplyEscapeTarget(target)
+            return true
+        case .loadNextBatch:
+            escapeToNextBatch()
+            return true
+        case .none:
+            return false
+        }
+    }
+
+    private func jumpToSupplyEscapeTarget(_ target: Int) {
+        guard items.indices.contains(target) else { return }
+        // 换供给算一次自动推进，受上限 8 约束（判定已把关）。
+        consecutiveAutoSkips = ShortDramaFeedLogic
+            .consecutiveAutoSkips(after: .autoSkipped,
+                                  current: consecutiveAutoSkips)
+        showToast("这一批源播不了，已为你换一批")
+        AppLogger.shared.log(
+            "SHORT", "supply escape from=\(currentIndex) to=\(target) streak=\(failureStreakCount)")
+        recordCurrentProgress()
+        currentIndex = target
+        itemError = nil
+        lastNavigationWasManual = false
         userPaused = false
-        playCurrent(manual: true)
+        if let item = currentItem {
+            lockMachine.beginRecommendItem(
+                itemID: item.id, episodeIndex: item.episodeIndex,
+                totalEpisodes: item.totalEpisodes)
+        }
+        refreshFavoriteMirror()
+        playCurrent(manual: false)
+        loadMoreIfNeeded()
+    }
+
+    /// 已加载条目无异源可播：拉下一批召回（有界）找异源条目。
+    /// 拉取期间明示换批中；找不到停错误卡给明确文案，不空转。
+    private func escapeToNextBatch() {
+        guard !supplyEscapeInFlight, let failedItem = currentItem,
+              nextCursor != nil else { return }
+        supplyEscapeInFlight = true
+        itemError = nil
+        isResolving = true
+        showToast("这一批源播不了，正在为你换一批")
+        let failedSourceID = failedItem.source.id
+        let requestedID = failedItem.id
+        Task { [weak self] in
+            guard let self else { return }
+            defer { supplyEscapeInFlight = false }
+            while supplyEscapeBatchAttempts
+                    < ShortDramaFeedLogic.maxSupplyEscapeBatchAttempts,
+                  let cursor = nextCursor {
+                supplyEscapeBatchAttempts += 1
+                nextCursor = nil
+                do {
+                    let page = try await provider.loadFeed(cursor: cursor)
+                    // 用户已切走：合并供给但不抢推进。
+                    let merged = ShortDramaFeedLogic.merged(
+                        existing: allLoadedItems, page: page.items)
+                    allLoadedItems = merged.items
+                    let subset = displayItems(
+                        from: merged.items, channel: channel,
+                        sourceFilter: sourceFilter)
+                    items = subset.isEmpty ? merged.items : subset
+                    if subset.isEmpty {
+                        sourceFilter = .all
+                        channel = ShortDramaPosterBrowseLogic.channelAll
+                    }
+                    nextCursor = page.nextCursor
+                    if let index = items.firstIndex(
+                        where: { $0.id == requestedID }) {
+                        currentIndex = index
+                    }
+                    AppLogger.shared.log(
+                        "SHORT", "supply escape batch added=\(merged.added) total=\(items.count)")
+                } catch {
+                    AppLogger.shared.log(
+                        "SHORT", "supply escape batch failed")
+                    break
+                }
+                guard currentItem?.id == requestedID, !isSeriesMode
+                else { return }
+                // 新批次里找异源未失败条目（阈值已满足，
+                // 这里只借判定找目标/决定是否再拉一批）。
+                switch ShortDramaFeedLogic.supplyEscapeAction(
+                    current: currentIndex,
+                    sourceIDs: items.map { $0.source.id },
+                    failed: failedIndices,
+                    sameSourceStreak: max(
+                        failureStreakCount,
+                        ShortDramaFeedLogic.supplyEscapeThreshold),
+                    consecutiveAutoSkips: consecutiveAutoSkips,
+                    hasNextCursor: nextCursor != nil,
+                    batchAttempts: supplyEscapeBatchAttempts) {
+                case .jumpToDifferentSource(let target)
+                    where items[target].source.id != failedSourceID:
+                    jumpToSupplyEscapeTarget(target)
+                    return
+                case .loadNextBatch:
+                    continue
+                default:
+                    break
+                }
+                break
+            }
+            guard currentItem?.id == requestedID, !isSeriesMode else {
+                return
+            }
+            isResolving = false
+            itemError = "这一批源播不了，换个来源或稍后再试"
+            player.pause()
+        }
     }
 
     /// 进入剧集模式（停留锁定/选集/海报选片/通栏首点共用）：
@@ -857,6 +1285,7 @@ final class ShortDramaFeedModel: ObservableObject {
         feedState = .ready
         failedIndices = []
         consecutiveAutoSkips = 0
+        resetFailureStreak()
         lastNavigationWasManual = true
         lockMachine.resetToRecommend()
         playbackMode = .recommend
@@ -924,7 +1353,11 @@ final class ShortDramaFeedModel: ObservableObject {
             guard let refs = await ensureEpisodeRefs(for: current),
                   let ref = refs.first(where: { $0.index == target }) else {
                 if currentItem?.id == requestedID {
-                    showToast("已是最新集 · 点左上角返回回推荐")
+                    if itemError != nil, isSeriesMode {
+                        escapeSeriesFailure()
+                    } else {
+                        showToast("已是最新集 · 点左上角返回回推荐")
+                    }
                 }
                 return
             }
@@ -1051,13 +1484,69 @@ final class ShortDramaFeedModel: ObservableObject {
 
     func isWatched(episodeIndex: Int) -> Bool {
         guard let item = currentItem else { return false }
-        return watchedEpisodes[item.id]?.contains(episodeIndex) ?? false
+        if watchedEpisodes[item.id]?.contains(episodeIndex) == true {
+            return true
+        }
+        return episodeProgress(episodeIndex: episodeIndex)?.isNearEnd
+            ?? false
+    }
+
+    /// 某集已播进度（选集格标记数据源）：当前集以播放器
+    /// 实时位置为准（与进度条同源），切走的集用切走时
+    /// 保存的同一位置；两者经同一合并口径，不各算各的。
+    func episodeProgress(episodeIndex: Int)
+        -> ShortDramaEpisodeProgress? {
+        guard let item = currentItem else { return nil }
+        let stored = episodeProgressByItem[item.id]?[episodeIndex]
+        guard episodeIndex == item.episodeIndex,
+              player.hasFirstFrame, !isResolving else { return stored }
+        return ShortDramaFeedLogic.mergedEpisodeProgress(
+            existing: stored,
+            positionSeconds: player.positionSeconds,
+            durationSeconds: player.durationSeconds) ?? stored
+    }
+
+    /// 把当前集播放位置存进已播进度（tick/切条/切集/
+    /// 暂停/离页共用，经 recordCurrentProgress 与
+    /// dwellTick 调用）：解析中播放器还是上一集画面，
+    /// 不记，防把上一集秒数记到新集头上。
+    private func captureCurrentEpisodeProgress(
+        positionOverride: Double? = nil) {
+        guard let item = currentItem, player.hasFirstFrame,
+              !isResolving else { return }
+        let existing = episodeProgressByItem[item.id]?[item.episodeIndex]
+        guard let merged = ShortDramaFeedLogic.mergedEpisodeProgress(
+            existing: existing,
+            positionSeconds: positionOverride ?? player.positionSeconds,
+            durationSeconds: player.durationSeconds) else { return }
+        // 变化不足半秒不写，避免 tick 每 0.5 秒都触发发布。
+        if let existing,
+           abs(existing.positionSeconds - merged.positionSeconds) < 0.5,
+           existing.durationSeconds == merged.durationSeconds {
+            return
+        }
+        episodeProgressByItem[item.id, default: [:]][item.episodeIndex]
+            = merged
     }
 
     // MARK: 播放当前条
 
-    private func playCurrent(manual: Bool) {
+    private func playCurrent(manual: Bool, isRetry: Bool = false) {
         guard let item = currentItem else { return }
+        // 续播集的历史进度先入已播标记：首帧/暂停前打开
+        // 选集也如实显示已播秒数，不写未播放。已有更新的
+        // 本会话进度时不回退。
+        if item.resumeSeconds >= 1 {
+            let existing = episodeProgressByItem[item.id]?[
+                item.episodeIndex]
+            if existing == nil
+                || item.resumeSeconds > (existing?.positionSeconds ?? 0) {
+                episodeProgressByItem[item.id, default: [:]][
+                    item.episodeIndex] = ShortDramaEpisodeProgress(
+                        positionSeconds: item.resumeSeconds,
+                        durationSeconds: existing?.durationSeconds ?? 0)
+            }
+        }
         lockMachine.beginRecommendItem(
             itemID: item.id, episodeIndex: item.episodeIndex,
             totalEpisodes: item.totalEpisodes)
@@ -1072,14 +1561,25 @@ final class ShortDramaFeedModel: ObservableObject {
         if let cached = cachedResult(for: item) {
             isResolving = false
             player.load(result: cached, titleHint: titleHint(for: item),
-                        resumeSeconds: item.resumeSeconds, autoplay: !isHidden && !userPaused)
+                        resumeSeconds: item.resumeSeconds, autoplay: !isHidden && !userPaused,
+                        firstFrameWatchdogSeconds: isRetry
+                            ? ShortDramaFeedLogic.retryFirstFrameWatchdogSeconds : 12,
+                        firstFrameDeadlineSeconds: isRetry
+                            ? ShortDramaFeedLogic.retryFirstFrameDeadlineSeconds : 24)
             if isHidden && !userPaused { wasPlayingBeforeHide = true }
             return
         }
         resolveTask = Task { [weak self] in
             guard let self else { return }
             do {
-                let result = try await provider.resolvePlayable(item)
+                // 重试解析有界：超时按失败走换供给，不无限等
+                // 供给层串行详情+解析（B1 重试约 20 秒根因之一）。
+                let result = isRetry
+                    ? try await resolveWithTimeout(
+                        item,
+                        seconds: ShortDramaFeedLogic
+                            .retryResolveTimeoutSeconds)
+                    : try await provider.resolvePlayable(item)
                 guard !Task.isCancelled, gen == generation else { return }
                 isResolving = false
                 guard !result.url.isEmpty else {
@@ -1087,16 +1587,49 @@ final class ShortDramaFeedModel: ObservableObject {
                     return
                 }
                 storeCache(result, for: item)
-                consecutiveAutoSkips = 0
+                // A02：解析成功不清零，首帧确认才清（onFirstFrame）。
+                consecutiveAutoSkips = ShortDramaFeedLogic
+                    .consecutiveAutoSkips(after: .resolved,
+                                          current: consecutiveAutoSkips)
                 player.load(result: result, titleHint: titleHint(for: item),
                             resumeSeconds: item.resumeSeconds,
-                            autoplay: !isHidden && !userPaused)
+                            autoplay: !isHidden && !userPaused,
+                            firstFrameWatchdogSeconds: isRetry
+                                ? ShortDramaFeedLogic.retryFirstFrameWatchdogSeconds : 12,
+                            firstFrameDeadlineSeconds: isRetry
+                                ? ShortDramaFeedLogic.retryFirstFrameDeadlineSeconds : 24)
                 if isHidden && !userPaused { wasPlayingBeforeHide = true }
             } catch {
                 guard !Task.isCancelled, gen == generation else { return }
                 isResolving = false
                 handleItemFailure(message: Self.humanMessage(for: error),
                                   manual: manual)
+            }
+        }
+    }
+
+    /// 解析超时竞速（仅手动重试用）：到点取消等待并按失败
+    /// 处理；供给层在途任务由其去重缓存自行收尾，不落盘。
+    private func resolveWithTimeout(_ item: ShortDramaFeedItem,
+                                    seconds: Double) async throws
+        -> PlayResult {
+        let provider = self.provider
+        return try await withCheckedThrowingContinuation { continuation in
+            let race = ResolveRaceBox(continuation: continuation)
+            let work = Task { @MainActor in
+                do {
+                    let result = try await provider.resolvePlayable(item)
+                    race.resume(returning: result)
+                } catch {
+                    race.resume(throwing: error)
+                }
+            }
+            Task { @MainActor in
+                try? await Task.sleep(
+                    nanoseconds: UInt64(max(seconds, 0.1) * 1_000_000_000))
+                if race.resume(throwing: EngineError.network("重试超时")) {
+                    work.cancel()
+                }
             }
         }
     }
@@ -1112,18 +1645,59 @@ final class ShortDramaFeedModel: ObservableObject {
         // 失败重置停留计时：坏集不靠挂机锁定。
         lockMachine.resetDwell()
         if isSeriesMode {
-            // 剧集模式失败停在错误卡（重试/跳过这一集），
-            // 不自动甩去别的剧，也不退出剧集模式。
+            // 剧集模式单集失败停错误卡（重试/跳过这一集），
+            // 不擅自甩出剧集模式；但同剧连败达阈值（复按：
+            // 全 2 集连败到末集）判定这部剧播不了，自动退出
+            // 剧集模式换供给，不等用户手动刷新脱困。
             if let currentItem { evictCache(for: currentItem) }
             player.pause()
-            itemError = message
+            if let item = currentItem {
+                if seriesFailureItemID == item.id {
+                    seriesFailureStreak += 1
+                } else {
+                    seriesFailureItemID = item.id
+                    seriesFailureStreak = 1
+                }
+            }
             AppLogger.shared.log(
-                "SHORT", "series item failed stay episode=\((currentItem?.episodeIndex ?? 0) + 1)")
+                "SHORT", "series item failed episode=\((currentItem?.episodeIndex ?? 0) + 1) streak=\(seriesFailureStreak)")
+            if ShortDramaFeedLogic.shouldEscapeSeriesOnFailure(
+                seriesFailureStreak: seriesFailureStreak) {
+                escapeSeriesFailure()
+                return
+            }
+            itemError = message
             return
         }
         failedIndices.insert(currentIndex)
         if let currentItem { evictCache(for: currentItem) }
         player.pause()
+        // 同源连败计数（B1）：换源失败重新计，首帧清零。
+        if let sourceID = currentItem?.source.id {
+            if failureStreakSourceID == sourceID {
+                failureStreakCount += 1
+            } else {
+                failureStreakSourceID = sourceID
+                failureStreakCount = 1
+                supplyEscapeBatchAttempts = 0
+            }
+        }
+        // 连败达阈值先换供给（异源条目/下一批召回），
+        // 即使用户是手动滑到的也不再逐条同源坏下去；
+        // 剧集模式已在上方停错误卡，静默锁定不被破坏。
+        if attemptSupplyEscape(
+            threshold: ShortDramaFeedLogic.supplyEscapeThreshold) {
+            return
+        }
+        // 连败 2 条且已无下一条可跳（到末条）：不等第 3 条，
+        // 直接换供给/拉下一批，不停死在末条错误卡。
+        if failureStreakCount >= 2,
+           ShortDramaFeedLogic.nextPlayableIndex(
+               after: currentIndex, count: items.count,
+               failed: failedIndices) == nil,
+           attemptSupplyEscape(threshold: 2) {
+            return
+        }
         let action = ShortDramaFeedLogic.failureAction(
             current: currentIndex, count: items.count,
             failed: failedIndices,
@@ -1131,7 +1705,9 @@ final class ShortDramaFeedModel: ObservableObject {
             manual: manual)
         switch action {
         case .autoSkip(let next):
-            consecutiveAutoSkips += 1
+            consecutiveAutoSkips = ShortDramaFeedLogic
+                .consecutiveAutoSkips(after: .autoSkipped,
+                                      current: consecutiveAutoSkips)
             showToast("这一集播不了，已为你跳过")
             AppLogger.shared.log(
                 "SHORT", "item failed auto-skip from=\(currentIndex) to=\(next)")
@@ -1148,8 +1724,13 @@ final class ShortDramaFeedModel: ObservableObject {
             playCurrent(manual: false)
             loadMoreIfNeeded()
         case .stayWithError:
-            itemError = message
-            AppLogger.shared.log("SHORT", "item failed stay index=\(currentIndex)")
+            // 整批同源连败且无异源/下一批可换：明示是这一批
+            // 源的问题，不让用户以为只是这一集坏了反复重试。
+            itemError = failureStreakCount
+                >= ShortDramaFeedLogic.supplyEscapeThreshold
+                ? "这一批源播不了，换个来源或稍后再试"
+                : message
+            AppLogger.shared.log("SHORT", "item failed stay index=\(currentIndex) streak=\(failureStreakCount)")
         }
     }
 
@@ -1223,7 +1804,7 @@ final class ShortDramaFeedModel: ObservableObject {
         }
     }
 
-    // MARK: 预取下一条/下一集（只预解析，不预拉媒体）
+    // MARK: 预取下一条/下一集（预解析+首段分片预拉，健康门控）
 
     /// 预热调度（线C协调器）：只在当前条首帧已出画后启动。
     /// 推荐模式预解析下一条+备再下一条详情+封面预取；剧集
@@ -1300,6 +1881,9 @@ final class ShortDramaFeedModel: ObservableObject {
         let seconds = ShortDramaFeedLogic.seekSeconds(
             fraction: fraction, duration: player.durationSeconds)
         player.seek(to: seconds)
+        // 拖完立刻同步已播标记（暂停拖进度后马上开选集
+        // 也对得上），tick 随后以播放器位置校准。
+        captureCurrentEpisodeProgress(positionOverride: seconds)
     }
 
     // MARK: 切 Tab / 离开 Feed：暂停与续播
@@ -1337,6 +1921,9 @@ final class ShortDramaFeedModel: ObservableObject {
 
     private func recordCurrentProgress() {
         guard let item = currentItem, player.hasFirstFrame else { return }
+        // 切走/暂停/离页写历史的同一时刻存已播进度，
+        // 选集标记与历史进度同源、切集后同步。
+        captureCurrentEpisodeProgress()
         actions.recordProgress(item, player.positionSeconds,
                                player.durationSeconds)
     }

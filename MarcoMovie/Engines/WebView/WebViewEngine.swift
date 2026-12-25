@@ -40,7 +40,7 @@ final class WebViewEngine: SourceEngine {
         let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://"),
               let pageURL = URL(string: trimmed) else {
-            throw EngineError.invalidConfig("嗅探地址不是 http(s) URL：\(trimmed.prefix(120))")
+            throw EngineError.invalidConfig("嗅探地址不是 http(s) URL（\(SensitiveDataRedactor.displayHost(for: trimmed))）")
         }
         let userAgent = WebViewSniffLogic.userAgent(in: headers) ?? defaultUserAgent
         if WebViewSniffLogic.isDirectMediaURL(trimmed) {
@@ -183,7 +183,7 @@ final class WebViewEngine: SourceEngine {
                   let resolved = URL(string: hint, relativeTo: base)?.absoluteURL {
             target = resolved.absoluteString
         } else {
-            throw EngineError.invalidConfig("播放地址不是 http(s) URL：\(hint.prefix(120))")
+            throw EngineError.invalidConfig("播放地址不是 http(s) URL（\(SensitiveDataRedactor.displayHost(for: hint))）")
         }
         AppLogger.shared.log("WEBVIEW", "play 嗅探 源=\(config.name) 集=\(episode.title) page=\(target.prefix(120))")
         return try await Self.sniff(url: target, headers: headers, timeout: callTimeout)
@@ -195,7 +195,7 @@ final class WebViewEngine: SourceEngine {
         let api = config.api.trimmingCharacters(in: .whitespacesAndNewlines)
         guard api.hasPrefix("http://") || api.hasPrefix("https://"),
               let url = URL(string: api) else {
-            throw EngineError.invalidConfig("WebView 源「\(config.name)」api 不是站点首页 URL：\(api.prefix(120))")
+            throw EngineError.invalidConfig("WebView 源「\(config.name)」api 不是站点首页 URL（\(SensitiveDataRedactor.displayHost(for: api))）")
         }
         return url
     }

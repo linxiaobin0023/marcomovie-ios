@@ -19,6 +19,35 @@ final class AppShellState: ObservableObject {
     @Published var needsOnboarding: Bool = false
 }
 
+
+/// 当前源解析纯逻辑：停用源永远不算当前源。全部停用时返回 nil，
+/// 首页走诚实空态，不拿停用源加载、不伪装有当前源
+/// （2026-12-24 批次2 状态诚实）。
+enum CurrentSourcePolicy {
+    static func resolve(sources: [SourceConfig],
+                        currentId: UUID?) -> SourceConfig? {
+        if let id = currentId,
+           let match = sources.first(where: { $0.id == id }),
+           match.enabled, match.isEngineReady {
+            return match
+        }
+        if let ready = sources.first(where: { $0.enabled && $0.isEngineReady }) {
+            return ready
+        }
+        if let id = currentId,
+           let match = sources.first(where: { $0.id == id }),
+           match.enabled {
+            return match
+        }
+        return sources.first(where: { $0.enabled })
+    }
+
+    /// 有源但全部停用（与「尚未导入」区分空态文案）。
+    static func allDisabled(sources: [SourceConfig]) -> Bool {
+        !sources.isEmpty && sources.allSatisfy { !$0.enabled }
+    }
+}
+
 final class AppStore: ObservableObject {
     static let shared = AppStore()
 
@@ -73,22 +102,17 @@ final class AppStore: ObservableObject {
 
     /// 当前选中的源（currentSourceId 失效时回落到第一个可用的源）。
     /// 优先级：当前源（启用+引擎就绪）> 首个启用+就绪 > 当前源（仅启用）
-    /// > 首个启用 > 首个。reconcileCurrentSource() 在每次源变更后把
-    /// currentSourceId 对齐到本计算结果，杜绝「id 指向 A、实际展示 B」
-    /// 的脱节——旧实现下首页 task/守卫按 id 校验、内容按回落源加载，
-    /// 结果被守卫整批丢弃或旧源内容挂在新源名下。
+    /// > 首个启用；全部停用返回 nil（旧实现回落首个停用源，首页
+    /// 拿停用源加载还显示为当前源）。reconcileCurrentSource() 在每次
+    /// 源变更后把 currentSourceId 对齐到本计算结果（全停用即清 nil），
+    /// 杜绝「id 指向 A、实际展示 B」的脱节。
     var currentSource: SourceConfig? {
-        if let id = currentSourceId, let match = sourceById[id],
-           match.enabled, match.isEngineReady {
-            return match
-        }
-        if let ready = sources.first(where: { $0.enabled && $0.isEngineReady }) {
-            return ready
-        }
-        if let id = currentSourceId, let match = sourceById[id], match.enabled {
-            return match
-        }
-        return sources.first(where: { $0.enabled }) ?? sources.first
+        CurrentSourcePolicy.resolve(sources: sources, currentId: currentSourceId)
+    }
+
+    /// 有源但全部停用：首页空态与「尚未导入」分开说。
+    var allSourcesDisabled: Bool {
+        CurrentSourcePolicy.allDisabled(sources: sources)
     }
 
     /// 把 currentSourceId 对齐到 currentSource 的实际回落结果。
@@ -584,7 +608,8 @@ final class AppStore: ObservableObject {
                        episode: PlayEpisode? = nil,
                        lineName: String? = nil,
                        positionSeconds: Double = 0,
-                       durationSeconds: Double = 0) {
+                       durationSeconds: Double = 0,
+                       playbackMode: HistoryPlaybackMode? = nil) {
         let existing = historyRecord(itemId: item.id, sourceId: source.id)
         let keepProgress = existing?.episodeTitle == episodeTitle && positionSeconds == 0
         let rawPosition = keepProgress ? (existing?.positionSeconds ?? 0) : positionSeconds
@@ -600,7 +625,11 @@ final class AppStore: ObservableObject {
                                      episode: episode ?? (keepProgress ? existing?.storedEpisode : nil),
                                      lineName: lineName ?? (keepProgress ? existing?.lineName : nil),
                                      positionSeconds: position,
-                                     durationSeconds: duration),
+                                     durationSeconds: duration,
+                                     // 未明示模式时保留旧标，不让
+                                     // 进度回写把短剧标冲掉。
+                                     playbackMode: playbackMode
+                                         ?? existing?.playbackMode),
                        at: 0)
         if history.count > 200 {
             history.removeLast(history.count - 200)
@@ -769,6 +798,24 @@ final class AppStore: ObservableObject {
             csp.invalidateSpiderHandles()
         }
         AppLogger.shared.log("STORE", "网盘扫码凭据已保存并同步: \(kind.displayName)")
+    }
+
+    /// 配置中心面板「同步」：把现有账号凭据经桥同步给 CSP 源，
+    /// 并销毁缓存 Spider 使其重读。返回已配置的网盘名（不含明文）。
+    @MainActor
+    @discardableResult
+    func syncConfigCenter() async -> [String] {
+        let accountsCopy = cloudAccounts
+        await Task.detached(priority: .userInitiated) {
+            CspCloudCookieBridge.sync(accounts: accountsCopy)
+        }.value
+        if let csp = EngineRegistry.shared.existingEngine(for: .cspJar) as? CspEngine {
+            csp.invalidateSpiderHandles()
+        }
+        let configured = ConfigCenterPolicy.providerStatus(accounts: accountsCopy)
+            .filter(\.configured).map(\.kind.displayName)
+        AppLogger.shared.log("STORE", "配置中心同步完成: \(configured.joined(separator: ","))")
+        return configured
     }
 
     /// 添加账号页扫码成功：五家网盘更新首个同类（与播放弹窗

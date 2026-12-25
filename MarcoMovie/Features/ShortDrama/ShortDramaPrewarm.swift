@@ -21,8 +21,9 @@ import Foundation
 //    时机一致，可直接替换现 schedulePrefetch 的单条预解析）。
 // 3. 选集抽屉打开或当前集确定后调用 prewarmNextEpisode；
 //    播完自动下一集前若已预解析，切集只剩首帧。
-// 纪律：只预解析+连接预热+封面，不预拉媒体分片（不抢当前集
-// 带宽/网盘加速会话，与详情竞速纪律一致）；蜂窝/低数据收紧
+// 纪律：预解析+连接预热+封面；2026-12-24 用户选定加首段
+// 分片预拉（下一集/下一条，健康门控+字节上限+并发 1，不抢
+// 当前集带宽，见 ShortDramaSegmentPrefetchPolicy）；蜂窝/低数据收紧
 // （NetworkPathGate 判定，低数据只预封面）；PlayResult 只经
 // 回调进内存缓存，绝不落盘/进日志；不降画质、不动强制硬解。
 
@@ -35,6 +36,42 @@ protocol ShortDramaPrewarming: AnyObject {
     /// episodeIndex 为下一集下标，FeedModel 据此存缓存/切集。
     func shortDramaPrewarmNextEpisodeResolved(item: ShortDramaFeedItem,
                                               result: PlayResult)
+}
+
+/// 首段分片预拉策略（纯逻辑，单测覆盖）：当前集首帧后且缓冲
+/// 健康持续达阈值才启动；Wi-Fi 拉首 3 片/4MB 软上限，蜂窝与
+/// unknown 只拉首片/1MB，低数据不拉。HLS 经本地代理预建会话，
+/// 播放接管后三引擎复用缓存；非 HLS 直链只 Range 拉头部热
+/// CDN/连接，引擎不复用该数据（如实标注，不算分片命中）。
+enum ShortDramaSegmentPrefetchPolicy {
+    struct Plan: Equatable {
+        let maxSegments: Int
+        let byteCap: Int
+        /// 启动前当前集须持续健康（已首帧、未缓冲、在播）的秒数。
+        let healthySecondsRequired: Double
+    }
+
+    static func plan(network: ShortDramaNetworkClass) -> Plan? {
+        switch network {
+        case .wifi:
+            return Plan(maxSegments: 3, byteCap: 4 * 1024 * 1024,
+                        healthySecondsRequired: 2)
+        case .cellular, .unknown:
+            return Plan(maxSegments: 1, byteCap: 1024 * 1024,
+                        healthySecondsRequired: 3)
+        case .lowData:
+            return nil
+        }
+    }
+
+    /// 健康门控判定：首帧已出、未在缓冲、正在播，且健康持续
+    /// 时长达标才放行分片预拉。
+    static func shouldStart(plan: Plan, hasFirstFrame: Bool,
+                            isBuffering: Bool, isPlaying: Bool,
+                            healthySeconds: Double) -> Bool {
+        hasFirstFrame && !isBuffering && isPlaying
+            && healthySeconds >= plan.healthySecondsRequired
+    }
 }
 
 /// 下一条/下一集预热协调器：去重在途、按网络档位定深度、
@@ -53,6 +90,95 @@ final class ShortDramaPrewarmCoordinator {
     var onNextEpisodeResolved: ((ShortDramaFeedItem, PlayResult) -> Void)?
 
     private var tasks: [String: Task<Void, Never>] = [:]
+    /// 分片预拉并发 1：新目标替换旧目标的等待任务。
+    private var segmentTask: Task<Void, Never>?
+    private var lastSegmentRequest: (result: PlayResult,
+                                     network: ShortDramaNetworkClass)?
+    /// 当前集健康探针（FeedModel 注入）：首帧/缓冲/在播。
+    var healthProvider: (() -> (hasFirstFrame: Bool, isBuffering: Bool, isPlaying: Bool))?
+    /// 分片预拉执行器（可注入单测）；默认走 HLS 本地代理预建会话，
+    /// 非 HLS 直链 Range 拉头部（只热连接/CDN，引擎不复用）。
+    var segmentPrefetcher: (PlayResult, ShortDramaSegmentPrefetchPolicy.Plan) -> Void = { result, plan in
+        if HLSPrefetchProxy.isEligibleHLS(result: result) {
+            HLSPrefetchProxy.shared.prewarm(
+                result: result, maxSegments: plan.maxSegments,
+                byteCap: plan.byteCap)
+        } else if let url = URL(string: result.url),
+                  url.scheme == "http" || url.scheme == "https" {
+            ShortDramaPrewarmCoordinator.pullDirectHead(url: url, headers: result.headers,
+                                byteCap: min(plan.byteCap, 512 * 1024))
+        }
+    }
+    /// 取消在途分片预拉（可注入单测）。
+    var segmentPrefetchCanceller: () -> Void = {
+        HLSPrefetchProxy.shared.cancelPrewarmInFlight()
+    }
+
+    /// 非 HLS 直链头部预拉：Range 拉一小段即停，只热连接/CDN
+    /// 边缘缓存；数据不进任何引擎缓存，不宣称命中。
+    private static func pullDirectHead(url: URL, headers: [String: String],
+                                       byteCap: Int) {
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData,
+                             timeoutInterval: 10)
+        req.setValue("bytes=0-\(max(byteCap - 1, 0))", forHTTPHeaderField: "Range")
+        for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+        let task = URLSession.shared.dataTask(with: req) { data, _, _ in
+            AppLogger.shared.log(
+                "SHORT",
+                "直链头部预拉 host=\(url.host ?? "-") bytes=\(data?.count ?? 0) reuse=none")
+        }
+        task.priority = URLSessionTask.lowPriority
+        task.resume()
+    }
+
+    /// 健康门控后启动分片预拉：等健康持续达标（轮询探针，
+    /// 中途卡顿清零重计），超时 20 秒放弃；并发 1，新调度
+    /// 取消旧等待。已拉缓存由代理 TTL/接管管理，不在此取消。
+    func scheduleSegmentPrefetch(result: PlayResult,
+                                 network: ShortDramaNetworkClass = ShortDramaPrewarmCoordinator.currentNetworkClass()) {
+        guard let plan = ShortDramaSegmentPrefetchPolicy.plan(network: network),
+              !result.url.isEmpty else { return }
+        lastSegmentRequest = (result, network)
+        segmentTask?.cancel()
+        segmentTask = Task { [weak self] in
+            guard let self else { return }
+            var healthy: Double = 0
+            var waited: Double = 0
+            while !Task.isCancelled, waited < 20 {
+                let h = self.healthProvider?()
+                    ?? (hasFirstFrame: true, isBuffering: false, isPlaying: true)
+                if ShortDramaSegmentPrefetchPolicy.shouldStart(
+                    plan: plan, hasFirstFrame: h.hasFirstFrame,
+                    isBuffering: h.isBuffering, isPlaying: h.isPlaying,
+                    healthySeconds: healthy) {
+                    self.segmentPrefetcher(result, plan)
+                    return
+                }
+                healthy = (h.hasFirstFrame && !h.isBuffering && h.isPlaying)
+                    ? healthy + 0.5 : 0
+                waited += 0.5
+                try? await Task.sleep(nanoseconds: 500_000_000)
+            }
+        }
+    }
+
+    /// 当前集卡顿/切条/hide：取消等待与在途分片拉取，
+    /// 已拉缓存保留等接管或过期。
+    func cancelSegmentPrefetch() {
+        segmentTask?.cancel()
+        segmentTask = nil
+        lastSegmentRequest = nil
+        segmentPrefetchCanceller()
+    }
+
+    /// 当前集卡顿：取消在途拉取并重新挂健康等待，缓冲恢复且
+    /// 健康持续达标后自动续预拉（dwell tick 反复调用只重置
+    /// 健康计时，不重复启动拉取）。
+    func suspendSegmentPrefetchForBuffering() {
+        guard let last = lastSegmentRequest else { return }
+        segmentPrefetchCanceller()
+        scheduleSegmentPrefetch(result: last.result, network: last.network)
+    }
 
     init(resolve: @escaping Resolve, episodes: @escaping Episodes) {
         self.resolve = resolve
@@ -106,7 +232,7 @@ final class ShortDramaPrewarmCoordinator {
             let wantPlay = playBudget > 0
             if wantPlay { playBudget -= 1 }
             if detailBudget > 0 { detailBudget -= 1 }
-            schedule(item: item, resolvePlay: wantPlay, isNextEpisode: false)
+            schedule(item: item, resolvePlay: wantPlay, isNextEpisode: false, network: network)
         }
     }
 
@@ -141,6 +267,7 @@ final class ShortDramaPrewarmCoordinator {
                   !Task.isCancelled, !result.url.isEmpty else { return }
             ConnectionWarmer.warm(urlString: result.url,
                                   headers: result.headers)
+            self.scheduleSegmentPrefetch(result: result, network: network)
             if let onNextEpisodeResolved = self.onNextEpisodeResolved {
                 onNextEpisodeResolved(nextItem, result)
             } else {
@@ -154,11 +281,13 @@ final class ShortDramaPrewarmCoordinator {
     func cancel() {
         for task in tasks.values { task.cancel() }
         tasks = [:]
+        cancelSegmentPrefetch()
     }
 
     private func schedule(item: ShortDramaFeedItem,
                           resolvePlay: Bool,
-                          isNextEpisode: Bool) {
+                          isNextEpisode: Bool,
+                          network: ShortDramaNetworkClass) {
         let key = "item|\(item.id)|\(resolvePlay ? "play" : "detail")"
         guard tasks[key] == nil else { return }
         tasks[key] = Task { [weak self] in
@@ -171,6 +300,7 @@ final class ShortDramaPrewarmCoordinator {
                       !Task.isCancelled, !result.url.isEmpty else { return }
                 ConnectionWarmer.warm(urlString: result.url,
                                       headers: result.headers)
+                self.scheduleSegmentPrefetch(result: result, network: network)
                 if let onResolved = self.onResolved {
                     onResolved(item, result)
                 } else {

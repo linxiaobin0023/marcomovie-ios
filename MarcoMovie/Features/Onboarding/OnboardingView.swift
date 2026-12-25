@@ -195,7 +195,7 @@ struct OnboardingView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("检测到剪贴板链接")
                     .font(.subheadline.weight(.semibold))
-                Text(clipboardURL ?? "")
+                Text(SensitiveDataRedactor.displayHost(for: clipboardURL))
                     .font(.caption)
                     .foregroundColor(MMDesign.textSecondary)
                     .lineLimit(2)

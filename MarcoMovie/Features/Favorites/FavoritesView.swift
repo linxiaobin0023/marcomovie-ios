@@ -1,5 +1,21 @@
 import SwiftUI
 
+/// 收藏/历史总页的打开形态判定（徽标与点按分流共用同一结果）。
+/// 历史以播放模式打标为准：标短剧一律短剧形态（普通源弱信号
+/// 也不漏）；标影视仍按条目形态判定，已确认短剧形态不因入口
+/// 不同改走影视详情。收藏无打标，保持既有形态判定。
+enum FavoritesOpenFormPolicy {
+    static func isShortDrama(item: MediaItem,
+                             source: SourceConfig?,
+                             historyRecord: HistoryRecord?) -> Bool {
+        if historyRecord?.playbackMode == .shortDrama {
+            return true
+        }
+        return ShortDramaIsolationPolicy.isShortDramaForm(
+            item: item, source: source)
+    }
+}
+
 /// 收藏页：收藏与观看历史两个分段，跨源合并展示（治理层 CrossSourceLibrary）。
 /// - 顶部 facet 筛选条：全部 / 各现存源 / 已删除的源（仅多于一个面时出现）。
 /// - 列表按加入/最近观看时间倒序，滑动删除按展示序映射 id。
@@ -281,15 +297,15 @@ struct FavoritesView: View {
     /// 视图只执行治理层决策：切源后按形态分流（短剧进短剧
     /// 形态续播、影视进详情），或失效源走聚合搜索找同名。
     private func execute(_ decision: CrossSourceOpenDecision, item: MediaItem,
-                         historyRecord: HistoryRecord?) {
+                         historyRecord: HistoryRecord?,
+                         isShortDrama: Bool) {
         switch decision {
         case .open(let sourceId, let needsSwitch):
             if needsSwitch {
                 store.currentSourceId = sourceId
             }
             if let source = store.source(byId: sourceId),
-               ShortDramaIsolationPolicy.isShortDramaForm(
-                item: item, source: source) {
+               isShortDrama {
                 shortTarget = ShortDramaModeTarget.make(
                     item: item, source: source,
                     history: historyRecord ?? store.historyRecord(
@@ -319,17 +335,18 @@ struct FavoritesView: View {
         let isOrphan: Bool
         if case .orphanFallback = decision { isOrphan = true } else { isOrphan = false }
         // 短剧形态明示：追剧收藏与影视收藏在同一列表可区分；
-        // 判定与点按分流共用隔离策略（含专用短剧源整源）。
-        let isShortDrama: Bool = {
+        // 历史合并播放模式打标，判定结果同时供徽标与点按分流。
+        let source: SourceConfig? = {
             if case .open(let sourceId, _) = decision {
-                return ShortDramaIsolationPolicy.isShortDramaForm(
-                    item: item, source: store.source(byId: sourceId))
+                return store.source(byId: sourceId)
             }
-            return ShortDramaIsolationPolicy.isShortDramaForm(
-                item: item, source: nil)
+            return nil
         }()
+        let isShortDrama = FavoritesOpenFormPolicy.isShortDrama(
+            item: item, source: source, historyRecord: historyRecord)
         return Button {
-            execute(decision, item: item, historyRecord: historyRecord)
+            execute(decision, item: item, historyRecord: historyRecord,
+                    isShortDrama: isShortDrama)
         } label: {
             HStack(spacing: Theme.spacingM) {
                 PosterView(urlString: item.posterURL, maxPixel: 180)

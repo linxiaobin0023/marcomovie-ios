@@ -4,6 +4,136 @@ import SwiftUI
 
 /// 详情页：条目信息、线路/剧集列表、收藏；点剧集经引擎解析后 sheet 打开播放器。
 /// PlayerView 由播放器层提供，init 签名 PlayerView(title: String, result: PlayResult)。
+
+/// 详情返回键显隐纯逻辑（UX-50）：小窗滚动压住返回键时视觉淡出、
+/// 点按禁用（不压小窗控件），但 VoiceOver 入口必须保留——旧实现
+/// accessibilityHidden 同步隐藏，VO 用户被困详情页无返回。
+enum DetailBackButtonPolicy {
+    static func visualOpacity(obscured: Bool) -> Double { obscured ? 0 : 1 }
+    static func allowsHitTesting(obscured: Bool) -> Bool { !obscured }
+    static func accessibilityHidden(obscured: Bool) -> Bool { false }
+}
+
+/// 剧集卡编号去重纯逻辑（Blind Press T2 复按）：集名本身
+/// 就是集号（第N集/第N话/EP N/N/0N 等）时，卡上只报一次
+/// 编号——网格只留大数字、横滑只留集名，不再「1」+「第1集」
+/// 重复。集名是真标题时编号与标题都保留。
+enum DetailEpisodeCardPolicy {
+    static func titleIsEpisodeNumber(_ title: String,
+                                     number: Int) -> Bool {
+        let compact = title
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: " ", with: "")
+            .lowercased()
+        let candidates: Set<String> = [
+            "第\(number)集", "第\(number)话", "第\(number)期",
+            "ep\(number)", "e\(number)",
+            "\(number)", String(format: "%02d", number),
+        ]
+        return candidates.contains(compact)
+    }
+
+    /// 网格卡副标题：集名即集号时不重复显示。
+    static func gridSubtitle(title: String, number: Int) -> String? {
+        titleIsEpisodeNumber(title, number: number) ? nil : title
+    }
+
+    /// 横滑卡海报角标编号：集名即集号时角标不重复报号
+    /// （下方集名已报），真标题时保留角标编号。
+    static func showsPosterNumberBadge(title: String,
+                                       number: Int) -> Bool {
+        !titleIsEpisodeNumber(title, number: number)
+    }
+}
+
+/// 详情线路芯片点按纯逻辑（Blind Press 复按：点按落相邻线路、
+/// 再点另一条无反应无反馈）。判定只认下标与正在播的线路名：
+/// - 点哪条切哪条，选中态同帧翻到被点下标；
+/// - 重复点当前线（含小窗正播该线）明确回 alreadySelected，
+///   调用方必须给可见反馈，不许静默 return；
+/// - 选中下标与小窗在播线路脱节时（自动切线后旧选中未跟上），
+///   点选中下标那条仍要真切过去，不能当「已选中」吞掉；
+/// - 用户手动选的线引擎耗尽时不许自动弹到相邻线冒充点错，
+///   停在自选线报错（与解析失败手动不换线口径一致）；自动/
+///   默认选线仍可自动换线；
+/// - 手动点按后不自动横滚揭示：被点芯片本就可见，滚行会让
+///   芯片在手指/下一次点按坐标下移位，落到相邻线。自动切线
+///   （竞速/死线/缺 Cookie）才揭示新选中。
+enum DetailLineChipPolicy {
+    /// 芯片有效热区下限（pt）：视觉胶囊即热区，不外扩重叠。
+    static let minHitHeight: CGFloat = 44
+    /// 芯片间距（pt）：热区互不重叠，间隙点按不误触相邻。
+    static let chipSpacing: CGFloat = 8
+
+    enum TapDecision: Equatable {
+        case switchTo(index: Int)
+        case alreadySelected(index: Int)
+        case invalid
+    }
+
+    static func decision(tappedIndex: Int, selectedIndex: Int,
+                         lineCount: Int, tappedLineName: String,
+                         inlineLineName: String?) -> TapDecision {
+        guard tappedIndex >= 0, tappedIndex < lineCount else {
+            return .invalid
+        }
+        if tappedIndex == selectedIndex,
+           inlineLineName == nil || inlineLineName == tappedLineName {
+            return .alreadySelected(index: tappedIndex)
+        }
+        return .switchTo(index: tappedIndex)
+    }
+
+    /// 选中变化后是否横滚揭示新选中：手动点按不滚（防移位
+    /// 落相邻），自动切线才滚。
+    static func shouldRevealOnSelectionChange(
+        userInitiated: Bool) -> Bool {
+        !userInitiated
+    }
+
+    /// 引擎耗尽自动换线门控：失败的正是用户手动选的线时不
+    /// 自动换（停在自选线报错，用户再点哪条切哪条）；其余
+    /// （自动/默认选线、自动链上的候选线）照常自动换。
+    static func allowsAutoFailover(lineChosenByUser: Bool,
+                                   failedLineName: String,
+                                   userChosenLineName: String?) -> Bool {
+        !(lineChosenByUser && failedLineName == userChosenLineName)
+    }
+
+    static func alreadySelectedMessage(lineName: String) -> String {
+        "已在「\(lineName)」线路"
+    }
+
+    static func switchingMessage(lineName: String) -> String {
+        "正在切换到「\(lineName)」…"
+    }
+
+    static func switchedMessage(lineName: String) -> String {
+        "已切换到「\(lineName)」"
+    }
+
+    static func switchedIdleMessage(lineName: String) -> String {
+        "已切换到「\(lineName)」，点剧集开始播放"
+    }
+
+    static func noEpisodeMessage(lineName: String) -> String {
+        "「\(lineName)」没有对应剧集，未切换"
+    }
+
+    static func autoSwitchedMessage(from: String, to: String,
+                                    reason: String) -> String {
+        "「\(from)」\(reason)，已自动切换至「\(to)」…"
+    }
+
+    static func manualLineFailedMessage(lineName: String) -> String {
+        "「\(lineName)」播放失败，已停留在该线路，可点其他线路"
+    }
+
+    static func restoredMessage(lineName: String) -> String {
+        "切换失败，已恢复「\(lineName)」"
+    }
+}
+
 struct DetailView: View {
     let item: MediaItem
     let source: SourceConfig
@@ -70,6 +200,10 @@ struct DetailView: View {
     /// 不压小窗控件、不与小窗画面叠影）。
     @State private var backButtonFrame: CGRect = .zero
     @State private var backButtonObscured = false
+    /// 内容已滚过小窗/海报区（S5）：顶部玻璃栏承托返回键，
+    /// 「继续」等滚动内容从栏下通过，不再被悬浮返回圆钮压住左端。
+    /// 只在跨阈值时翻转，避免滚动每帧重算整页。
+    @State private var detailScrolledPastTopBar = false
     /// 历史快路同步 selectedLineIndex 时抑制额外触发第 1 集预缓冲，避免抢当前集首帧带宽。
     @State private var suppressNextLinePreload = false
     /// 小窗是否已经自动兜底切换过引擎（传给全屏防止反复乒乓切回刚失败引擎）。
@@ -92,6 +226,23 @@ struct DetailView: View {
     /// 备选（双线预缓冲/冷点播竞速/3s 无进展竞速）；用户自选
     /// 线路后关闭竞速，尊重自选（2026-12-22 23:45 澄清）。
     @State private var lineChosenByUser = false
+    /// 用户手动选定的线路名（与 lineChosenByUser 配对）：该线
+    /// 引擎耗尽时不自动弹到相邻线；自动链候选线失败仍可换。
+    @State private var userChosenLineName: String? = nil
+    /// 正在切换到的线路下标（切线同帧置位、小窗落到该线或
+    /// 明确失败时清）：芯片区加载提示的单一事实源，不靠小窗
+    /// 浮层（用户滚到芯片区时小窗在屏外，看不见等于没反馈）。
+    @State private var pendingLineIndex: Int? = nil
+    /// 芯片区即时反馈文案（切换中/已在该线/自动切换/失败
+    /// 停留）：固定高度行展示，出现消失不推动芯片移位。
+    @State private var lineFeedback: String? = nil
+    @State private var lineFeedbackGeneration = 0
+    /// 手动点按引发的选中变化抑制一次横滚揭示（防芯片在
+    /// 手指/下一次点按坐标下移位落相邻）；自动切线照常揭示。
+    @State private var suppressNextLineReveal = false
+    /// 用户已点过线路芯片：onAppear 延迟揭示不得再滚行，
+    /// 否则瞄准旧位置的点按会落到相邻线。
+    @State private var lineRowInteracted = false
     /// 已用过持久解析缓存的 key（签名过期重试时绕过，避免死循环命中坏链）。
     @State private var persistentCacheAttempted: Set<String> = []
     /// 小窗切换中展示的明确文案（同集换线路也能即时反馈，不受 episode.id 相同影响）。
@@ -107,6 +258,11 @@ struct DetailView: View {
     @State private var quarantinedRetry: (episode: PlayEpisode, lineName: String, api: String)? = nil
     /// 详情加载因 CSP 隔离失败时的 api（重试钮先解除隔离）。
     @State private var detailQuarantinedApi: String? = nil
+    /// 详情失败时自动在其他源找到的同名条目（换源入口，不停死错误卡）。
+    @State private var alternateCandidates: [(source: SourceConfig, item: MediaItem)] = []
+    @State private var isSearchingAlternates = false
+    @State private var alternateSearchDone = false
+    @State private var showAlternateSheet = false
 
     private struct CloudRetryContext: Identifiable {
         let id = UUID()
@@ -284,24 +440,33 @@ struct DetailView: View {
                             }
                         }
                     } else if let detailLoadError {
-                        EmptyStateView(title: "详情加载失败",
-                                       message: detailLoadError,
-                                       systemImage: "wifi.exclamationmark",
-                                       actionTitle: detailQuarantinedApi == nil
-                                           ? "重试" : "解除隔离并重试") {
-                            if let api = detailQuarantinedApi {
-                                CspCrashGuard.clearQuarantine(api: api)
-                                detailQuarantinedApi = nil
-                            }
-                            Task { await retryDetailAndAutoPlay(autoplay: false) }
-                        }
-                        .frame(minHeight: 220)
-                        .padding(.top, MMDesign.Space.section)
+                        detailErrorCard(message: detailLoadError)
+                            .padding(.top, MMDesign.Space.section)
                     }
                 }
-                .padding(.bottom, 48)
+                .background(GeometryReader { contentGeo in
+                    // 内容顶边全局 y：静止为 0，下滑为负。阈值 280 在
+                    // 小窗下沿滚过返回键（约 230–270）之后、「继续」
+                    // 行顶边抵达返回键下沿（约 350）之前，顶栏先就位。
+                    Color.clear
+                        .onChange(of: contentGeo.frame(in: .global).minY) { minY in
+                            let past = minY < -280
+                            if past != detailScrolledPastTopBar {
+                                detailScrolledPastTopBar = past
+                            }
+                        }
+                })
+                // 底部留白盖过悬浮 Tab 栏高度：滚到底时末尾内容
+                // （线路芯片行/剧集）不被 Tab 栏半遮。
+                .padding(.bottom, 120)
             }
             .ignoresSafeArea(edges: .top)
+
+            // S5 顶玻璃栏：下滑后承托返回键，滚动内容从栏下通过，
+            // 不再被悬浮圆钮直接压住「继续」左端。静止时全透明，
+            // Hero 贴顶不变；小窗压住返回键期间（UX-50）同步隐藏，
+            // 不给已淡出的返回键留一条空栏。纯装饰，不拦点按/VO。
+            detailTopBar
 
             // 返回键不走 toolbar：ScrollView ignoresSafeArea(.top) 后 Hero 海报与
             // 渐变层顶到屏幕最上方；外层 ZStack 位于安全区内，返回键直接落在状态栏
@@ -314,9 +479,13 @@ struct DetailView: View {
                             backButtonFrame = frame
                         }
                 })
-                .opacity(backButtonObscured ? 0 : 1)
-                .allowsHitTesting(!backButtonObscured)
-                .accessibilityHidden(backButtonObscured)
+                .opacity(DetailBackButtonPolicy.visualOpacity(
+                    obscured: backButtonObscured))
+                .allowsHitTesting(DetailBackButtonPolicy.allowsHitTesting(
+                    obscured: backButtonObscured))
+                // UX-50：被小窗遮挡只藏视觉，VoiceOver 仍可聚焦激活返回。
+                .accessibilityHidden(DetailBackButtonPolicy.accessibilityHidden(
+                    obscured: backButtonObscured))
                 .mmAnimation(.easeOut(duration: 0.18), value: backButtonObscured)
                 .padding(.leading, MMDesign.Space.page)
                 .padding(.top, 6)
@@ -406,6 +575,9 @@ struct DetailView: View {
         }
         .sheet(item: $cloudQRContext) { context in
             cloudQRLoginSheet(context)
+        }
+        .sheet(isPresented: $showAlternateSheet) {
+            alternateSourceSheet
         }
         .sheet(isPresented: $showAIQA) {
             AIQAView(title: displayItem.title,
@@ -649,7 +821,8 @@ struct DetailView: View {
         fullscreenSync = (episode, line.name, result)
         store.recordHistory(item: displayItem, source: source,
                             episodeTitle: episode.title,
-                            episode: episode, lineName: line.name)
+                            episode: episode, lineName: line.name,
+                            playbackMode: .series)
         AppLogger.shared.log("DETAIL", "播放器内切换已提交 \(line.name) \(episode.title)")
         if let idx = line.episodes.firstIndex(where: { $0.id == episode.id }),
            idx + 1 < line.episodes.count {
@@ -661,6 +834,30 @@ struct DetailView: View {
         guard TMDBService.isEnabled else { return nil }
         return await TMDBService.search(title: displayItem.title,
                                         year: displayItem.year)
+    }
+
+    /// 下滑后出现的顶玻璃栏（S5）：高 = 状态栏 + 返回键行，
+    /// 深色毛玻璃 + 底发丝线，D4 黑白灰。显隐只由滚动阈值与
+    /// UX-50 遮挡态决定，不改变返回键自身的淡出/点按/VO 策略。
+    private var detailTopBar: some View {
+        let shown = detailScrolledPastTopBar && !backButtonObscured
+        return GeometryReader { geo in
+            VStack(spacing: 0) {
+                Rectangle()
+                    .fill(.ultraThinMaterial)
+                    .overlay(Color.black.opacity(0.45))
+                    .frame(height: geo.safeAreaInsets.top + 56)
+                Rectangle()
+                    .fill(Color.white.opacity(0.08))
+                    .frame(height: 1)
+                Spacer()
+            }
+            .ignoresSafeArea(edges: .top)
+        }
+        .opacity(shown ? 1 : 0)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+        .mmAnimation(.easeOut(duration: 0.18), value: shown)
     }
 
     /// 左上玻璃返回键：overlay 最高层，44pt 热区整圆可点。
@@ -677,6 +874,9 @@ struct DetailView: View {
         .contentShape(Circle())
         .buttonStyle(MMPressStyle(scale: 0.92))
         .accessibilityLabel("返回")
+        .accessibilityHint(backButtonObscured
+                           ? "返回键被小窗遮挡，仍可双击返回上一页"
+                           : "返回上一页")
         .zIndex(999)
     }
 
@@ -775,6 +975,8 @@ struct DetailView: View {
                             lineFailoverTried.removeAll()
                             lineFailoverCount = 0
                             inlineAutoLineNotice = nil
+                            pendingLineIndex = nil
+                            setLineFeedback(nil)
                             withMMAnimation(MMDesign.Motion.spring) { self.inline = nil }
                         },
                         onFullscreen: { position, landscape in
@@ -883,6 +1085,10 @@ struct DetailView: View {
                         guard inline != nil || !isContinueLoading else { return }
                         if let target = continueOrFirstTarget() {
                             beginPlay(target.episode, lineName: target.line.name)
+                        } else if let record = historyRecord,
+                                  let stored = record.storedEpisode {
+                            // 详情失败/未回也不阻断续播：已存集参数直达解析。
+                            beginPlay(stored, lineName: record.lineName ?? "")
                         } else if !isLoading, detail == nil {
                             // 详情此前加载失败：点播放时主动重拉详情并自动起播，不永久挂死。
                             Task { await retryDetailAndAutoPlay(autoplay: true) }
@@ -931,9 +1137,13 @@ struct DetailView: View {
                           alignment: .leading, spacing: 10) {
                     smallAction("arrow.triangle.2.circlepath", "换源", hint: "切换到下一条线路") {
                         guard let detail, detail.lines.count > 1 else {
-                            noticeMessage = detail == nil
-                                ? "详情还没加载完，稍后再换源。"
-                                : "当前只有一条线路，没有可换的源。"
+                            if detail == nil {
+                                // 详情失败时换源=去其他源找同名条目。
+                                showAlternateSheet = true
+                                Task { await searchAlternatesIfNeeded(force: true) }
+                            } else {
+                                noticeMessage = "当前只有一条线路，没有可换的源。"
+                            }
                             return
                         }
                         let nextIndex = (selectedLineIndex + 1) % detail.lines.count
@@ -986,10 +1196,13 @@ struct DetailView: View {
                 }
                 if let description = displayItem.description ?? tmdb?.overview,
                    !description.isEmpty {
+                    // 简介 3 行封顶：4 行时线路芯片行初始正落在
+                    // 悬浮 Tab 栏下半遮（复按截图），3 行把芯片
+                    // 行抬到 Tab 栏上方完整露出。
                     Text(description)
                         .font(.system(.subheadline)).lineSpacing(5)
                         .foregroundColor(.white.opacity(0.82))
-                        .lineLimit(4)
+                        .lineLimit(3)
                         .padding(.top, 20)
                 }
             }
@@ -1147,6 +1360,7 @@ struct DetailView: View {
     private func lineAccessibilityLabel(line: PlayLine, index: Int,
                                         recommended: Bool) -> String {
         var parts = [line.name]
+        if pendingLineIndex == index { parts.append("切换中") }
         if selectedLineIndex == index { parts.append("当前线路") }
         if recommended { parts.append("推荐") }
         if let verified = verifiedStreamInfoByLine[line.name],
@@ -1197,7 +1411,7 @@ struct DetailView: View {
             ScrollViewReader { lineProxy in
                 let recommendedIdx = Self.recommendedLineIndex(detail.lines)
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
+                    HStack(spacing: DetailLineChipPolicy.chipSpacing) {
                         ForEach(Array(detail.lines.enumerated()), id: \.offset) { index, line in
                             Button {
                                 selectLineByUser(at: index)
@@ -1238,18 +1452,24 @@ struct DetailView: View {
                                 .foregroundColor(selectedLineIndex == index
                                                  ? .black : .white.opacity(0.88))
                                 .padding(.horizontal, 16)
-                                .frame(minHeight: 44)
-                                .contentShape(Capsule())
+                                // 热区=视觉胶囊：高 ≥44pt、宽随内容，
+                                // contentShape 最后声明与背景/裁切同形，
+                                // 不外扩与相邻芯片重叠，点哪条切哪条。
+                                .frame(minHeight: DetailLineChipPolicy.minHitHeight)
                                 .background(selectedLineIndex == index ? Color.white : Color.white.opacity(0.12))
                                 .clipShape(Capsule())
+                                .contentShape(Capsule())
                                 .modifier(LineGlass(isSelected: selectedLineIndex == index))
                             }
                             .buttonStyle(MMPressStyle())
                             .accessibilityLabel(lineAccessibilityLabel(
                                 line: line, index: index,
                                 recommended: index == recommendedIdx))
-                            .accessibilityHint(selectedLineIndex == index
-                                               ? "当前线路" : "切换到这条线路")
+                            .accessibilityHint(pendingLineIndex == index
+                                               ? "正在切换到这条线路"
+                                               : (selectedLineIndex == index
+                                                  ? "当前线路，再点会提示已在该线路"
+                                                  : "切换到这条线路"))
                             .accessibilityAddTraits(selectedLineIndex == index
                                                     ? [.isButton, .isSelected] : [.isButton])
                             .id(index)
@@ -1257,19 +1477,44 @@ struct DetailView: View {
                     }
                     .padding(.horizontal, MMDesign.Space.page)
                 }
-                .onAppear {
-                    guard detail.lines.indices.contains(selectedLineIndex) else { return }
-                    DispatchQueue.main.async {
-                        lineProxy.scrollTo(selectedLineIndex, anchor: .center)
-                    }
-                }
+                // 初始不横滚揭示选中：芯片宽、选中在第 3 条时最小
+                // 滚动把首芯片推出左缘半截屏外（复按截图）。初始
+                // 停在行首、首芯片完整，选中线路名在上方胶囊明示；
+                // 自动切线（onChange）才揭示新选中，手动点按不滚
+                // 防落相邻（既有口径不变）。
                 .onChange(of: selectedLineIndex) { idx in
-                    guard detail.lines.indices.contains(idx) else { return }
+                    // 手动点按不滚行：被点芯片本就可见，滚行只会
+                    // 让下一次点按坐标落到相邻线；自动切线才揭示。
+                    let userInitiated = suppressNextLineReveal
+                    suppressNextLineReveal = false
+                    guard DetailLineChipPolicy
+                        .shouldRevealOnSelectionChange(
+                            userInitiated: userInitiated),
+                        detail.lines.indices.contains(idx) else { return }
                     withMMAnimation(MMDesign.Motion.snappy) {
-                        lineProxy.scrollTo(idx, anchor: .center)
+                        lineProxy.scrollTo(idx)
                     }
                 }
             }
+            // 芯片区即时反馈：固定高度行，文案出现/消失不推动
+            // 芯片移位；切换中带转圈，重复点当前线/自动切换/
+            // 失败停留都在用户正看着的位置明说，不静默。
+            HStack(spacing: 6) {
+                if pendingLineIndex != nil {
+                    ProgressView().tint(.white).scaleEffect(0.65)
+                        .frame(width: 14, height: 14)
+                }
+                Text(lineFeedback ?? "")
+                    .font(.system(.caption, weight: .medium))
+                    .foregroundColor(.white.opacity(0.78))
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            }
+            .frame(minHeight: 20)
+            .padding(.horizontal, MMDesign.Space.page)
+            .allowsHitTesting(false)
+            .accessibilityHidden(lineFeedback == nil)
+            .accessibilityLabel(lineFeedback ?? "")
         }
         .padding(.top, 30)
     }
@@ -1321,7 +1566,9 @@ struct DetailView: View {
     private func lineSection(_ line: PlayLine) -> some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text("剧集 · \(line.episodes.count)")
+                // 总集数固定口径：取各线路最大值，切线不跳变
+                // （单线集数少多为未更新全，最大值更接近全集）。
+                Text("剧集 · \(max(line.episodes.count, detail?.lines.map { $0.episodes.count }.max() ?? 0))")
                     .font(.system(.headline, weight: .semibold)).foregroundColor(.white)
                     .accessibilityAddTraits(.isHeader)
                 Spacer()
@@ -1375,10 +1622,19 @@ struct DetailView: View {
                                         }
                                     }
                                 }
-                                Text(episode.title)
-                                    .font(.system(.caption2))
-                                    .lineLimit(2)
-                                    .multilineTextAlignment(.center)
+                                // T2：集名即集号时只留上方大数字，
+                                // 不再「1」+「第1集」重复。
+                                if let subtitle = DetailEpisodeCardPolicy
+                                    .gridSubtitle(
+                                        title: episode.title,
+                                        number: reversedEpisodes
+                                            ? line.episodes.count - index
+                                            : index + 1) {
+                                    Text(subtitle)
+                                        .font(.system(.caption2))
+                                        .lineLimit(2)
+                                        .multilineTextAlignment(.center)
+                                }
                             }
                             .foregroundColor(inline?.episode.id == episode.id
                                              ? .black
@@ -1467,8 +1723,17 @@ struct DetailView: View {
                                         .frame(width: 108, height: 162)
                                         .clipShape(RoundedRectangle(cornerRadius: 12))
                                     HStack {
-                                        Text("\(reversedEpisodes ? line.episodes.count - index : index + 1)")
-                                            .font(.system(.caption, weight: .bold)).foregroundColor(.white)
+                                        // T2：集名即集号时角标不重复
+                                        // 报号，下方集名已报一次。
+                                        if DetailEpisodeCardPolicy
+                                            .showsPosterNumberBadge(
+                                                title: episode.title,
+                                                number: reversedEpisodes
+                                                    ? line.episodes.count - index
+                                                    : index + 1) {
+                                            Text("\(reversedEpisodes ? line.episodes.count - index : index + 1)")
+                                                .font(.system(.caption, weight: .bold)).foregroundColor(.white)
+                                        }
                                         Spacer()
                                         if resolvingEpisodeId == episode.id {
                                             ProgressView().tint(.white).scaleEffect(0.75)
@@ -1495,14 +1760,15 @@ struct DetailView: View {
                                 .overlay(RoundedRectangle(cornerRadius: 12)
                                     .stroke(inline?.episode.id == episode.id ? Color.white : Color.white.opacity(0.14),
                                             lineWidth: inline?.episode.id == episode.id ? 1.6 : 0.6))
+                                // T2：集号已在海报左下角标，标题多为
+                                // 「第N集」，下方再排「01」三处重复，
+                                // 且标题 38pt 定高留大段空白。去掉
+                                // 编号行，标题定高收至单行、两行自增高。
                                 Text(episode.title)
                                     .font(.system(.footnote, weight: .medium))
                                     .foregroundColor(.white.opacity(isWatched(episode, in: line) ? 0.62 : 0.92))
                                     .lineLimit(2)
-                                    .frame(minHeight: 38, alignment: .topLeading)
-                                Text(String(format: "%02d", reversedEpisodes ? line.episodes.count - index : index + 1))
-                                    .font(.system(.caption2)).monospacedDigit()
-                                    .foregroundColor(.white.opacity(0.68))
+                                    .frame(minHeight: 20, alignment: .topLeading)
                             }
                             .frame(width: 108, alignment: .leading)
                         }
@@ -1556,7 +1822,11 @@ struct DetailView: View {
     private func episodeAccessibilityLabel(_ episode: PlayEpisode,
                                            in line: PlayLine,
                                            number: Int) -> String {
-        var parts = ["第 \(number) 集", episode.title]
+        // T2：标题本身就是集号时不重复报集号。
+        let titleIsEpisodeNumber = DetailEpisodeCardPolicy
+            .titleIsEpisodeNumber(episode.title, number: number)
+        var parts = titleIsEpisodeNumber
+            ? [episode.title] : ["第 \(number) 集", episode.title]
         if inline?.episode.id == episode.id {
             parts.append("正在播放")
         } else if resolvingEpisodeId == episode.id {
@@ -1576,6 +1846,190 @@ struct DetailView: View {
     /// （与首页/分类/搜索缓存键同口径，此前详情键不带指纹）。
     static func detailCacheKey(source: SourceConfig, itemId: String) -> String {
         "\(source.id.uuidString)::\(source.configFingerprint)::\(itemId)"
+    }
+
+
+    /// 详情失败错误卡：继续播放（有历史）/ 换源 / 重试，不停死。
+    @ViewBuilder
+    private func detailErrorCard(message: String) -> some View {
+        VStack(spacing: 14) {
+            Image(systemName: "wifi.exclamationmark")
+                .font(.system(size: 30, weight: .light))
+                .foregroundColor(.white.opacity(0.7))
+            Text("这条内容暂时打不开")
+                .font(.system(.headline, weight: .semibold))
+                .foregroundColor(.white)
+            Text(message)
+                .font(.system(.subheadline))
+                .foregroundColor(.white.opacity(0.75))
+                .multilineTextAlignment(.center)
+            if isSearchingAlternates {
+                HStack(spacing: 8) {
+                    ProgressView().tint(.white)
+                    Text("正在其他源里找同一部…")
+                        .font(.system(.footnote))
+                        .foregroundColor(.white.opacity(0.75))
+                }
+            } else if !alternateCandidates.isEmpty {
+                Text("已在其他源找到同一部，可以换源继续看。")
+                    .font(.system(.footnote))
+                    .foregroundColor(.white.opacity(0.75))
+            } else if alternateSearchDone {
+                Text("其他源里暂时没找到同一部。")
+                    .font(.system(.footnote))
+                    .foregroundColor(.white.opacity(0.6))
+            }
+            HStack(spacing: 10) {
+                if let record = historyRecord, let stored = record.storedEpisode {
+                    Button {
+                        beginPlay(stored, lineName: record.lineName ?? "")
+                    } label: {
+                        Label("继续播放", systemImage: "play.fill")
+                            .font(.system(.subheadline, weight: .semibold))
+                            .foregroundColor(.black)
+                            .padding(.horizontal, 18).frame(minHeight: 44)
+                            .background(.white, in: Capsule())
+                    }
+                    .buttonStyle(MMPressStyle())
+                }
+                if let first = alternateCandidates.first {
+                    NavigationLink {
+                        DetailView(item: first.item, source: first.source)
+                    } label: {
+                        Text("换源播放")
+                            .font(.system(.subheadline, weight: .semibold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 18).frame(minHeight: 44)
+                            .background(.white.opacity(0.18), in: Capsule())
+                    }
+                    .buttonStyle(MMPressStyle())
+                } else {
+                    Button {
+                        showAlternateSheet = true
+                        Task { await searchAlternatesIfNeeded(force: true) }
+                    } label: {
+                        Text("换个源找找")
+                            .font(.system(.subheadline, weight: .semibold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 18).frame(minHeight: 44)
+                            .background(.white.opacity(0.18), in: Capsule())
+                    }
+                    .buttonStyle(MMPressStyle())
+                }
+                Button {
+                    if let api = detailQuarantinedApi {
+                        CspCrashGuard.clearQuarantine(api: api)
+                        detailQuarantinedApi = nil
+                    }
+                    Task { await retryDetailAndAutoPlay(autoplay: false) }
+                } label: {
+                    Text(detailQuarantinedApi == nil ? "重试" : "解除隔离并重试")
+                        .font(.system(.subheadline, weight: .medium))
+                        .foregroundColor(.white.opacity(0.85))
+                        .padding(.horizontal, 14).frame(minHeight: 44)
+                }
+                .buttonStyle(MMPressStyle())
+            }
+            if alternateCandidates.count > 1 {
+                Button("查看全部 \(alternateCandidates.count) 个备选源") {
+                    showAlternateSheet = true
+                }
+                .font(.system(.footnote, weight: .medium))
+                .foregroundColor(.white.opacity(0.8))
+                .frame(minHeight: 44)
+            }
+        }
+        .padding(.horizontal, MMDesign.Space.page)
+        .padding(.vertical, 24)
+        .frame(maxWidth: .infinity)
+        .accessibilityElement(children: .contain)
+    }
+
+    private var alternateSourceSheet: some View {
+        NavigationStack {
+            List {
+                if isSearchingAlternates {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text("正在其他源里找「\(displayItem.title)」…")
+                    }
+                } else if alternateCandidates.isEmpty {
+                    Text(alternateSearchDone
+                         ? "其他源里暂时没找到同一部，可以稍后再试。"
+                         : "点下面按钮开始查找。")
+                        .foregroundColor(.secondary)
+                }
+                ForEach(alternateCandidates, id: \.source.id) { candidate in
+                    NavigationLink {
+                        DetailView(item: candidate.item, source: candidate.source)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(candidate.item.title)
+                                .font(.system(.body, weight: .medium))
+                            Text([candidate.source.name, candidate.item.year,
+                                  candidate.item.remarks]
+                                .compactMap { $0 }.filter { !$0.isEmpty }
+                                .joined(separator: " · "))
+                                .font(.system(.footnote))
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                }
+            }
+            .navigationTitle("换个源")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { showAlternateSheet = false }
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    Button("重新查找") {
+                        Task { await searchAlternatesIfNeeded(force: true) }
+                    }
+                    .disabled(isSearchingAlternates)
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    /// 详情失败后自动在其他启用源按片名找同名同年条目（限源数、
+    /// 单源超时、找到即收），给换源入口。失败静默，不打扰续播。
+    private func searchAlternatesIfNeeded(force: Bool = false) async {
+        guard !isSearchingAlternates else { return }
+        if alternateSearchDone, !force { return }
+        isSearchingAlternates = true
+        defer { isSearchingAlternates = false; alternateSearchDone = true }
+        let candidates = DetailFallbackPolicy.candidateSources(
+            from: store.sources, excluding: source.id)
+        var found: [(source: SourceConfig, item: MediaItem)] = []
+        for candidate in candidates {
+            if found.count >= DetailFallbackPolicy.maxCandidates { break }
+            let engine = EngineRegistry.shared.engine(for: candidate)
+            let results = await withTaskGroup(of: [MediaItem].self) { group in
+                group.addTask {
+                    (try? await engine.search(
+                        config: candidate, keyword: item.title, page: 1)) ?? []
+                }
+                group.addTask {
+                    try? await Task.sleep(nanoseconds: 6_000_000_000)
+                    return []
+                }
+                let first = await group.next() ?? []
+                group.cancelAll()
+                return first
+            }
+            if let match = results.first(where: {
+                DetailFallbackPolicy.isMatch(candidate: $0, target: item)
+            }) {
+                found.append((candidate, match))
+                alternateCandidates = found
+            }
+        }
+        alternateCandidates = found
+        AppLogger.shared.log("DETAIL",
+            "详情失败备选源查找完成: 候选源=\(candidates.count) 找到=\(found.count)")
     }
 
     private func loadDetail() async {
@@ -1601,6 +2055,9 @@ struct DetailView: View {
             let engine = EngineRegistry.shared.engine(for: source)
             let fetched = try await engine.detail(config: source, itemId: item.id)
             detail = fetched
+            detailLoadError = nil
+            alternateCandidates = []
+            alternateSearchDone = false
             checkFollowUpdate(fetched)
             LocalCache.shared.store(fetched, namespace: "detail", key: cacheKey,
                                     ttl: 300, staleTTL: 86_400)
@@ -1619,8 +2076,10 @@ struct DetailView: View {
                 detailQuarantinedApi = api
             }
             if !showedCache {
-                detailLoadError = error.localizedDescription
-                errorMessage = error.localizedDescription
+                // 人话文案进错误卡即可，不再叠「出错了」弹窗；
+                // 有历史续播时继续按钮仍可直达播放。
+                detailLoadError = PlayErrorText.friendly(error.localizedDescription)
+                Task { await searchAlternatesIfNeeded() }
             }
         }
     }
@@ -1979,6 +2438,21 @@ struct DetailView: View {
                     lineFailoverTried.insert(inline.lineName)
                     lineFailoverCount += 1
                     inlineAutoLineNotice = "主线缓慢，已竞速切换 \(alt.line.name)…"
+                    // 选中态同步到竞速线：此前只换小窗不换选中，
+                    // 芯片选中与在播线脱节，点在播线重播、点旧
+                    // 选中线被当已选中吞掉。
+                    if let idx = detail?.lines.firstIndex(
+                        where: { $0.name == alt.line.name }) {
+                        if idx != selectedLineIndex {
+                            suppressNextLinePreload = true
+                            selectedLineIndex = idx
+                        }
+                        pendingLineIndex = idx
+                    }
+                    setLineFeedback(
+                        DetailLineChipPolicy.autoSwitchedMessage(
+                            from: inline.lineName, to: alt.line.name,
+                            reason: "缓慢"))
                     AppLogger.shared.log("DETAIL", "竞速切线门控满足(无进展\(String(format: "%.1f", noProgressDuration))s 明确失败=\(primaryFailed)): \(inline.lineName) -> \(alt.line.name)")
                     await play(alt.episode, lineName: alt.line.name, isAutoLineFailover: true)
                     return
@@ -2393,22 +2867,72 @@ struct DetailView: View {
         }
     }
 
-    /// 用户手动切换线路统一入口（清晰度/线路栏、顶栏下拉菜单、换源钮共用）：
-    /// - 小窗已打开（在播/加载中/出错）时，自动匹配新线路对应集并保留当前进度立刻切换加载，无需再手动点集；
-    /// - 小窗未打开时，立即预缓冲新线路对应集（有历史优先历史集，否则首集）。
-    private func selectLineByUser(at index: Int, showNoticeIfIdle: Bool = false) {
-        guard let detail, detail.lines.indices.contains(index) else { return }
-        // 用户手动选线（含点选当前线确认）：此后关闭竞速备选，尊重自选。
-        lineChosenByUser = true
-        let newLine = detail.lines[index]
-        if index == selectedLineIndex, inline == nil || inline?.lineName == newLine.name {
-            return
+    /// 芯片区反馈文案统一入口：autoClear 的短提示 3s 后自清，
+    /// 切换中/自动切换提示由落线或失败路径清，不靠计时猜。
+    private func setLineFeedback(_ message: String?,
+                                 autoClear: Bool = false) {
+        lineFeedbackGeneration += 1
+        let generation = lineFeedbackGeneration
+        lineFeedback = message
+        guard autoClear, message != nil else { return }
+        Task {
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            guard generation == lineFeedbackGeneration else { return }
+            lineFeedback = nil
         }
+    }
+
+    /// 提交手动选线选中态：同帧翻选中（即时反馈）、关竞速、
+    /// 抑制自动预缓冲与横滚揭示（手动点按不滚行防落相邻）。
+    /// 选中下标未变（与在播线脱节重切）时不设抑制旗，避免
+    /// 残留旗吞掉下一次自动切线的揭示。
+    private func commitUserLineSelection(at index: Int, lineName: String,
+                                         pending: Bool,
+                                         feedback: String,
+                                         autoClearFeedback: Bool = false) {
+        lineChosenByUser = true
+        userChosenLineName = lineName
+        lineRowInteracted = true
         if index != selectedLineIndex {
             suppressNextLinePreload = true
+            suppressNextLineReveal = true
             withMMAnimation(MMDesign.Motion.snappy) {
                 selectedLineIndex = index
             }
+        }
+        pendingLineIndex = pending ? index : nil
+        setLineFeedback(feedback, autoClear: autoClearFeedback)
+    }
+
+    /// 用户手动切换线路统一入口（清晰度/线路栏、顶栏下拉菜单、换源钮共用）：
+    /// - 点哪条切哪条：先验新线路有对应集再提交选中态，验不过
+    ///   明说未切换，绝不先翻选中再静默 return 留下脱节状态
+    ///   （下一次点同一条会被当「已选中」吞掉）；
+    /// - 重复点当前线给可见反馈，不静默；
+    /// - 小窗已打开时匹配对应集保留进度立刻切换加载；
+    /// - 小窗未打开时预缓冲新线路对应集。
+    private func selectLineByUser(at index: Int, showNoticeIfIdle: Bool = false) {
+        guard let detail, detail.lines.indices.contains(index) else { return }
+        let newLine = detail.lines[index]
+        lineRowInteracted = true
+        switch DetailLineChipPolicy.decision(
+            tappedIndex: index, selectedIndex: selectedLineIndex,
+            lineCount: detail.lines.count, tappedLineName: newLine.name,
+            inlineLineName: inline?.lineName) {
+        case .invalid:
+            return
+        case .alreadySelected:
+            // 点选当前线确认自选：此后关闭竞速备选，尊重自选；
+            // 同时给可见反馈，不让重复点按石沉大海。
+            lineChosenByUser = true
+            userChosenLineName = newLine.name
+            setLineFeedback(
+                DetailLineChipPolicy.alreadySelectedMessage(
+                    lineName: newLine.name),
+                autoClear: true)
+            return
+        case .switchTo:
+            break
         }
         if let inline, presentation == nil {
             let oldLine = detail.lines.first(where: { $0.name == inline.lineName })
@@ -2417,7 +2941,13 @@ struct DetailView: View {
             })
             guard let target = LineFailoverPolicy.matchingEpisode(
                 in: newLine, episodeTitle: inline.episode.title, episodeIndex: oldEpIdx
-            ) else { return }
+            ) else {
+                setLineFeedback(
+                    DetailLineChipPolicy.noEpisodeMessage(
+                        lineName: newLine.name),
+                    autoClear: true)
+                return
+            }
             let activeKind = playerSession.kind(for: inline.result)
             let livePos: Double
             let liveDur: Double
@@ -2440,6 +2970,10 @@ struct DetailView: View {
                                             durationSeconds: liveDur)
             }
             noticeMessage = nil
+            commitUserLineSelection(
+                at: index, lineName: newLine.name, pending: true,
+                feedback: DetailLineChipPolicy.switchingMessage(
+                    lineName: newLine.name))
             AppLogger.shared.log(
                 "DETAIL",
                 "用户切线路自动续播: \(inline.lineName) -> \(newLine.name) \(target.title) at=\(Int(preservedPos))s"
@@ -2460,16 +2994,25 @@ struct DetailView: View {
             } ?? historyRecord.flatMap {
                 LineFailoverPolicy.matchingEpisode(in: newLine, episodeTitle: $0.episodeTitle, episodeIndex: nil)
             } ?? newLine.episodes.first
-            if let targetEp {
-                pendingPlayIntent = false
-                noticeMessage = nil
-                AppLogger.shared.log(
-                    "DETAIL",
-                    "起播解析中切线路接管: -> \(newLine.name) \(targetEp.title)"
-                )
-                beginPlay(targetEp, lineName: newLine.name)
+            guard let targetEp else {
+                setLineFeedback(
+                    DetailLineChipPolicy.noEpisodeMessage(
+                        lineName: newLine.name),
+                    autoClear: true)
                 return
             }
+            pendingPlayIntent = false
+            noticeMessage = nil
+            commitUserLineSelection(
+                at: index, lineName: newLine.name, pending: true,
+                feedback: DetailLineChipPolicy.switchingMessage(
+                    lineName: newLine.name))
+            AppLogger.shared.log(
+                "DETAIL",
+                "起播解析中切线路接管: -> \(newLine.name) \(targetEp.title)"
+            )
+            beginPlay(targetEp, lineName: newLine.name)
+            return
         }
         if presentation == nil {
             let targetEp: PlayEpisode?
@@ -2480,13 +3023,31 @@ struct DetailView: View {
             } else {
                 targetEp = newLine.episodes.first
             }
-            if let targetEp {
-                startPreload(targetEp, lineName: newLine.name, prebuffer: true)
+            guard let targetEp else {
+                setLineFeedback(
+                    DetailLineChipPolicy.noEpisodeMessage(
+                        lineName: newLine.name),
+                    autoClear: true)
+                return
             }
+            commitUserLineSelection(
+                at: index, lineName: newLine.name, pending: false,
+                feedback: DetailLineChipPolicy.switchedIdleMessage(
+                    lineName: newLine.name),
+                autoClearFeedback: true)
+            startPreload(targetEp, lineName: newLine.name, prebuffer: true)
             if showNoticeIfIdle {
                 noticeMessage = "已切换到线路「\(newLine.name)」，点剧集开始播放。"
             }
+            return
         }
+        // 全屏呈现中（菜单/换源不可达，防御）：只提交选中态与
+        // 反馈，不在 cover 下起播劫持全屏会话。
+        commitUserLineSelection(
+            at: index, lineName: newLine.name, pending: false,
+            feedback: DetailLineChipPolicy.switchedMessage(
+                lineName: newLine.name),
+            autoClearFeedback: true)
     }
 
     /// 点播入口：同步（同帧）置解析状态让浮层立即出现，再起异步任务。
@@ -2528,6 +3089,24 @@ struct DetailView: View {
     /// 死线自动顺延换线：当前线路双引擎均失败且未出画时自动尝试下一条线路（最多 2 次）。
     private func tryAutoLineFailover(failedLineName: String, episode: PlayEpisode) -> Bool {
         guard let detail else { return false }
+        // 用户手动选的线引擎耗尽：不自动弹到相邻线（看起来像
+        // 点错/点哪条都不算），停在自选线由小窗报错、芯片区
+        // 明说，用户再点哪条切哪条。与解析失败手动不换线一致；
+        // 自动/默认选线与自动链候选线仍照常自动换。
+        guard DetailLineChipPolicy.allowsAutoFailover(
+            lineChosenByUser: lineChosenByUser,
+            failedLineName: failedLineName,
+            userChosenLineName: userChosenLineName) else {
+            pendingLineIndex = nil
+            setLineFeedback(
+                DetailLineChipPolicy.manualLineFailedMessage(
+                    lineName: failedLineName),
+                autoClear: true)
+            AppLogger.shared.log(
+                "DETAIL",
+                "手动选线引擎耗尽不自动换线，停留在自选线: \(failedLineName)")
+            return false
+        }
         var tried = lineFailoverTried
         tried.insert(failedLineName)
         let curIdx = detail.lines.firstIndex(where: { $0.name == failedLineName }) ?? selectedLineIndex
@@ -2567,6 +3146,10 @@ struct DetailView: View {
             selectedLineIndex = candidate.lineIndex
         }
         inlineAutoLineNotice = "原线路不可用，已自动切换至 \(candidate.line.name)…"
+        pendingLineIndex = candidate.lineIndex
+        setLineFeedback(DetailLineChipPolicy.autoSwitchedMessage(
+            from: failedLineName, to: candidate.line.name,
+            reason: "不可用"))
         AppLogger.shared.log(
             "DETAIL",
             "死线自动换线(\(lineFailoverCount)/\(LineFailoverPolicy.maxAutoSwitches)) \(failedLineName) -> \(candidate.line.name) \(candidate.episode.title)"
@@ -2604,6 +3187,11 @@ struct DetailView: View {
                 selectedLineIndex = idx
             }
             inlineAutoLineNotice = "原线路需要\(context.prompt.provider.displayName)登录，已自动切换至 \(line.name)…"
+            pendingLineIndex = detail.lines.firstIndex(
+                where: { $0.name == line.name })
+            setLineFeedback(DetailLineChipPolicy.autoSwitchedMessage(
+                from: context.lineName, to: line.name,
+                reason: "需要\(context.prompt.provider.displayName)登录"))
             AppLogger.shared.log(
                 "DETAIL",
                 "缺Cookie先换线 \(context.lineName) -> \(line.name) \(candidate.title)")
@@ -2616,7 +3204,21 @@ struct DetailView: View {
     /// 切集/切线路解析失败时恢复小窗当前集播放（按其引擎）；
     /// 若原引擎已因超时等被清空，换新 playbackID 触发小窗重载而不对着空引擎 play。
     private func resumeInlinePlayback() {
-        guard let inline else { return }
+        guard let inline else {
+            pendingLineIndex = nil
+            return
+        }
+        // 切线失败弹回在播线必须明说：此前选中悄悄翻回，用户
+        // 只看到点哪条都没变，以为点按被吞。
+        let bouncedBack = detail?.lines.indices.contains(selectedLineIndex) == true
+            && detail?.lines[selectedLineIndex].name != inline.lineName
+        pendingLineIndex = nil
+        if bouncedBack {
+            setLineFeedback(
+                DetailLineChipPolicy.restoredMessage(
+                    lineName: inline.lineName),
+                autoClear: true)
+        }
         if let idx = detail?.lines.firstIndex(where: { $0.name == inline.lineName }),
            idx != selectedLineIndex {
             suppressNextLinePreload = true
@@ -2792,9 +3394,14 @@ struct DetailView: View {
                     episode: effectiveEpisode))
                 inlineAutoLineNotice = "主线缓慢，已竞速切换 \(effectiveLineName)…"
                 if let idx = detail?.lines.firstIndex(where: { $0.name == effectiveLineName }) {
-                    suppressNextLinePreload = true
-                    selectedLineIndex = idx
+                    if idx != selectedLineIndex {
+                        suppressNextLinePreload = true
+                        selectedLineIndex = idx
+                    }
+                    pendingLineIndex = idx
                 }
+                setLineFeedback(DetailLineChipPolicy.autoSwitchedMessage(
+                    from: lineName, to: effectiveLineName, reason: "缓慢"))
             }
             let result = await resolveWithGrace(rawResult)
             PersistentPlayCache.put(
@@ -2907,13 +3514,27 @@ struct DetailView: View {
             // 会话不一致换 playbackID，由小窗真加载起播。
             fullscreenSync = (episode, lineName, result)
             store.recordHistory(item: displayItem, source: source, episodeTitle: episode.title,
-                                episode: episode, lineName: lineName)
+                                episode: episode, lineName: lineName, playbackMode: .series)
             return
         }
         // 换线/重试已成功出小窗：暂存的缺 Cookie 弹窗作废（能播不弹窗）。
         pendingCloudContext = nil
+        // 选中态统一跟随真正落线的小窗线路：自动播放/竞速/
+        // 自动换线任一路径落线后，芯片选中必须等于在播线，
+        // 否则点在播线重播、点旧选中线被当已选中吞掉。
+        if let idx = detail?.lines.firstIndex(
+            where: { $0.name == lineName }), idx != selectedLineIndex {
+            suppressNextLinePreload = true
+            selectedLineIndex = idx
+        }
+        if pendingLineIndex != nil {
+            pendingLineIndex = nil
+            setLineFeedback(
+                DetailLineChipPolicy.switchedMessage(lineName: lineName),
+                autoClear: true)
+        }
         store.recordHistory(item: displayItem, source: source, episodeTitle: episode.title,
-                            episode: episode, lineName: lineName)
+                            episode: episode, lineName: lineName, playbackMode: .series)
         // 先内嵌小窗播放，点全屏再进横屏极简控制（视频同款）。
         // snappy 而非 rotation(0.52)：小窗+其加载浮层尽快可见。
         withMMAnimation(MMDesign.Motion.snappy) {
@@ -3265,7 +3886,9 @@ private struct InlineMiniPlayer: View {
                     .accessibilityHint("停止小窗播放")
                 }
                 Spacer()
-                HStack(spacing: 12) {
+                // S3：底栏元素密（暂停/当前/轨道/总时长/全屏），
+                // 间距 12→8 把宽度让给轨道，时间标签不再贴轨道端。
+                HStack(spacing: 8) {
                     Button {
                         // 缓冲中 isPlaying=false：按播放意图切换，
                         // 缓冲时点按是暂停；恢复播放重武装看门狗。
@@ -3655,9 +4278,14 @@ private struct InlineTimelineBar: View {
         let current = timeline.currentTime
         let duration = timeline.duration
         let progress = duration > 0 ? min(max(current / duration, 0), 1) : 0
-        HStack(spacing: 12) {
+        // S3：时间标签定宽不压缩（长时长 1:23:45 / AX1 大字体时
+        // 此前无 fixedSize 会被轨道挤压贴叠），轨道吃剩余宽度
+        // 且保底 32pt 不消失；间距 12→8 与外层底栏一致让宽。
+        HStack(spacing: 8) {
             Text(PlayerView.formatTime(current))
                 .font(.system(.caption).monospacedDigit()).foregroundColor(.white)
+                .fixedSize(horizontal: true, vertical: false)
+                .layoutPriority(1)
             GeometryReader { geo in
                 ZStack(alignment: .leading) {
                     Capsule().fill(.white.opacity(0.3))
@@ -3665,9 +4293,12 @@ private struct InlineTimelineBar: View {
                         .frame(width: geo.size.width * progress)
                 }
             }
+            .frame(minWidth: 32)
             .frame(height: 4)
             Text(PlayerView.formatTime(duration))
                 .font(.system(.caption).monospacedDigit()).foregroundColor(.white.opacity(0.85))
+                .fixedSize(horizontal: true, vertical: false)
+                .layoutPriority(1)
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("小窗播放进度")

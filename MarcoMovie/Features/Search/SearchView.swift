@@ -1,4 +1,144 @@
 import SwiftUI
+import UIKit
+
+/// 聚合搜索进度/收尾纯逻辑（Blind Press S1/T3，2026-12-25）。
+///
+/// 根因：单源 8s 硬超时本身有界，但 106 源 ÷ 并发 8 = 14 波，
+/// 全挂时总时长上限约 112s；UI 又只报「正在搜索 N 个源…已出 X 条」，
+/// 不报已完成源数、收尾后无失败时连横幅都不出（userNotice=nil），
+/// 用户在 26s 时无从判断是卡死还是在推进。故三件套一起修：
+/// ①搜索中明示已完成/总源数；②整轮总时限封顶，尾部慢源/未轮到
+/// 的源计入无响应收尾，不无限挂；③收尾必有完成态文案（含无响应数）。
+enum AggregateSearchProgress {
+    /// 单源硬超时（秒）：与既有口径一致，不因总时限放宽。
+    static let perSourceTimeoutSeconds: TimeInterval = 8
+    /// 滑动窗口并发上限（CSP 串行/线程池约束，既有口径）。
+    static let maxConcurrent = 8
+    /// 整轮总时限（秒）：快源按健康分优先调度，20s 后尾部多为
+    /// 挂起/极慢源，继续等只拖完成态；截断源计无响应、不记健康失败
+    /// （没轮到/没给满单源时限，不因此扣源的健康分）。
+    static let overallDeadlineSeconds: TimeInterval = 20
+    /// 距总时限不足此秒数不再新启源（启了也几乎必超时，白发请求）。
+    static let minStartWindowSeconds: TimeInterval = 1
+
+    /// 无总时限时的理论最长总时长：ceil(源数/并发) × 单源超时。
+    /// 106 源 = 14 波 × 8s = 112s——S1「26s 还在搜」的来源。
+    static func worstCaseSeconds(totalSources: Int,
+                                 maxConcurrent: Int = maxConcurrent,
+                                 perSourceTimeout: TimeInterval = perSourceTimeoutSeconds) -> TimeInterval {
+        guard totalSources > 0, maxConcurrent > 0 else { return 0 }
+        let waves = (totalSources + maxConcurrent - 1) / maxConcurrent
+        return TimeInterval(waves) * perSourceTimeout
+    }
+
+    /// 新启一个源时给它的有效超时：min(单源上限, 距总时限剩余)；
+    /// 剩余不足 minStartWindow 时返回 nil = 不再启动，计无响应收尾。
+    /// 这样在飞源最迟在总时限时刻返回，整轮必然有界收尾。
+    static func effectiveTimeout(remainingSeconds: TimeInterval,
+                                 perSourceTimeout: TimeInterval = perSourceTimeoutSeconds) -> TimeInterval? {
+        guard remainingSeconds >= minStartWindowSeconds else { return nil }
+        return min(perSourceTimeout, remainingSeconds)
+    }
+
+    /// 是否被总时限截断（有效超时 < 单源上限）：截断超时不记健康失败。
+    static func isDeadlineTruncated(effectiveTimeout: TimeInterval,
+                                    perSourceTimeout: TimeInterval = perSourceTimeoutSeconds) -> Bool {
+        effectiveTimeout < perSourceTimeout
+    }
+
+    static func searchingText(completedSources: Int, totalSources: Int,
+                              cardCount: Int) -> String {
+        let completed = min(max(completedSources, 0), max(totalSources, 0))
+        return "正在搜索 \(totalSources) 个源…已完成 \(completed)/\(totalSources)，已出 \(cardCount) 条"
+    }
+
+    /// 完成态文案分主次：主信息「已搜完 N 个源，共 X 条」，
+    /// 无响应数降为次要信息弱化展示（数据不删，VoiceOver 仍读全句）；
+    /// failedSources 含失败、单源超时与总时限未轮到的源。
+    static func finishedTextParts(totalSources: Int, cardCount: Int,
+                                  failedSources: Int)
+        -> (primary: String, secondary: String?) {
+        let failed = min(max(failedSources, 0), max(totalSources, 0))
+        let primary = "已搜完 \(totalSources) 个源，共 \(cardCount) 条"
+        return (primary, failed > 0 ? "\(failed) 个源无响应" : nil)
+    }
+
+    /// 完成态全句（无障碍播报与既有口径）：由主次两段拼回，不丢无响应数。
+    static func finishedText(totalSources: Int, cardCount: Int,
+                             failedSources: Int) -> String {
+        let parts = finishedTextParts(totalSources: totalSources,
+                                      cardCount: cardCount,
+                                      failedSources: failedSources)
+        guard let secondary = parts.secondary else { return parts.primary }
+        return "\(parts.primary)，\(secondary)"
+    }
+
+    /// 收尾真空态文案（无结果）：与完成态同口径，不误读为还在搜。
+    static func finishedEmptyText(totalSources: Int, failedSources: Int) -> String {
+        let failed = min(max(failedSources, 0), max(totalSources, 0))
+        if failed > 0 {
+            return "已搜完 \(totalSources) 个源，\(failed) 个源无响应，其余源没有找到结果，换个关键词再试。"
+        }
+        return "已搜完 \(totalSources) 个源，没有找到结果，换个关键词试试。"
+    }
+
+    /// 空关键词判定（T3）：纯空白与空串同等对待，提交给明确反馈。
+    static func isEmptyKeyword(_ keyword: String) -> Bool {
+        keyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    static let emptyKeywordHint = "请输入关键词再搜索"
+}
+
+/// 搜索提交纯逻辑（Blind Press 复按 2026-12-25：第一次回车不搜，2/2；
+/// 第三轮复按仍 2/2，临时诊断实证根因）。
+
+/// 诊断证据（idb 硬件回车，模拟器中文拼音键盘）：primaryLanguage
+/// =zh-Hans，英文词 "batman" 全程 marked text（拼音组字，候选条
+/// 「把它/把他」），pressesBegan 收到回车 keyCode 40、文本框实值
+/// 正确，但旧策略把 zh 当组字语言不拦截，第一次回车被 IME 拿去
+/// 提交组字串（editingChanged marked true→false），shouldReturn
+/// 不发；第二次回车才搜。英文预测候选同理。空提交无组字，
+/// 第一次回车 shouldReturn 正常发、提示正常（诊断复现）。
+///
+/// 修法：搜索框里回车语义就是「搜当前实值」，任何语言都接管——
+/// 先 unmarkText 提交组字串（与 IME 第一次回车提交的正是同一串
+/// 字母/假名，不改用户输入），再以实值触发搜索。中文合同不破：
+/// 选候选（空格/数字/点选）上屏汉字不经回车，照常；汉字上屏后
+/// 回车搜汉字。真机软件键盘走 shouldReturn，另加
+/// shouldChangeCharactersIn 换行兜底。空提交同路出提示。
+enum SearchSubmitPolicy {
+    /// 同次回车多路触发（硬件截获/delegate/祖先 onSubmit）的去重窗。
+    static let dedupWindowSeconds: TimeInterval = 0.4
+
+    /// 组字输入法语言：回车先提交组字串是系统合同，不拦截。
+    static func isCompositionLanguage(_ primaryLanguage: String?) -> Bool {
+        guard let language = primaryLanguage?.lowercased(),
+              !language.isEmpty else { return false }
+        return ["zh", "ja", "ko"].contains {
+            language == $0 || language.hasPrefix($0 + "-")
+                || language.hasPrefix($0 + "_")
+        }
+    }
+
+    /// 硬件回车是否由搜索框直接接管提交：恒接管。中文拼音下
+    /// 英文词是 marked text，旧「组字语言不截」正是第一次回车
+    /// 被吞的根因；接管时 unmarkText 提交的组字串与 IME 提交
+    /// 一致，只是顺带触发搜索。primaryLanguage 保留作诊断口径。
+    static func shouldInterceptHardwareReturn(primaryLanguage: String?) -> Bool {
+        _ = primaryLanguage
+        return true
+    }
+
+    /// 去重判定：窗内同关键词的重复触发只处理第一次；
+    /// 换词或超窗的回车永远处理，不吞用户真提交。
+    static func shouldProcessSubmit(now: TimeInterval,
+                                    lastSubmitAt: TimeInterval,
+                                    keyword: String,
+                                    lastKeyword: String) -> Bool {
+        !(now - lastSubmitAt < dedupWindowSeconds && lastKeyword == keyword)
+    }
+}
 
 /// 搜索页：当前源搜索（可翻页）/ 全部源聚合搜索（并发、渐进出结果、按源分组）。
 struct SearchView: View {
@@ -67,8 +207,24 @@ struct SearchView: View {
     /// 慢源后到只追加入口/尾部新卡，不打乱已展示顺序。
     @State private var aggregateCards: [AggregatedSearchCard] = []
     @State private var aggregateCardOrder: [String] = []
-    /// 本轮参与聚合的源总数（summary 分母；缓存恢复时为恢复组数）。
+    /// 本轮参与聚合的源总数（summary 分母；缓存恢复时为当轮源总数）。
     @State private var aggregateTotalSources = 0
+    /// 本轮已返回（命中/空/失败/超时）的源数：搜索中进度分子，
+    /// 收尾时 = 总源数（含总时限未轮到而计无响应的源）。
+    @State private var aggregateCompletedSources = 0
+    /// 本轮是否已收尾：true 时顶部必出完成态文案（含无响应数），
+    /// 与「还在搜」严格区分；新一轮搜索开始即清。
+    @State private var aggregateFinished = false
+    /// 空关键词提交反馈（T3）：提示胶囊显隐 + 搜索框抖动位移 + 焦点。
+    @State private var showEmptyKeywordHint = false
+    @State private var searchFieldShake: CGFloat = 0
+    @State private var emptyHintTask: Task<Void, Never>? = nil
+    /// 提交去重：硬件截获/delegate/祖先 onSubmit 可能同一次回车
+    /// 多路触发，0.4s 内同关键词只处理一次（SearchSubmitPolicy）。
+    @State private var lastSubmitAt: CFAbsoluteTime = 0
+    @State private var lastSubmitKeyword = ""
+    /// 焦点与 UIKit 搜索框双向同步（空提交回焦、点按聚焦）。
+    @State private var searchFieldFocused = false
     /// 影视条目点击目标（聚合卡/选源/单源），走 navigationDestination。
     @State private var detailTarget: DetailTarget?
     /// 短剧条目点击目标：进短剧形态而非影视详情（资源隔离分流）。
@@ -209,6 +365,10 @@ struct SearchView: View {
                 if !embedded { MMRootHeader(title: "搜索") }
                 searchField
                     .padding(.top, embedded ? 12 : 0)
+                if showEmptyKeywordHint {
+                    emptyKeywordHintView
+                        .transition(.mmFloatUp)
+                }
                 MMSegmented(options: [(0, "当前源"), (1, "全部源（\(searchableSources.count)）")],
                             selection: $scope)
                     .padding(.horizontal, MMDesign.Space.page)
@@ -246,7 +406,17 @@ struct SearchView: View {
                 if AcceptanceMode.scenario == "search" { await runAcceptanceSearch() }
             }
             .onSubmit(of: .search) {
-                triggerSearch()
+                submitSearch()
+            }
+            .onChange(of: keyword) { newValue in
+                // 开始输入即撤空词提示，不留过期反馈。
+                if !AggregateSearchProgress.isEmptyKeyword(newValue),
+                   showEmptyKeywordHint {
+                    emptyHintTask?.cancel()
+                    withMMAnimation(MMDesign.Motion.fade) {
+                        showEmptyKeywordHint = false
+                    }
+                }
             }
             .alert("出错了", isPresented: errorBinding) {
                 Button("好", role: .cancel) { errorMessage = nil }
@@ -288,13 +458,16 @@ struct SearchView: View {
                 .font(.subheadline.weight(.medium))
                 .foregroundColor(MMDesign.textSecondary)
                 .accessibilityHidden(true)
-            TextField("输入关键词", text: $keyword)
-                .font(.subheadline)
-                .foregroundColor(MMDesign.textPrimary)
-                .submitLabel(.search)
-                .onSubmit { triggerSearch() }
-                .accessibilityLabel("搜索关键词")
-                .accessibilityHint(scope == 1 ? "在全部源中搜索" : "在当前源中搜索")
+            // UIKit 桥接搜索框：SwiftUI TextField + autocorrectionDisabled
+            // 关不掉硬件键盘预测候选条，第一次回车被候选接受吞掉
+            // （复按 2/2）。桥接层关预测 traits + 硬件回车截获 +
+            // delegate 提交，见 SearchSubmitPolicy。
+            SearchKeywordField(
+                text: $keyword,
+                isFocused: $searchFieldFocused,
+                placeholder: "输入关键词",
+                accessibilityHintText: scope == 1 ? "在全部源中搜索" : "在当前源中搜索",
+                onSubmit: { submitSearch(submittedText: $0) })
             if !keyword.isEmpty {
                 Button { clearSearch() } label: {
                     Image(systemName: "xmark.circle.fill")
@@ -309,9 +482,32 @@ struct SearchView: View {
         .padding(.leading, 18)
         .padding(.trailing, keyword.isEmpty ? 18 : 4)
         .frame(minHeight: 50)
+        .contentShape(Rectangle())
+        .onTapGesture { searchFieldFocused = true }
         .mmGlass(radius: 25)
+        .offset(x: searchFieldShake)
         .padding(.horizontal, MMDesign.Space.page)
         .padding(.bottom, 4)
+    }
+
+    /// 空关键词提交提示（T3）：玻璃胶囊与搜索框同材质，黑白灰无彩色；
+    /// 2.5s 自动撤，开始输入立即撤（onChange），VoiceOver 同步播报。
+    private var emptyKeywordHintView: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "exclamationmark.circle")
+                .font(.footnote.weight(.medium))
+                .accessibilityHidden(true)
+            Text(AggregateSearchProgress.emptyKeywordHint)
+                .font(.footnote.weight(.medium))
+        }
+        .foregroundColor(MMDesign.textPrimary)
+        .padding(.horizontal, 14)
+        .frame(minHeight: 36)
+        .mmGlass(radius: 18)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, MMDesign.Space.page)
+        .padding(.top, 8)
+        .accessibilityLabel(AggregateSearchProgress.emptyKeywordHint)
     }
 
     /// AI 搜索理解：自然语言描述 → 关键词 chips，点一个直接搜。
@@ -477,11 +673,16 @@ struct SearchView: View {
             }
             .transition(.mmStateSwap)
         } else if aggregateCards.isEmpty && !isLoading {
-            // 真空态与部分失败分开文案：有源无响应时明示，不误读为全网无此片。
+            // 真空态与部分失败分开文案：有源无响应时明示，不误读为全网无此片；
+            // 已收尾时带「已搜完 N 个源」完成态，不误读为还在搜（S1）。
             EmptyStateView(title: "没有找到结果",
-                           message: aggregateSummary.failedSources > 0
-                               ? "\(aggregateSummary.failedSources) 个源无响应，其余源没有找到结果，换个关键词再试。"
-                               : "换个关键词试试。",
+                           message: aggregateFinished
+                               ? AggregateSearchProgress.finishedEmptyText(
+                                   totalSources: aggregateTotalSources,
+                                   failedSources: aggregateSummary.failedSources)
+                               : (aggregateSummary.failedSources > 0
+                                   ? "\(aggregateSummary.failedSources) 个源无响应，其余源没有找到结果，换个关键词再试。"
+                                   : "换个关键词试试。"),
                            systemImage: "film")
         } else {
             ScrollView {
@@ -489,13 +690,46 @@ struct SearchView: View {
                     if isLoading {
                         HStack(spacing: Theme.spacingS) {
                             ProgressView()
-                            Text("正在搜索 \(aggregateTotalSources) 个源…已出 \(aggregateCards.count) 条")
+                            Text(AggregateSearchProgress.searchingText(
+                                completedSources: aggregateCompletedSources,
+                                totalSources: aggregateTotalSources,
+                                cardCount: aggregateCards.count))
                                 .font(.caption)
                                 .foregroundColor(MMDesign.textSecondary)
                                 .fixedSize(horizontal: false, vertical: true)
-                                .accessibilityLabel("正在搜索 \(aggregateTotalSources) 个源，已出 \(aggregateCards.count) 条结果")
+                                .accessibilityLabel(AggregateSearchProgress.searchingText(
+                                    completedSources: aggregateCompletedSources,
+                                    totalSources: aggregateTotalSources,
+                                    cardCount: aggregateCards.count))
                         }
                         .padding(.horizontal, Theme.spacingL)
+                    } else if aggregateFinished {
+                        // 完成态必出（含无响应数），不再只在部分失败时
+                        // 靠 userNotice 出横幅、无失败时无声收尾（S1）。
+                        // 无响应数降次要：小一号、更淡，主信息先读；
+                        // 数据不删，VoiceOver 仍播全句。
+                        let parts = AggregateSearchProgress.finishedTextParts(
+                            totalSources: aggregateTotalSources,
+                            cardCount: aggregateCards.count,
+                            failedSources: aggregateSummary.failedSources)
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            Text(parts.primary)
+                                .font(.caption.weight(.medium))
+                                .foregroundColor(MMDesign.textSecondary)
+                            if let secondary = parts.secondary {
+                                Text("· \(secondary)")
+                                    .font(.caption2)
+                                    .foregroundColor(
+                                        MMDesign.textSecondary.opacity(0.72))
+                            }
+                        }
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, Theme.spacingL)
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel(AggregateSearchProgress.finishedText(
+                            totalSources: aggregateTotalSources,
+                            cardCount: aggregateCards.count,
+                            failedSources: aggregateSummary.failedSources))
                     } else if let notice = aggregateSummary.userNotice {
                         Text(notice)
                             .font(.caption)
@@ -680,6 +914,64 @@ struct SearchView: View {
         activeSearchTask = Task { await search(forceRefresh: forceRefresh) }
     }
 
+    /// 用户回车提交入口（与程序化 triggerSearch 分开）：空关键词
+    /// 不再静默重置零反馈（T3），给提示胶囊+抖动+焦点回搜索框；
+    /// 非空走正常搜索。submittedText 为回车瞬间文本框实值（候选
+    /// 提交后可能与绑定值差一拍），以它为准并回写绑定；
+    /// 多路同次触发按 SearchSubmitPolicy 去重。
+    private func submitSearch(submittedText: String? = nil) {
+        let effectiveKeyword = submittedText ?? keyword
+        let now = CFAbsoluteTimeGetCurrent()
+        guard SearchSubmitPolicy.shouldProcessSubmit(
+            now: now, lastSubmitAt: lastSubmitAt,
+            keyword: effectiveKeyword,
+            lastKeyword: lastSubmitKeyword) else { return }
+        lastSubmitAt = now
+        lastSubmitKeyword = effectiveKeyword
+        if keyword != effectiveKeyword { keyword = effectiveKeyword }
+        guard AggregateSearchProgress.isEmptyKeyword(effectiveKeyword) else {
+            triggerSearch()
+            return
+        }
+        // 空提交仍清当前 scope 旧结果（不留旧结果冒充），并取消在飞搜索。
+        activeSearchTask?.cancel()
+        activeSearchTask = nil
+        searchGeneration += 1
+        loadMoreToken += 1
+        isLoading = false
+        isLoadingMore = false
+        loadMoreFailed = false
+        if scope == 1 { resetAggregate() } else { resetSingle() }
+        showEmptyKeywordFeedback()
+    }
+
+    private func showEmptyKeywordFeedback() {
+        searchFieldFocused = true
+        UIAccessibility.post(notification: .announcement,
+                             argument: AggregateSearchProgress.emptyKeywordHint)
+        UINotificationFeedbackGenerator().notificationOccurred(.warning)
+        withMMAnimation(MMDesign.Motion.fade) { showEmptyKeywordHint = true }
+        emptyHintTask?.cancel()
+        emptyHintTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            guard !Task.isCancelled else { return }
+            withMMAnimation(MMDesign.Motion.fade) {
+                showEmptyKeywordHint = false
+            }
+        }
+        // 抖动：Reduce Motion 时只留提示胶囊，不做位移。
+        guard !MMDesign.Motion.reduceMotion else { return }
+        Task { @MainActor in
+            for offset in [-8.0, 8.0, -5.0, 5.0, 0.0] as [CGFloat] {
+                withAnimation(.easeInOut(duration: 0.05)) {
+                    searchFieldShake = offset
+                }
+                try? await Task.sleep(nanoseconds: 55_000_000)
+            }
+            searchFieldShake = 0
+        }
+    }
+
     private func clearSearch() {
         activeSearchTask?.cancel()
         activeSearchTask = nil
@@ -722,6 +1014,8 @@ struct SearchView: View {
         aggregateCards = []
         aggregateCardOrder = []
         aggregateTotalSources = 0
+        aggregateCompletedSources = 0
+        aggregateFinished = false
         aggregatePage = 1
         aggregateHasMore = false
         failedSourceCount = 0
@@ -859,7 +1153,10 @@ struct SearchView: View {
     /// 聚合搜索（智能分层竞速 + 并发闸门 + 可真退出硬超时 + 180ms 批量合入 UI）：
     /// 1. 按 SourceHealthTracker 历史延迟与引擎速度排序，快源优先调度，首批结果百毫秒级出屏；
     /// 2. 滑动窗口总并发上限 8（CSP 串行不挤爆线程、避免耗尽 GCD 64 线程池）；
-    /// 3. 单源 8 秒真正可退出的硬超时（不再被不可取消的底层任务拖到 30s）。
+    /// 3. 单源 8 秒真正可退出的硬超时（不再被不可取消的底层任务拖到 30s）；
+    /// 4. 整轮总时限 20s 封顶（S1）：无此封顶时 106 源全挂上限约 112s，
+    ///    尾部源有效超时被剩余时间截断、未轮到的源计无响应，整轮必收尾
+    ///    并出完成态；截断/未轮到不记健康失败（没给满单源时限）。
     private func aggregateSearch(keyword trimmed: String, forceRefresh: Bool = false) async {
         let rawSources = searchableSources
         let generation = searchGeneration
@@ -873,6 +1170,8 @@ struct SearchView: View {
             // 无可搜索源也是失败单独态，不留假空态/不弹 alert。
             groups = []
             aggregateTotalSources = 0
+            aggregateCompletedSources = 0
+            aggregateFinished = true
             refreshAggregateCards()
             aggregateHasMore = false
             failedSourceCount = 0
@@ -895,7 +1194,11 @@ struct SearchView: View {
             }
             if !restored.isEmpty {
                 groups = restored
-                aggregateTotalSources = restored.count
+                // 缓存是上一轮搜完全部源的结果：分母用当轮源总数，
+                // 完成态「已搜完 N 个源」才不缩水成命中源数。
+                aggregateTotalSources = rawSources.count
+                aggregateCompletedSources = rawSources.count
+                aggregateFinished = true
                 failedSourceCount = 0
                 refreshAggregateCards()
                 aggregatePage = 1
@@ -909,6 +1212,8 @@ struct SearchView: View {
         isLoading = true
         groups = []
         aggregateTotalSources = rawSources.count
+        aggregateCompletedSources = 0
+        aggregateFinished = false
         failedSourceCount = 0
         refreshAggregateCards()
         aggregatePage = 1
@@ -916,35 +1221,51 @@ struct SearchView: View {
         loadMoreFailed = false
         defer { if generation == searchGeneration { isLoading = false } }
 
-        let maxConcurrent = 8
+        let maxConcurrent = AggregateSearchProgress.maxConcurrent
+        let deadline = CFAbsoluteTimeGetCurrent()
+            + AggregateSearchProgress.overallDeadlineSeconds
         var collected: [(Int, SearchGroup)] = []
         var failures = 0
+        var completed = 0
+        var started = 0
         var lastFlush = CFAbsoluteTimeGetCurrent()
         var pendingUIUpdate = false
 
         await withTaskGroup(of: (Int, SearchGroup?, Bool).self) { group in
             var nextIdx = 0
             func enqueueNext() {
-                while nextIdx < ordered.count {
-                    let (origIndex, source) = ordered[nextIdx]
-                    nextIdx += 1
-                    let fp = store.fingerprint(for: source)
-                    group.addTask {
-                        if Task.isCancelled { return (origIndex, nil, false) }
-                        let t0 = CFAbsoluteTimeGetCurrent()
-                        do {
-                            let items = try await Self.searchWithTimeout(source: source, keyword: trimmed, page: 1, timeoutSeconds: 8)
-                            let elapsed = (CFAbsoluteTimeGetCurrent() - t0) * 1000
-                            let deduped = Self.dedupe(items)
-                            SourceHealthTracker.shared.record(sourceId: source.id, elapsedMs: elapsed, succeeded: !deduped.isEmpty)
-                            return (origIndex, deduped.isEmpty ? nil : SearchGroup(source: source, sourceFingerprint: fp, items: deduped), false)
-                        } catch {
+                guard nextIdx < ordered.count else { return }
+                // 总时限封顶：剩余不足 1s 不再新启，未轮到的源在
+                // 收尾时计无响应；在飞源有效超时已被剩余时间截断，
+                // 最迟总时限时刻返回，整轮必然有界（S1）。
+                let remaining = deadline - CFAbsoluteTimeGetCurrent()
+                guard let effectiveTimeout = AggregateSearchProgress
+                    .effectiveTimeout(remainingSeconds: remaining)
+                else { return }
+                let (origIndex, source) = ordered[nextIdx]
+                nextIdx += 1
+                started += 1
+                let fp = store.fingerprint(for: source)
+                let truncated = AggregateSearchProgress
+                    .isDeadlineTruncated(effectiveTimeout: effectiveTimeout)
+                group.addTask {
+                    if Task.isCancelled { return (origIndex, nil, false) }
+                    let t0 = CFAbsoluteTimeGetCurrent()
+                    do {
+                        let items = try await Self.searchWithTimeout(source: source, keyword: trimmed, page: 1, timeoutSeconds: effectiveTimeout)
+                        let elapsed = (CFAbsoluteTimeGetCurrent() - t0) * 1000
+                        let deduped = Self.dedupe(items)
+                        SourceHealthTracker.shared.record(sourceId: source.id, elapsedMs: elapsed, succeeded: !deduped.isEmpty)
+                        return (origIndex, deduped.isEmpty ? nil : SearchGroup(source: source, sourceFingerprint: fp, items: deduped), false)
+                    } catch {
+                        // 被总时限截断的超时不记健康失败：没给满单源
+                        // 时限，扣分会误伤排在尾部的源。
+                        if !truncated {
                             let elapsed = (CFAbsoluteTimeGetCurrent() - t0) * 1000
                             SourceHealthTracker.shared.record(sourceId: source.id, elapsedMs: elapsed, succeeded: false)
-                            return (origIndex, nil, true)
                         }
+                        return (origIndex, nil, true)
                     }
-                    break
                 }
             }
 
@@ -958,6 +1279,7 @@ struct SearchView: View {
                     group.cancelAll()
                     break
                 }
+                completed += 1
                 if let result {
                     collected.append((index, result))
                     pendingUIUpdate = true
@@ -965,13 +1287,19 @@ struct SearchView: View {
                     failures += 1
                 }
                 let now = CFAbsoluteTimeGetCurrent()
-                // 首批立即出屏，后续每 180ms 批量刷新一次，杜绝高频整页重排。
-                if pendingUIUpdate && (collected.count == 1 || now - lastFlush >= 0.18) {
-                    groups = collected.map { $0.1 }
+                // 首批立即出屏，后续每 180ms 批量刷新一次，杜绝高频
+                // 整页重排；无命中（空/失败）返回也刷进度分子，
+                // 尾部全失败时「已完成 x/N」不冻结（S1）。
+                if (pendingUIUpdate && collected.count == 1)
+                    || now - lastFlush >= 0.18 {
+                    if pendingUIUpdate {
+                        groups = collected.map { $0.1 }
+                        refreshAggregateCards()
+                        pendingUIUpdate = false
+                    }
                     failedSourceCount = failures
-                    refreshAggregateCards()
+                    aggregateCompletedSources = completed
                     lastFlush = now
-                    pendingUIUpdate = false
                 }
                 enqueueNext()
             }
@@ -979,21 +1307,27 @@ struct SearchView: View {
 
         guard generation == searchGeneration, !Task.isCancelled,
               scope == 1, aggregateStamp == stamp else { return }
+        // 总时限未轮到的源计无响应收尾（不记健康失败，见上）；
+        // 已完成数补满总源数，完成态文案含此无响应数。
+        let unstarted = max(ordered.count - started, 0)
+        failures += unstarted
         groups = collected.map { $0.1 }
         failedSourceCount = failures
+        aggregateCompletedSources = rawSources.count
+        aggregateFinished = true
         refreshAggregateCards()
         aggregateHasMore = !groups.isEmpty
         // 全部源失败 = 失败单独态；部分失败保留结果 + 失败计数横幅；
         // 全部无结果（无失败）才是真空态。
         aggregateFailure = groups.isEmpty && failures >= rawSources.count
-            ? "\(rawSources.count) 个源全部搜索失败或超时，检查网络后重试。"
+            ? "已搜完 \(rawSources.count) 个源，全部搜索失败或超时，检查网络后重试。"
             : nil
         if !groups.isEmpty {
             let cachedPayload = groups.map { CachedSearchGroup(sourceId: $0.source.id, items: $0.items) }
             LocalCache.shared.store(cachedPayload, namespace: "search", key: cacheKey, ttl: 300, staleTTL: 300, persistToDisk: false)
         }
         let total = groups.reduce(0) { $0 + $1.items.count }
-        AppLogger.shared.log("SEARCH", "聚合搜索「\(trimmed)」: \(rawSources.count) 源, 命中 \(groups.count) 源共 \(total) 条, 聚合卡 \(aggregateCards.count) 张, 失败 \(failedSourceCount) 源")
+        AppLogger.shared.log("SEARCH", "聚合搜索「\(trimmed)」: \(rawSources.count) 源, 命中 \(groups.count) 源共 \(total) 条, 聚合卡 \(aggregateCards.count) 张, 失败 \(failedSourceCount) 源, 总时限未轮到 \(unstarted) 源, 已收尾")
     }
 
     private struct CachedSearchGroup: Codable {
@@ -1220,6 +1554,191 @@ struct SearchView: View {
         } else {
             aggregateHasMore = false
             AppLogger.shared.log("SEARCH", "聚合搜索已无更多结果")
+        }
+    }
+}
+
+// MARK: - UIKit 搜索框桥接（第一次回车必须搜，见 SearchSubmitPolicy）
+
+/// 硬件回车先于候选条截获的 UITextField：marked text（英文预测
+/// 或中文拼音组字）存在时系统把第一次回车拿去提交组字串、
+/// shouldReturn 不发；此处先 unmarkText 提交同一串文本，再直接
+/// 回调提交并吞掉该按键，第一次回车必搜。
+private final class SearchUITextField: UITextField {
+    var onHardwareReturn: ((SearchUITextField) -> Void)?
+
+    /// 第二道截获：keyCommands 优先于系统行为（wantsPriority），
+    /// pressesBegan 若被候选条抢先时由此兜底；与 pressesBegan
+    /// 同次双触发由提交去重吸收。任何语言都挂（见策略注释）。
+    override var keyCommands: [UIKeyCommand]? {
+        guard SearchSubmitPolicy.shouldInterceptHardwareReturn(
+            primaryLanguage: textInputMode?.primaryLanguage)
+        else { return nil }
+        let command = UIKeyCommand(title: "搜索", image: nil,
+                                   action: #selector(handleHardwareReturn),
+                                   input: "\r", modifierFlags: [],
+                                   propertyList: nil)
+        command.wantsPriorityOverSystemBehavior = true
+        return [command]
+    }
+
+    @objc private func handleHardwareReturn() {
+        unmarkText()
+        onHardwareReturn?(self)
+    }
+
+    override func pressesBegan(_ presses: Set<UIPress>,
+                               with event: UIPressesEvent?) {
+        if let key = presses.first?.key,
+           key.keyCode == .keyboardReturnOrEnter
+               || key.keyCode == .keypadEnter,
+           SearchSubmitPolicy.shouldInterceptHardwareReturn(
+               primaryLanguage: textInputMode?.primaryLanguage) {
+            unmarkText()
+            onHardwareReturn?(self)
+            return
+        }
+        super.pressesBegan(presses, with: event)
+    }
+}
+
+/// 搜索关键词输入框（D4 玻璃胶囊内的裸文本框，外壳由 SearchView 画）。
+/// traits 全关预测/纠正/拼写/大写：片名不需要，预测条还会吞回车；
+/// return 键为「搜索」且空文本也可按（enablesReturnKeyAutomatically
+/// 关，空提交要给提示而不是按键灰掉零反馈）；光标色走墨色无蓝紫。
+private struct SearchKeywordField: UIViewRepresentable {
+    @Binding var text: String
+    @Binding var isFocused: Bool
+    var placeholder: String
+    var accessibilityHintText: String
+    var onSubmit: (String) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    func makeUIView(context: Context) -> SearchUITextField {
+        let field = SearchUITextField()
+        field.delegate = context.coordinator
+        field.font = .preferredFont(forTextStyle: .subheadline)
+        field.adjustsFontForContentSizeCategory = true
+        field.textColor = UIColor(MMDesign.textPrimary)
+        field.tintColor = UIColor(MMDesign.textPrimary)
+        field.autocorrectionType = .no
+        field.spellCheckingType = .no
+        field.autocapitalizationType = .none
+        field.returnKeyType = .search
+        field.enablesReturnKeyAutomatically = false
+        field.clearButtonMode = .never
+        field.accessibilityLabel = "搜索关键词"
+        field.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        field.setContentCompressionResistancePriority(.defaultLow,
+                                                      for: .horizontal)
+        field.addTarget(context.coordinator,
+                        action: #selector(Coordinator.editingChanged(_:)),
+                        for: .editingChanged)
+        let coordinator = context.coordinator
+        field.onHardwareReturn = { [weak coordinator] field in
+            coordinator?.hardwareReturn(field)
+        }
+        return field
+    }
+
+    func updateUIView(_ field: SearchUITextField, context: Context) {
+        context.coordinator.parent = self
+        // 组字中不回写绑定值，避免打断 marked text；外部赋值
+        // （AI chips/清空/初始词）在非组字时同步进文本框。
+        if field.text != text, field.markedTextRange == nil {
+            field.text = text
+        }
+        field.accessibilityHint = accessibilityHintText
+        field.textColor = UIColor(MMDesign.textPrimary)
+        field.tintColor = UIColor(MMDesign.textPrimary)
+        field.attributedPlaceholder = NSAttributedString(
+            string: placeholder,
+            attributes: [
+                .foregroundColor: UIColor(MMDesign.textSecondary)
+                    .withAlphaComponent(0.7),
+                .font: UIFont.preferredFont(forTextStyle: .subheadline),
+            ])
+        // 焦点同步延后一拍并复查绑定：点按聚焦时 didBegin 与
+        // updateUIView 的先后不确定，复查防误 resign 把键盘收掉。
+        if isFocused, !field.isFirstResponder {
+            DispatchQueue.main.async { [weak field] in
+                if self.isFocused { field?.becomeFirstResponder() }
+            }
+        } else if !isFocused, field.isFirstResponder {
+            DispatchQueue.main.async { [weak field] in
+                if !self.isFocused { field?.resignFirstResponder() }
+            }
+        }
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize,
+                      uiView: SearchUITextField,
+                      context: Context) -> CGSize? {
+        let intrinsic = uiView.intrinsicContentSize
+        return CGSize(width: proposal.width ?? intrinsic.width,
+                      height: max(intrinsic.height, 24))
+    }
+
+    final class Coordinator: NSObject, UITextFieldDelegate {
+        var parent: SearchKeywordField
+
+        init(parent: SearchKeywordField) {
+            self.parent = parent
+        }
+
+        @objc func editingChanged(_ field: UITextField) {
+            let value = field.text ?? ""
+            if parent.text != value { parent.text = value }
+        }
+
+        /// 硬件回车截获路径：先同步实值再提交，提交以实值为准。
+        func hardwareReturn(_ field: SearchUITextField) {
+            submit(field)
+        }
+
+        /// 软件键盘「搜索」键：提交且不收键盘（与既有行为一致，
+        /// 结果出来后可直接改词再搜）；return false 防默认换行处理。
+        func textFieldShouldReturn(_ field: UITextField) -> Bool {
+            submit(field)
+            return false
+        }
+
+        /// 换行插入兜底：个别输入法/键盘把回车以 "\n" 插入而非
+        /// shouldReturn 时同样提交，不让换行进关键词；与 shouldReturn
+        /// 同次双触发由提交去重吸收。
+        func textField(_ field: UITextField,
+                       shouldChangeCharactersIn range: NSRange,
+                       replacementString string: String) -> Bool {
+            if string == "\n" || string == "\r" {
+                field.unmarkText()
+                submit(field)
+                return false
+            }
+            return true
+        }
+
+        private func submit(_ field: UITextField) {
+            let value = field.text ?? ""
+            if parent.text != value { parent.text = value }
+            parent.onSubmit(value)
+        }
+
+        func textFieldDidBeginEditing(_ field: UITextField) {
+            syncFocus(true)
+        }
+
+        func textFieldDidEndEditing(_ field: UITextField) {
+            syncFocus(false)
+        }
+
+        private func syncFocus(_ focused: Bool) {
+            guard parent.isFocused != focused else { return }
+            DispatchQueue.main.async { [weak self] in
+                self?.parent.isFocused = focused
+            }
         }
     }
 }

@@ -287,6 +287,13 @@ final class AdversarialFixTests: XCTestCase {
             "结果为空：CSP detail 返回空 list").contains("已下架"))
         // 无法判定原样透传。
         XCTAssertEqual(PlayErrorText.friendly("网络超时"), "网络超时")
+        // 详情空文案不露内部说法，给继续/换源出路。
+        let detailEmpty = PlayErrorText.friendly("结果为空：CSP detail 返回空 list")
+        XCTAssertFalse(detailEmpty.contains("CSP"))
+        XCTAssertFalse(detailEmpty.contains("list"))
+        XCTAssertTrue(detailEmpty.contains("换个源"))
+        XCTAssertFalse(PlayErrorText.friendly("结果为空：CSP play 返回空 url")
+            .contains("url"))
         // 网盘线集名带后缀时按序号匹配（夸克 E01 vs 百度 S01E01）。
         let baidu = PlayLine(id: "b", name: "百度原画", episodes: [
             PlayEpisode(id: "b1", title: "[3.8GB]S01E01.mp3", urlHint: "u"),
@@ -767,5 +774,36 @@ private final class LocalProbeStubServer {
         running = false
         Darwin.shutdown(listenFD, SHUT_RDWR)
         Darwin.close(listenFD)
+    }
+}
+
+
+final class DetailFallbackPolicyTests: XCTestCase {
+    func testMatchSameTitleSameYear() {
+        let target = MediaItem(id: "a", title: "复仇者联盟", year: "2012")
+        XCTAssertTrue(DetailFallbackPolicy.isMatch(
+            candidate: MediaItem(id: "b", title: "复仇者联盟", year: "2012"),
+            target: target))
+        XCTAssertTrue(DetailFallbackPolicy.isMatch(
+            candidate: MediaItem(id: "c", title: "复仇者 联盟!", year: nil),
+            target: target))
+        XCTAssertFalse(DetailFallbackPolicy.isMatch(
+            candidate: MediaItem(id: "d", title: "复仇者联盟", year: "2015"),
+            target: target))
+        XCTAssertFalse(DetailFallbackPolicy.isMatch(
+            candidate: MediaItem(id: "e", title: "复仇者联盟2", year: "2012"),
+            target: target))
+    }
+
+    func testCandidateSourcesFilter() {
+        let current = SourceConfig(name: "当前", kind: .httpCms, api: "https://a.example")
+        let ok = SourceConfig(name: "可用", kind: .httpCms, api: "https://b.example")
+        var disabled = SourceConfig(name: "停用", kind: .httpCms, api: "https://c.example")
+        disabled.enabled = false
+        var noSearch = SourceConfig(name: "不可搜", kind: .httpCms, api: "https://d.example")
+        noSearch.searchable = false
+        let result = DetailFallbackPolicy.candidateSources(
+            from: [current, ok, disabled, noSearch], excluding: current.id)
+        XCTAssertEqual(result.map(\.name), ["可用"])
     }
 }

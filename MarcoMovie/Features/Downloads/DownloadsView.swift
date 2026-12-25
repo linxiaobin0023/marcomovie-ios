@@ -16,6 +16,7 @@ struct DownloadsView: View {
     @State private var noticeMessage: String? = nil
     @State private var presentation: LocalPresentation? = nil
     @State private var showDownloadNotes = false
+    @State private var pendingDeletion: DownloadRecord? = nil
 
     private struct LocalPresentation: Identifiable {
         let id = UUID()
@@ -96,9 +97,31 @@ struct DownloadsView: View {
         } message: {
             Text(noticeMessage ?? "")
         }
+        .confirmationDialog("删除下载？",
+                            isPresented: deletionBinding,
+                            titleVisibility: .visible,
+                            presenting: pendingDeletion) { record in
+            Button("删除下载", role: .destructive) {
+                manager.delete(currentRecord(for: record))
+                pendingDeletion = nil
+            }
+            Button("取消", role: .cancel) { pendingDeletion = nil }
+        } message: { record in
+            Text(DownloadDeletionPrompt.message(for: currentRecord(for: record)))
+        }
         .fullScreenCover(item: $presentation) { presentation in
             PlayerView(title: presentation.title, result: presentation.result)
         }
+    }
+
+    private var deletionBinding: Binding<Bool> {
+        Binding(get: { pendingDeletion != nil },
+                set: { if !$0 { pendingDeletion = nil } })
+    }
+
+    /// 弹窗期间进度可能变化：文案与删除都以 store 最新记录为准。
+    private func currentRecord(for record: DownloadRecord) -> DownloadRecord {
+        store.downloads.first(where: { $0.id == record.id }) ?? record
     }
 
     private var trimmedNewURL: String {
@@ -210,7 +233,7 @@ struct DownloadsView: View {
                 Spacer()
                 actionButtons(record)
                 Menu {
-                    Button(role: .destructive) { manager.delete(record) } label: {
+                    Button(role: .destructive) { pendingDeletion = record } label: {
                         Label("删除", systemImage: "trash")
                     }
                 } label: {
@@ -256,7 +279,7 @@ struct DownloadsView: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
         .contextMenu {
-            Button(role: .destructive) { manager.delete(record) } label: {
+            Button(role: .destructive) { pendingDeletion = record } label: {
                 Label("删除", systemImage: "trash")
             }
         }
@@ -443,5 +466,53 @@ enum DownloadsEntrySummary {
         if active > 0 { return "\(active) 个下载中" }
         if records.isEmpty { return "暂无下载" }
         return "\(records.count) 个任务"
+    }
+}
+
+/// 删除下载确认文案（纯逻辑供单测）：已完成明示删本地文件与大小，
+/// 进行中明示停任务删已下载部分，取消时不执行任何删除。
+enum DownloadDeletionPrompt {
+    static func message(for record: DownloadRecord) -> String {
+        message(title: record.title, state: record.state, isTorrent: record.isTorrent,
+                downloadedBytes: record.downloadedBytes, totalBytes: record.totalBytes,
+                hasLocalFile: record.fileName != nil)
+    }
+
+    static func message(title: String, state: String, isTorrent: Bool,
+                        downloadedBytes: Int64?, totalBytes: Int64?,
+                        hasLocalFile: Bool) -> String {
+        let size = sizeText(downloadedBytes: downloadedBytes, totalBytes: totalBytes)
+        switch state {
+        case "completed":
+            guard hasLocalFile else {
+                return "「\(title)」的本地文件已不存在，只删除这条下载记录。"
+            }
+            var text = "将删除「\(title)」和本地文件"
+            if let size { text += "（\(size)）" }
+            text += "。删除后无法恢复，需要重新下载。"
+            if isTorrent { text += "同时会停止做种。" }
+            return text
+        case "downloading", "pending", "paused":
+            var text = "「\(title)」还没下载完。将停止任务并删除已下载的部分"
+            if let downloaded = downloadedBytes, downloaded > 0 {
+                text += "（已下载 \(byteString(downloaded))）"
+            }
+            text += "。删除后无法恢复。"
+            return text
+        case "failed":
+            return "将删除失败的下载任务「\(title)」和已下载的部分。删除后无法恢复。"
+        default:
+            return "将删除下载任务「\(title)」和本地文件。删除后无法恢复。"
+        }
+    }
+
+    private static func sizeText(downloadedBytes: Int64?, totalBytes: Int64?) -> String? {
+        if let totalBytes, totalBytes > 0 { return byteString(totalBytes) }
+        if let downloadedBytes, downloadedBytes > 0 { return byteString(downloadedBytes) }
+        return nil
+    }
+
+    private static func byteString(_ bytes: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
     }
 }

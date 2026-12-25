@@ -123,6 +123,37 @@ enum ShortDramaFullscreenLogic {
         return .rotateToPortraitThenDismiss
     }
 
+    /// 全屏控制栏安全区内边距（2026-12-24 真机截图：顶栏被
+    /// 灵动岛压住）。根因：fullScreenCover 外层 ignoresSafeArea
+    /// 后 GeometryReader 的 safeAreaInsets 读数为 0，max(inset,10)
+    /// 等于贴顶。调用方须合并窗口真实安全区传入，这里再给
+    /// 兜底下限：竖屏顶 ≥54（灵动岛/状态栏以下）、底 ≥24
+    /// （Home 指示条以上）；横屏左右 ≥16 且尊重传入的岛侧
+    /// inset，顶/底小边距。标题与按钮完整露出不截断。
+    struct ChromeInsets: Equatable {
+        let top: Double
+        let bottom: Double
+        let leading: Double
+        let trailing: Double
+    }
+
+    static func chromeInsets(safeTop: Double, safeBottom: Double,
+                             safeLeading: Double, safeTrailing: Double,
+                             isLandscape: Bool) -> ChromeInsets {
+        if isLandscape {
+            return ChromeInsets(
+                top: max(safeTop, 10) + 2,
+                bottom: max(safeBottom, 12),
+                leading: max(safeLeading, 16),
+                trailing: max(safeTrailing, 16))
+        }
+        return ChromeInsets(
+            top: max(safeTop, 54) + 4,
+            bottom: max(safeBottom, 24),
+            leading: max(safeLeading, 16),
+            trailing: max(safeTrailing, 16))
+    }
+
     /// 上一集可用：不在首集。
     static func canGoPreviousEpisode(episodeIndex: Int) -> Bool {
         episodeIndex > 0
@@ -247,6 +278,22 @@ struct ShortDramaFullscreenView: View {
 
     private var isPad: Bool {
         UIDevice.current.userInterfaceIdiom == .pad
+    }
+
+    /// 合并 GeometryReader 与窗口真实安全区：外层 ignoresSafeArea
+    /// 时 geo inset 为 0，窗口 inset 仍是灵动岛/Home 条真值。
+    private func chromeInsets(geo: GeometryProxy)
+        -> ShortDramaFullscreenLogic.ChromeInsets {
+        let window = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap(\.windows)
+            .first(where: \.isKeyWindow)?.safeAreaInsets ?? .zero
+        return ShortDramaFullscreenLogic.chromeInsets(
+            safeTop: Double(max(geo.safeAreaInsets.top, window.top)),
+            safeBottom: Double(max(geo.safeAreaInsets.bottom, window.bottom)),
+            safeLeading: Double(max(geo.safeAreaInsets.leading, window.left)),
+            safeTrailing: Double(max(geo.safeAreaInsets.trailing, window.right)),
+            isLandscape: geo.size.width > geo.size.height)
     }
 
     var body: some View {
@@ -610,9 +657,9 @@ struct ShortDramaFullscreenView: View {
             .accessibilityLabel("选集")
             .accessibilityHint("打开选集抽屉切换剧集")
         }
-        .padding(.leading, max(geo.safeAreaInsets.leading, 16))
-        .padding(.trailing, max(geo.safeAreaInsets.trailing, 16))
-        .padding(.top, max(geo.safeAreaInsets.top, 10))
+        .padding(.leading, chromeInsets(geo: geo).leading)
+        .padding(.trailing, chromeInsets(geo: geo).trailing)
+        .padding(.top, chromeInsets(geo: geo).top)
     }
 
     private func bottomBar(geo: GeometryProxy) -> some View {
@@ -621,6 +668,7 @@ struct ShortDramaFullscreenView: View {
         return VStack(spacing: 2) {
             ShortDramaFullscreenProgressBar(
                 timeline: model.player.timeline,
+                hasError: model.itemError != nil,
                 onSeek: { fraction in
                     model.seek(toFraction: fraction)
                     noteInteraction()
@@ -634,13 +682,25 @@ struct ShortDramaFullscreenView: View {
                     }
                 })
             HStack(spacing: 8) {
-                chromeCircleButton(
-                    icon: model.player.wantsToPlay ? "pause.fill" : "play.fill",
-                    label: model.player.wantsToPlay ? "暂停" : "播放",
-                    hint: model.player.wantsToPlay ? "暂停这一集" : "继续播放这一集") {
-                        model.togglePlay()
-                        noteInteraction()
-                    }
+                // 失败态不给假播放钮：重试/跳过在中央错误卡，
+                // 这里如实标播放失败，上下集仍可用。
+                if model.itemError != nil {
+                    Text("播放失败")
+                        .font(MMDesign.Typography.scaled(
+                            size: 13, weight: .semibold,
+                            relativeTo: .footnote))
+                        .foregroundColor(.white.opacity(0.85))
+                        .padding(.horizontal, 6)
+                        .accessibilityLabel("播放失败")
+                } else {
+                    chromeCircleButton(
+                        icon: model.player.wantsToPlay ? "pause.fill" : "play.fill",
+                        label: model.player.wantsToPlay ? "暂停" : "播放",
+                        hint: model.player.wantsToPlay ? "暂停这一集" : "继续播放这一集") {
+                            model.togglePlay()
+                            noteInteraction()
+                        }
+                }
                 chromeCircleButton(
                     icon: "backward.end.fill",
                     label: "上一集",
@@ -676,9 +736,9 @@ struct ShortDramaFullscreenView: View {
                     }
             }
         }
-        .padding(.leading, max(geo.safeAreaInsets.leading, 16))
-        .padding(.trailing, max(geo.safeAreaInsets.trailing, 16))
-        .padding(.bottom, max(geo.safeAreaInsets.bottom, 10))
+        .padding(.leading, chromeInsets(geo: geo).leading)
+        .padding(.trailing, chromeInsets(geo: geo).trailing)
+        .padding(.bottom, chromeInsets(geo: geo).bottom)
     }
 
     private func chromeCircleButton(icon: String,
@@ -817,7 +877,7 @@ struct ShortDramaFullscreenView: View {
                     .accessibilityLabel("关闭选集")
                 }
                 .padding(.horizontal, 16)
-                .padding(.top, max(geo.safeAreaInsets.top, 14))
+                .padding(.top, chromeInsets(geo: geo).top)
                 .padding(.bottom, 10)
 
                 if groups.count > 1 {
@@ -876,7 +936,7 @@ struct ShortDramaFullscreenView: View {
                         containerWidth: Double(geo.size.width))),
                    height: geo.size.height)
             .mmGlass(radius: 28, dark: true)
-            .padding(.trailing, max(geo.safeAreaInsets.trailing, 0))
+            .padding(.trailing, chromeInsets(geo: geo).trailing - 16 > 0 ? chromeInsets(geo: geo).trailing - 16 : 0)
             .transition(.move(edge: .trailing).combined(with: .opacity))
         }
     }
@@ -923,6 +983,9 @@ struct ShortDramaFullscreenView: View {
     private func episodeCell(_ ref: ShortDramaFeedEpisodeRef) -> some View {
         let isCurrent = ref.index == model.currentItem?.episodeIndex
         let isWatched = model.isWatched(episodeIndex: ref.index)
+        // 已播秒数与播放进度同源（当前集实时位置/切走时
+        // 保存位置），暂停或切走后不写「未播放」。
+        let progress = model.episodeProgress(episodeIndex: ref.index)
         return Button {
             // 手动选集进/保持剧集模式（模型语义），关抽屉留在全屏续播。
             model.selectEpisode(ref)
@@ -931,7 +994,11 @@ struct ShortDramaFullscreenView: View {
         } label: {
             VStack(spacing: 2) {
                 HStack(spacing: 3) {
-                    if isCurrent {
+                    if isCurrent, model.itemError != nil {
+                        Image(systemName: "play.slash")
+                            .font(.system(size: 9, weight: .bold))
+                    } else if isCurrent, model.player.isPlaying,
+                              model.player.hasFirstFrame {
                         Image(systemName: "play.fill")
                             .font(.system(size: 9, weight: .bold))
                     } else if isWatched {
@@ -943,7 +1010,14 @@ struct ShortDramaFullscreenView: View {
                             size: 15, weight: .semibold,
                             relativeTo: .subheadline))
                 }
-                Text(isCurrent ? "播放中" : (isWatched ? "已看" : " "))
+                Text(ShortDramaFeedLogic.episodeStatusText(
+                        isCurrent: isCurrent, isWatched: isWatched,
+                        hasError: model.itemError != nil,
+                        isPlaying: model.player.isPlaying,
+                        hasFirstFrame: model.player.hasFirstFrame,
+                        isResolving: model.isResolving,
+                        positionSeconds: progress?.positionSeconds ?? 0,
+                        durationSeconds: progress?.durationSeconds ?? 0))
                     .font(MMDesign.Typography.scaled(
                         size: 10, weight: .medium, relativeTo: .caption2))
             }
@@ -959,7 +1033,7 @@ struct ShortDramaFullscreenView: View {
         }
         .buttonStyle(MMPressStyle())
         .accessibilityLabel(
-            "第 \(ref.index + 1) 集\(isCurrent ? "，正在播放" : (isWatched ? "，已看" : ""))")
+            "第 \(ref.index + 1) 集\(ShortDramaFeedLogic.episodeAccessibilitySuffix(isCurrent: isCurrent, isWatched: isWatched, hasError: model.itemError != nil, isPlaying: model.player.isPlaying, hasFirstFrame: model.player.hasFirstFrame, isResolving: model.isResolving, positionSeconds: progress?.positionSeconds ?? 0, durationSeconds: progress?.durationSeconds ?? 0))")
     }
 
     // MARK: Toast（锁定/已是最新集等模型提示，全屏内也要可见）
@@ -978,7 +1052,7 @@ struct ShortDramaFullscreenView: View {
                 .padding(.horizontal, 36)
             Spacer()
         }
-        .padding(.top, max(geo.safeAreaInsets.top, 12) + 56)
+        .padding(.top, chromeInsets(geo: geo).top + 56)
         .allowsHitTesting(false)
         .accessibilityLabel(message)
     }
@@ -988,6 +1062,8 @@ struct ShortDramaFullscreenView: View {
 
 private struct ShortDramaFullscreenProgressBar: View {
     @ObservedObject var timeline: PlaybackTimeline
+    /// 失败态不展示假进度（S4）；显隐在本叶节点判定。
+    let hasError: Bool
     let onSeek: (Double) -> Void
     let onScrubbingChanged: (Bool) -> Void
     @State private var scrubFraction: Double?
@@ -995,6 +1071,11 @@ private struct ShortDramaFullscreenProgressBar: View {
     var body: some View {
         let fraction = scrubFraction ?? ShortDramaFeedLogic.progressFraction(
             position: timeline.currentTime, duration: timeline.duration)
+        if !ShortDramaFeedLogic.shouldShowPlaybackProgress(
+            hasError: hasError, duration: timeline.duration) {
+            Color.clear.frame(height: 44)
+                .accessibilityHidden(true)
+        } else {
         HStack(spacing: 10) {
             Text(ShortDramaFeedLogic.timeLabel(
                 scrubFraction.map {
@@ -1058,6 +1139,7 @@ private struct ShortDramaFullscreenProgressBar: View {
             let delta = (direction == .increment ? 10.0 : -10.0)
                 / timeline.duration
             onSeek(min(max(fraction + delta, 0), 1))
+        }
         }
     }
 }

@@ -804,6 +804,12 @@ enum HGPluginStore {
         return (parsed.manifest, parsed.code)
     }
 
+    /// 媒体域名策略（供海报管线校验存量封面 URL，防旧数据绕白名单）。
+    static func mediaPolicy(id: String) -> HGPluginMediaPolicy? {
+        guard let (manifest, _) = try? load(id: id) else { return nil }
+        return HGPluginMediaPolicy(manifest: manifest)
+    }
+
     /// 封面解密声明（供海报管线按插件 id 查询）。
     static func imageDecrypt(id: String)
         -> (key: Data, iv: Data, headers: [String: String])? {
@@ -887,34 +893,307 @@ final class HGPluginStorage {
     }
 }
 
+// MARK: - 媒体域名策略
+
+/// 插件返回的封面/播放 URL 与 host.fetch 共用的域名策略：
+/// host.fetch 只允许 manifest `network.origins` + `network.mediaOrigins`
+/// 精确声明的 origin（scheme+host+非默认端口）。封面/播放另有一条
+/// CDN 轮换通道：上游媒体 CDN 会换注册域（声明 pic.a.com、实际
+/// pic.b.cn），精确白名单必然误杀且插件无更新地址时无从刷新；故
+/// mediaOrigins 独有（不在 origins 里）的首标签（pic / yd-*-hls 等）
+/// 允许出现在任意 https 公网注册域下。任意未声明域、私网/局域网/
+/// 保留地址（含混淆形态）、userinfo 即使被声明也一律拒绝，防插件
+/// 借封面零点击或播放地址打本机代理与内网服务。
+/// 注意：公网域名 DNS 解析到私网（rebinding）不在同步校验能力内；
+/// 首标签通道的残留风险是攻击者注册同首标签域名承接封面请求，
+/// 封面走无 cookie 的 ephemeral session 且不带账号头。
+struct HGPluginMediaPolicy: Equatable {
+    let allowedOrigins: Set<String>
+    /// mediaOrigins 独有 host 的首标签集合（CDN 轮换通道）。
+    let mediaOnlyLabels: Set<String>
+
+    init(manifest: [String: Any]) {
+        let network = manifest["network"] as? [String: Any] ?? [:]
+        let origins = (network["origins"] as? [String]) ?? []
+        let mediaOrigins = (network["mediaOrigins"] as? [String]) ?? []
+        self.init(declaredOrigins: origins + mediaOrigins,
+                  fetchOrigins: origins, mediaOrigins: mediaOrigins)
+    }
+
+    init(declaredOrigins: [String]) {
+        self.init(declaredOrigins: declaredOrigins,
+                  fetchOrigins: declaredOrigins, mediaOrigins: [])
+    }
+
+    private init(declaredOrigins: [String], fetchOrigins: [String],
+                 mediaOrigins: [String]) {
+        allowedOrigins = Set(declaredOrigins.compactMap(Self.declaredOriginKey))
+        let fetchHosts = Set(fetchOrigins.compactMap(Self.declaredHost))
+        var labels: Set<String> = []
+        for raw in mediaOrigins {
+            guard let host = Self.declaredHost(raw),
+                  !fetchHosts.contains(host) else { continue }
+            let parts = host.split(separator: ".")
+            // 只认三段以上 host 的首标签（pic.x.cn），裸注册域不进通道。
+            if parts.count >= 3 { labels.insert(String(parts[0])) }
+        }
+        mediaOnlyLabels = labels
+    }
+
+    private static func declaredHost(_ raw: String) -> String? {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.hasPrefix("//") { text = "https:" + text }
+        else if !text.contains("://") { text = "https://" + text }
+        guard let host = URL(string: text)?.host, !host.isEmpty else { return nil }
+        return normalizeHost(host)
+    }
+
+    /// 声明形态容错：裸 host / 协议相对按 https 理解，其余须带 scheme。
+    private static func declaredOriginKey(_ raw: String) -> String? {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.hasPrefix("//") { text = "https:" + text }
+        else if !text.contains("://") { text = "https://" + text }
+        guard let url = URL(string: text) else { return nil }
+        return originKey(of: url)
+    }
+
+    private static func originKey(of url: URL) -> String? {
+        guard let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = url.host, !host.isEmpty else { return nil }
+        let normalizedHost = normalizeHost(host)
+        var key = "\(scheme)://\(normalizedHost)"
+        if let port = url.port,
+           !(scheme == "https" && port == 443),
+           !(scheme == "http" && port == 80) {
+            key += ":\(port)"
+        }
+        return key
+    }
+
+    private static func normalizeHost(_ host: String) -> String {
+        var h = host.lowercased()
+        if h.hasPrefix("[") && h.hasSuffix("]") {
+            h = String(h.dropFirst().dropLast())
+        }
+        while h.hasSuffix(".") { h = String(h.dropLast()) }
+        return h
+    }
+
+    func isAllowed(_ url: URL) -> Bool {
+        rejectionReason(url) == nil
+    }
+
+    private func rejectionReason(_ url: URL) -> String? {
+        let host = url.host ?? ""
+        let reason: String?
+        if url.user != nil || url.password != nil {
+            reason = "userinfo"
+        } else if host.isEmpty {
+            reason = "no-host"
+        } else if Self.isPrivateOrLocalHost(host) {
+            reason = "private-or-local"
+        } else if let key = Self.originKey(of: url) {
+            reason = allowedOrigins.contains(key) ? nil : "not-declared"
+        } else {
+            reason = "bad-scheme"
+        }
+        if let reason {
+            Self.logRejection(scheme: url.scheme ?? "?", host: host,
+                              port: url.port, reason: reason)
+        }
+        return reason
+    }
+
+    /// 拒绝日志只记 scheme/host/port/原因，绝不记完整 URL 与参数；
+    /// 同一 host+原因每进程只记一次，防列表渲染刷屏。
+    private static let rejectionLock = NSLock()
+    private static var loggedRejections: Set<String> = []
+
+    private static func logRejection(scheme: String, host: String,
+                                     port: Int?, reason: String) {
+        let key = "\(scheme)://\(host.lowercased()):\(port ?? 0)|\(reason)"
+        rejectionLock.lock()
+        let first = loggedRejections.insert(key).inserted
+        rejectionLock.unlock()
+        guard first else { return }
+        AppLogger.shared.log(
+            "PLUGIN",
+            "媒体域名拒绝 scheme=\(scheme) host=\(host.lowercased())"
+                + (port.map { " port=\($0)" } ?? "") + " reason=\(reason)")
+    }
+
+    /// 封面/播放校验：精确声明，或 CDN 轮换通道（https + 公网 +
+    /// 首标签属于 mediaOrigins 独有标签 + 三段以上 host + 默认端口）。
+    func isAllowedMedia(_ url: URL) -> Bool {
+        // 精确声明命中不记日志；未命中再走轮换通道，仍不合规才记拒绝。
+        if let key = Self.originKey(of: url),
+           allowedOrigins.contains(key),
+           url.user == nil, url.password == nil,
+           !Self.isPrivateOrLocalHost(url.host ?? "") {
+            return true
+        }
+        let host = Self.normalizeHost(url.host ?? "")
+        let parts = host.split(separator: ".")
+        if url.scheme?.lowercased() == "https",
+           url.user == nil, url.password == nil,
+           url.port == nil || url.port == 443,
+           parts.count >= 3,
+           mediaOnlyLabels.contains(String(parts[0])),
+           !Self.isPrivateOrLocalHost(host) {
+            Self.logRejection(scheme: "https", host: host, port: url.port,
+                              reason: "cdn-rotation-allowed")
+            return true
+        }
+        _ = rejectionReason(url)
+        return false
+    }
+
+    /// 校验插件返回的封面/播放 URL 字符串；协议相对升级 https。
+    /// 不合规返回 nil（封面降级占位、播放换候选/报错），绝不原样外发。
+    func validatedURLString(_ raw: String) -> String? {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty,
+              !text.contains("\\"),
+              text.rangeOfCharacter(from: .whitespacesAndNewlines) == nil
+        else { return nil }
+        let normalized = text.hasPrefix("//") ? "https:" + text : text
+        guard let url = URL(string: normalized), isAllowedMedia(url) else { return nil }
+        return normalized
+    }
+
+    /// 本机/局域网/保留地址判定（含 inet_aton 整数/八进制/十六进制
+    /// 混淆形态与 IPv6 环回/ULA/链路本地/映射地址）。
+    static func isPrivateOrLocalHost(_ rawHost: String) -> Bool {
+        let host = normalizeHost(rawHost)
+        if host.isEmpty { return true }
+        if host == "localhost" || host.hasSuffix(".localhost")
+            || host.hasSuffix(".local") || host.hasSuffix(".internal")
+            || host.hasSuffix(".home.arpa") {
+            return true
+        }
+        if host.contains(":") { return isPrivateIPv6(host) }
+        if let ipv4 = parseIPv4(host) { return isPrivateIPv4(ipv4) }
+        // 无点单标签主机名只可能靠内网 DNS/mDNS 解析，按本机处理。
+        return !host.contains(".")
+    }
+
+    private static func isPrivateIPv4(_ value: UInt32) -> Bool {
+        let a = value >> 24, b = (value >> 16) & 0xff
+        switch a {
+        case 0, 10, 127: return true                    // 本网/私网/环回
+        case 100: return b >= 64 && b <= 127         // CGNAT（含 Tailscale）
+        case 169: return b == 254                       // 链路本地/云元数据
+        case 172: return b >= 16 && b <= 31          // 私网
+        case 192: return b == 168 || b == 0 || b == 2   // 私网/保留/TEST-NET-1
+        case 198: return b == 18 || b == 19 || b == 51  // 基准测试/TEST-NET-2
+        case 203: return b == 0                         // TEST-NET-3
+        case 224...255: return true                     // 组播/保留/广播
+        default: return false
+        }
+    }
+
+    /// inet_aton 语义解析：1–4 段，段可十进制/0x 十六进制/0 前缀八进制，
+    /// 末段编码剩余字节（如 127.1、2130706433、0x7f000001）。
+    private static func parseIPv4(_ host: String) -> UInt32? {
+        let parts = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard (1...4).contains(parts.count) else { return nil }
+        var values: [UInt64] = []
+        for part in parts {
+            guard !part.isEmpty else { return nil }
+            let value: UInt64?
+            if part.hasPrefix("0x") || part.hasPrefix("0X") {
+                value = UInt64(part.dropFirst(2), radix: 16)
+            } else if part.count > 1, part.hasPrefix("0") {
+                value = UInt64(part, radix: 8)
+            } else if part.allSatisfy({ $0.isNumber }) {
+                value = UInt64(part, radix: 10)
+            } else {
+                value = nil
+            }
+            guard let value else { return nil }
+            values.append(value)
+        }
+        for value in values.dropLast() where value > 0xff { return nil }
+        let lastBits = 8 * (5 - values.count)
+        guard values[values.count - 1] < (UInt64(1) << lastBits) else { return nil }
+        var result: UInt32 = 0
+        for (index, value) in values.dropLast().enumerated() {
+            result |= UInt32(value) << (24 - 8 * index)
+        }
+        result |= UInt32(values[values.count - 1])
+        return result
+    }
+
+    private static func isPrivateIPv6(_ host: String) -> Bool {
+        // IPv4 映射/兼容形态 ::ffff:a.b.c.d、::a.b.c.d 按内嵌 IPv4 判定。
+        if let lastColon = host.lastIndex(of: ":") {
+            let tail = String(host[host.index(after: lastColon)...])
+            if tail.contains("."), let ipv4 = parseIPv4(tail) {
+                return isPrivateIPv4(ipv4)
+            }
+            if host.hasPrefix("::ffff:"),
+               let mapped = UInt32(tail, radix: 16) {
+                // ::ffff:7f00:1 一类十六进制映射（高 16 位在前一段）。
+                let head = host.dropFirst("::ffff:".count).dropLast(tail.count + 1)
+                if let high = UInt32(head, radix: 16) {
+                    return isPrivateIPv4((high << 16) | mapped)
+                }
+            }
+        }
+        if host == "::" || host == "::1" { return true }
+        if host.hasPrefix("0064:ff9b:") || host.hasPrefix("64:ff9b:") {
+            return true                                          // NAT64 嵌入
+        }
+        let first = host.split(separator: ":", omittingEmptySubsequences: false)
+            .first.map(String.init) ?? ""
+        guard let hextet = UInt32(first, radix: 16), first.count == 4 else {
+            // 首段非完整 hextet（如 fe80 简写不合法）或 :: 开头其余形态：
+            // 压缩环回已在上面处理，其余 :: 前缀多为保留/映射，保守拒绝。
+            return host.hasPrefix("::")
+        }
+        if (0xfe80...0xfebf).contains(hextet) { return true }   // 链路本地
+        if (0xfc00...0xfdff).contains(hextet) { return true }   // ULA
+        if (0xff00...0xffff).contains(hextet) { return true }   // 组播
+        if hextet == 0x2001, host.hasPrefix("2001:0db8:")
+            || host.hasPrefix("2001:db8:") { return true }     // 文档保留
+        return false
+    }
+}
+
+/// 插件封面专用重定向守卫：逐跳校验目标仍合规（精确声明或
+/// CDN 轮换通道），防声明域名 302 跳本机/内网（零点击外发）。
+final class HGPluginCoverRedirectGuard: NSObject, URLSessionTaskDelegate {
+    private let policy: HGPluginMediaPolicy
+    init(policy: HGPluginMediaPolicy) { self.policy = policy }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        if let url = request.url, policy.isAllowedMedia(url) {
+            completionHandler(request)
+        } else {
+            completionHandler(nil)
+        }
+    }
+}
+
 // MARK: - 宿主原语
 
 /// 同步 fetch：origin 白名单（含重定向逐跳校验）+ 响应体上限。
 final class HGHostFetch: NSObject, URLSessionTaskDelegate {
-    private let allowedOrigins: Set<String>
+    let policy: HGPluginMediaPolicy
     private lazy var session = URLSession(configuration: .ephemeral,
                                           delegate: self, delegateQueue: nil)
 
     init(manifest: [String: Any]) {
-        let network = manifest["network"] as? [String: Any] ?? [:]
-        var origins = Set<String>()
-        for key in ["origins", "mediaOrigins"] {
-            for raw in (network[key] as? [String]) ?? [] {
-                if let u = URL(string: raw), let host = u.host {
-                    origins.insert("\(u.scheme?.lowercased() ?? "https")://\(host.lowercased())"
-                        + (u.port.map { ":\($0)" } ?? ""))
-                }
-            }
-        }
-        allowedOrigins = origins
+        policy = HGPluginMediaPolicy(manifest: manifest)
         super.init()
     }
 
     func isAllowed(_ url: URL) -> Bool {
-        guard let host = url.host else { return false }
-        let origin = "\(url.scheme?.lowercased() ?? "")://\(host.lowercased())"
-            + (url.port.map { ":\($0)" } ?? "")
-        return allowedOrigins.contains(origin)
+        policy.isAllowed(url)
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask,
@@ -1118,6 +1397,7 @@ final class HGPluginRuntime {
 
     var manifestName: String { manifest["name"] as? String ?? pluginId }
     var manifestDict: [String: Any] { manifest }
+    var mediaPolicy: HGPluginMediaPolicy { fetcher.policy }
     var pluginStorage: HGPluginStorage { storage }
     var channels: [(id: String, label: String)] {
         let catalog = manifest["catalog"] as? [String: Any] ?? [:]
@@ -1306,7 +1586,7 @@ final class HGPluginEngine: SourceEngine {
         let rt = try runtime(for: config)
         let json = try await Self.offMain { try rt.call(method: "home", input: ["page": 1, "size": 24], timeout: 90) }
         let categories = rt.channels.map { MediaCategory(id: $0.id, name: $0.label) }
-        return (categories, Self.mapItems(json, pluginId: config.api))
+        return (categories, Self.mapItems(json, pluginId: config.api, policy: rt.mediaPolicy))
     }
 
     func category(config: SourceConfig, categoryId: String, page: Int) async throws -> [MediaItem] {
@@ -1315,7 +1595,7 @@ final class HGPluginEngine: SourceEngine {
             try rt.call(method: "category",
                         input: ["cate": categoryId, "page": page, "size": 24])
         }
-        return Self.mapItems(json, pluginId: config.api)
+        return Self.mapItems(json, pluginId: config.api, policy: rt.mediaPolicy)
     }
 
     func search(config: SourceConfig, keyword: String, page: Int) async throws -> [MediaItem] {
@@ -1324,7 +1604,7 @@ final class HGPluginEngine: SourceEngine {
             try rt.call(method: "search",
                         input: ["q": keyword, "page": page, "size": 24])
         }
-        return Self.mapItems(json, pluginId: config.api)
+        return Self.mapItems(json, pluginId: config.api, policy: rt.mediaPolicy)
     }
 
     func detail(config: SourceConfig, itemId: String) async throws -> MediaDetail {
@@ -1336,7 +1616,8 @@ final class HGPluginEngine: SourceEngine {
             try rt.call(method: "detail", input: ["id": numericId])
         }
         guard let detail = Self.mapDetail(json, pluginId: config.api,
-                                          lineName: rt.manifestName) else {
+                                          lineName: rt.manifestName,
+                                          policy: rt.mediaPolicy) else {
             throw EngineError.emptyResult("插件详情为空")
         }
         return detail
@@ -1351,7 +1632,7 @@ final class HGPluginEngine: SourceEngine {
         let json = try await Self.offMain {
             try rt.call(method: "playback", input: ["id": id, "ep": ep])
         }
-        guard let result = Self.mapPlayback(json) else {
+        guard let result = Self.mapPlayback(json, policy: rt.mediaPolicy) else {
             throw EngineError.emptyResult("插件未返回可用播放地址")
         }
         return result
@@ -1363,15 +1644,20 @@ final class HGPluginEngine: SourceEngine {
 
     // MARK: 纯映射（单测覆盖）
 
-    /// 封面 URL 打解密标记 fragment，海报管线据此查 manifest 解密声明。
-    static func markedCover(_ cover: String, pluginId: String) -> String? {
-        let text = cover.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return nil }
-        let normalized = text.hasPrefix("//") ? "https:" + text : text
-        return normalized + "#hgdecrypt=" + pluginId
+    /// 封面 URL 先过媒体域名策略再打解密标记 fragment，海报管线据此
+    /// 查 manifest 解密声明。不在白名单/指向私网的封面降级 nil 占位，
+    /// 列表渲染零点击不外发。
+    static func markedCover(_ cover: String, pluginId: String,
+                            policy: HGPluginMediaPolicy) -> String? {
+        guard let validated = policy.validatedURLString(cover) else { return nil }
+        var comps = URLComponents(string: validated)
+        comps?.fragment = nil
+        guard let base = comps?.url?.absoluteString else { return nil }
+        return base + "#hgdecrypt=" + pluginId
     }
 
-    static func mapItems(_ json: String, pluginId: String) -> [MediaItem] {
+    static func mapItems(_ json: String, pluginId: String,
+                         policy: HGPluginMediaPolicy) -> [MediaItem] {
         guard let obj = try? JSONSerialization.jsonObject(
                 with: Data(json.utf8)) as? [String: Any],
               let items = obj["items"] as? [[String: Any]] else { return [] }
@@ -1388,7 +1674,8 @@ final class HGPluginEngine: SourceEngine {
             return MediaItem(
                 id: String(id),
                 title: card["title"] as? String ?? "作品 \(id)",
-                posterURL: markedCover(card["cover"] as? String ?? "", pluginId: pluginId),
+                posterURL: markedCover(card["cover"] as? String ?? "",
+                                       pluginId: pluginId, policy: policy),
                 remarks: remarks,
                 typeName: ((card["tags"] as? [String]) ?? []).joined(separator: " / "),
                 description: card["description"] as? String,
@@ -1396,7 +1683,8 @@ final class HGPluginEngine: SourceEngine {
         }
     }
 
-    static func mapDetail(_ json: String, pluginId: String, lineName: String) -> MediaDetail? {
+    static func mapDetail(_ json: String, pluginId: String, lineName: String,
+                          policy: HGPluginMediaPolicy) -> MediaDetail? {
         guard let obj = try? JSONSerialization.jsonObject(
                 with: Data(json.utf8)) as? [String: Any],
               let id = (obj["id"] as? NSNumber)?.intValue, id > 0 else { return nil }
@@ -1410,7 +1698,8 @@ final class HGPluginEngine: SourceEngine {
         let item = MediaItem(
             id: String(id),
             title: obj["title"] as? String ?? "作品 \(id)",
-            posterURL: markedCover(obj["cover"] as? String ?? "", pluginId: pluginId),
+            posterURL: markedCover(obj["cover"] as? String ?? "",
+                                   pluginId: pluginId, policy: policy),
             remarks: (obj["is_finished"] as? Bool) == true ? "已完结" : nil,
             typeName: ((obj["tags"] as? [String]) ?? []).joined(separator: " / "),
             description: obj["description"] as? String,
@@ -1428,16 +1717,23 @@ final class HGPluginEngine: SourceEngine {
                            authorName: (authorName?.isEmpty == false) ? authorName : nil)
     }
 
-    static func mapPlayback(_ json: String) -> PlayResult? {
+    /// 播放地址按优先级逐个过媒体域名策略：首选不在白名单/指向私网时
+    /// 换下一候选，全部不合规返回 nil（上层报错），不把任意地址交给播放器。
+    static func mapPlayback(_ json: String,
+                            policy: HGPluginMediaPolicy) -> PlayResult? {
         guard let obj = try? JSONSerialization.jsonObject(
                 with: Data(json.utf8)) as? [String: Any] else { return nil }
         let streams = obj["streams"] as? [String: Any] ?? [:]
-        let main = (obj["video_url"] as? String)
-            ?? (streams["main"] as? String)
-            ?? (obj["video_url_hevc"] as? String)
-            ?? (streams["hevc"] as? String)
-            ?? (streams["preview"] as? String)
-        guard let main, main.hasPrefix("http") else { return nil }
+        let candidates = [
+            obj["video_url"] as? String,
+            streams["main"] as? String,
+            obj["video_url_hevc"] as? String,
+            streams["hevc"] as? String,
+            streams["preview"] as? String,
+        ]
+        guard let main = candidates.compactMap({ $0 })
+            .lazy.compactMap({ policy.validatedURLString($0) }).first
+        else { return nil }
         let headers = (obj["headers"] as? [String: String]) ?? [:]
         let format = main.contains(".m3u8") ? "m3u8" : (main.contains(".mp4") ? "mp4" : nil)
         return PlayResult(url: main, headers: headers, format: format)

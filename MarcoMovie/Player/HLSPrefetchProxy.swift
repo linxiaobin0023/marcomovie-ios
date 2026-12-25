@@ -407,6 +407,10 @@ final class HLSSegmentCache {
     var currentBytes: Int { lock.withLock { totalBytes } }
     var count: Int { lock.withLock { entries.count } }
 
+    func count(sessionId: String) -> Int {
+        lock.withLock { entries.keys.filter { $0.sessionId == sessionId }.count }
+    }
+
     func get(sessionId: String, index: Int) -> CachedSegment? {
         let key = CacheKey(sessionId: sessionId, segmentIndex: index)
         return lock.withLock {
@@ -485,6 +489,16 @@ final class HLSSegmentCache {
 final class HLSPrefetchProxy {
     static let shared = HLSPrefetchProxy()
 
+    /// 验收专用：-MMShortPrefetchBench 时允许回环 mock 上游进
+    /// 预拉代理（正常启动无此参数，loopback 仍被 isEligibleHLS
+    /// 拒绝，产品行为零变化）。
+    static var acceptanceLoopbackEnabled: Bool {
+        ProcessInfo.processInfo.arguments.contains("-MMShortPrefetchBench")
+    }
+
+    /// 最近一次预拉接管记录（验收/诊断探针，只含 sid 与计数）。
+    private(set) var lastAdoption: (sessionId: String, bytes: Int, started: Int)?
+
     /// 后台预拉超前分片数（1 当前 + 3 后台预拉 = 最多 4 并发连接）。
     static let defaultPrefetchAhead = 3
     private static let maxActiveSessions = 6
@@ -516,7 +530,7 @@ final class HLSPrefetchProxy {
         let entryURL: URL
         let headers: [String: String]
         let startAt: Double
-        let prefetchAhead: Int
+        var prefetchAhead: Int
         let createdAt = Date()
 
         let lock = NSLock()
@@ -537,6 +551,11 @@ final class HLSPrefetchProxy {
         var inFlightJoins = 0
         var cacheMisses = 0
         var prefetchStarted = 0
+        /// 短剧分片预拉（2026-12-24）：未被播放接管前的字节上限与已拉字节；
+        /// 接管后 cap 清空恢复正常并发预拉。只内存、短 TTL，见 prewarm。
+        var prewarmByteCap: Int?
+        var prewarmBytes = 0
+        var prewarmExpiresAt: Date?
 
         init(id: String, entryURL: URL, headers: [String: String], startAt: Double, prefetchAhead: Int) {
             self.id = id
@@ -559,6 +578,12 @@ final class HLSPrefetchProxy {
     private var listener: NWListener?
     private var boundPort: UInt16 = 0
     private var sessions: [String: Session] = [:]
+    /// 短剧预拉会话登记：entryURL 原文（仅内存 key，不落盘不进日志）→ sid。
+    /// 播放 prepare 命中即接管同一会话，已拉清单/首段分片直接复用；
+    /// 未接管的过期（TTL）或被新预拉挤掉时 teardown 释放。
+    private var prewarmByEntryKey: [String: String] = [:]
+    private static let maxPrewarmSessions = 2
+    static let prewarmTTLSeconds: TimeInterval = 120
 
     let cache = HLSSegmentCache()
     let circuitBreaker = HLSHostCircuitBreaker()
@@ -627,12 +652,16 @@ final class HLSPrefetchProxy {
         allowLoopbackUpstreamForTests: Bool = false
     ) -> (urlString: String, sessionId: String?) {
         guard enabled,
-              (allowLoopbackUpstreamForTests || Self.isEligibleHLS(result: result)),
+              (allowLoopbackUpstreamForTests || Self.acceptanceLoopbackEnabled
+               || Self.isEligibleHLS(result: result)),
               let entryURL = URL(string: result.url),
               let port = ensureStarted() else {
             return (result.url, nil)
         }
 
+        if let adopted = adoptPrewarmSession(for: result, entryURL: entryURL, port: port) {
+            return adopted
+        }
         let sid = UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16).lowercased()
         let session = Session(
             id: sid,
@@ -669,11 +698,168 @@ final class HLSPrefetchProxy {
     func cancelSession(_ sessionId: String?) {
         guard let sessionId, !sessionId.isEmpty else { return }
         let removed: Session? = stateLock.withLock {
-            sessions.removeValue(forKey: sessionId)
+            prewarmByEntryKey = prewarmByEntryKey.filter { $0.value != sessionId }
+            return sessions.removeValue(forKey: sessionId)
         }
         if let removed {
             teardownSession(removed)
         }
+    }
+
+    // MARK: - 短剧首段分片预拉（2026-12-24）
+
+    /// 预建会话并拉清单+首段分片进内存缓存，等播放时 prepare 接管复用。
+    /// 三引擎播放都经 PlaybackProxy.prepare 走本代理，故接管后 AV/mpv/FS
+    /// 都能吃到预拉缓存。maxSegments 含首片；byteCap 为软上限（单片大小
+    /// 拉完才知，超限后取消其余在途预拉）。返回是否已启动预拉。
+    @discardableResult
+    func prewarm(result: PlayResult, maxSegments: Int, byteCap: Int,
+                 enabled: Bool = AppStore.shared.settings.hlsPrefetchEnabled,
+                 allowLoopbackUpstreamForTests: Bool = false) -> Bool {
+        guard enabled, maxSegments > 0, byteCap > 0,
+              (allowLoopbackUpstreamForTests || Self.acceptanceLoopbackEnabled
+               || Self.isEligibleHLS(result: result)),
+              let entryURL = URL(string: result.url),
+              let port = ensureStarted() else { return false }
+        let key = result.url
+        if let sid = stateLock.withLock({ prewarmByEntryKey[key] }),
+           lookupSession(sid) != nil {
+            return true
+        }
+        let prepared = preparePlaybackURL(
+            for: result, startAt: 0, enabled: enabled,
+            prefetchAhead: maxSegments - 1,
+            allowLoopbackUpstreamForTests: allowLoopbackUpstreamForTests)
+        guard let sid = prepared.sessionId, let session = lookupSession(sid) else {
+            return false
+        }
+        let evicted: [Session] = stateLock.withLock {
+            var dropped: [Session] = []
+            while prewarmByEntryKey.count >= Self.maxPrewarmSessions,
+                  let oldest = prewarmByEntryKey
+                    .compactMap({ k, v in sessions[v].map { (k, $0) } })
+                    .min(by: { $0.1.createdAt < $1.1.createdAt }) {
+                prewarmByEntryKey.removeValue(forKey: oldest.0)
+                if let old = sessions.removeValue(forKey: oldest.1.id) {
+                    dropped.append(old)
+                }
+            }
+            prewarmByEntryKey[key] = sid
+            return dropped
+        }
+        for old in evicted { teardownSession(old) }
+        session.lock.withLock {
+            session.prewarmByteCap = byteCap
+            session.prewarmExpiresAt = Date().addingTimeInterval(Self.prewarmTTLSeconds)
+        }
+        AppLogger.shared.log(
+            "PLAYER",
+            "短剧分片预拉启动 sid=\(sid) host=\(entryURL.host ?? "-") maxSeg=\(maxSegments) capKB=\(byteCap / 1024)")
+        // 回环请求入口清单触发解析+首窗预拉；主清单再请求首个子清单。
+        let indexURL = "http://127.0.0.1:\(port)/hls/\(sid)/index.m3u8"
+        Task.detached(priority: .utility) { [weak self] in
+            guard let self, let url = URL(string: indexURL) else { return }
+            var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData,
+                                 timeoutInterval: 15)
+            if let (data, _) = try? await URLSession.shared.data(for: req),
+               let text = String(data: data, encoding: .utf8),
+               let range = text.range(of: "/hls/\(sid)/pl/") {
+                let tail = text[range.lowerBound...]
+                if let end = tail.firstIndex(where: { $0 == "\n" || $0 == "\"" }),
+                   let subURL = URL(string: "http://127.0.0.1:\(port)" + String(tail[..<end])) {
+                    req.url = subURL
+                    _ = try? await URLSession.shared.data(for: req)
+                }
+            }
+            try? await Task.sleep(nanoseconds: UInt64(Self.prewarmTTLSeconds * 1_000_000_000))
+            self.expirePrewarm(key: key, sid: sid)
+        }
+        return true
+    }
+
+    /// 播放接管预拉会话：同入口 URL+同请求头+未过期才复用，
+    /// 否则旧会话作废走新建。日志只记 host/字节/片数，不记直链。
+    private func adoptPrewarmSession(for result: PlayResult, entryURL: URL,
+                                     port: Int) -> (urlString: String, sessionId: String?)? {
+        let key = result.url
+        guard let sid = stateLock.withLock({ prewarmByEntryKey[key] }),
+              let session = lookupSession(sid) else { return nil }
+        let reusable: Bool = session.lock.withLock {
+            !session.cancelled && session.headers == result.headers
+                && (session.prewarmExpiresAt.map { $0 > Date() } ?? false)
+        }
+        stateLock.withLock { _ = prewarmByEntryKey.removeValue(forKey: key) }
+        guard reusable else {
+            cancelSession(sid)
+            return nil
+        }
+        let (bytes, started): (Int, Int) = session.lock.withLock {
+            let snapshot = (session.prewarmBytes, session.prefetchStarted)
+            session.prewarmByteCap = nil
+            session.prewarmExpiresAt = nil
+            session.prefetchAhead = Self.defaultPrefetchAhead
+            return snapshot
+        }
+        lastAdoption = (sessionId: sid, bytes: bytes, started: started)
+        AppLogger.shared.log(
+            "PLAYER",
+            "短剧分片预拉接管 sid=\(sid) host=\(entryURL.host ?? "-") prewarmBytes=\(bytes) prewarmSegs=\(started)")
+        return ("http://127.0.0.1:\(port)/hls/\(sid)/index.m3u8", sid)
+    }
+
+    private func expirePrewarm(key: String, sid: String) {
+        let stillRegistered: Bool = stateLock.withLock {
+            guard prewarmByEntryKey[key] == sid else { return false }
+            prewarmByEntryKey.removeValue(forKey: key)
+            return true
+        }
+        if stillRegistered {
+            AppLogger.shared.log("PLAYER", "短剧分片预拉过期释放 sid=\(sid)")
+            cancelSession(sid)
+        }
+    }
+
+    /// 取消全部预拉会话的在途分片拉取（当前集卡顿/切条/hide）；
+    /// 已拉进缓存的保留等接管或 TTL 过期，不抢当前集带宽。
+    func cancelPrewarmInFlight() {
+        let sids = stateLock.withLock { Array(prewarmByEntryKey.values) }
+        for sid in sids {
+            if let session = lookupSession(sid) {
+                cancelBackgroundPrefetches(session: session)
+            }
+        }
+    }
+
+    /// 预拉统计（单测/探针）：登记中的预拉会话数与已拉字节合计。
+    func prewarmStats() -> (sessions: Int, bytes: Int) {
+        let sids = stateLock.withLock { Array(prewarmByEntryKey.values) }
+        var bytes = 0
+        for sid in sids {
+            if let session = lookupSession(sid) {
+                bytes += session.lock.withLock { session.prewarmBytes }
+            }
+        }
+        return (sids.count, bytes)
+    }
+
+    /// 指定入口的预拉快照（验收等完成信号用）：已拉字节、
+    /// 已启动片数、已入缓存片数；无登记返回 nil。
+    func prewarmSnapshot(for result: PlayResult)
+        -> (bytes: Int, started: Int, cachedSegments: Int)? {
+        guard let sid = stateLock.withLock({ prewarmByEntryKey[result.url] }),
+              let session = lookupSession(sid) else { return nil }
+        let (bytes, started) = session.lock.withLock {
+            (session.prewarmBytes, session.prefetchStarted)
+        }
+        return (bytes, started, cache.count(sessionId: sid))
+    }
+
+    /// 丢弃指定入口的预拉会话（验收对照组清场；正常路径不用）。
+    func discardPrewarm(for result: PlayResult) {
+        if let sid = stateLock.withLock({ prewarmByEntryKey.removeValue(forKey: result.url) }) {
+            cancelSession(sid)
+        }
+        lastAdoption = nil
     }
 
     /// 读取会话统计（供单测与诊断使用）。
@@ -1120,7 +1306,7 @@ final class HLSPrefetchProxy {
     private func schedulePrefetchWindow(session: Session, from currentIndex: Int, includeCurrent: Bool) {
         let (isVOD, ahead, firstHost, staleTasks, targets): (Bool, Int, String, [URLSessionDataTask], [Int]) =
             session.lock.withLock {
-                guard !session.cancelled, session.isVOD, session.prefetchAhead > 0,
+                guard !session.cancelled, session.isVOD, session.prefetchAhead > 0 || includeCurrent,
                       let anchor = session.segments[currentIndex] else {
                     return (false, 0, "", [], [])
                 }
@@ -1152,7 +1338,7 @@ final class HLSPrefetchProxy {
             }
 
         for t in staleTasks { t.cancel() }
-        guard isVOD, ahead > 0, !targets.isEmpty else { return }
+        guard isVOD, !targets.isEmpty else { return }
         if circuitBreaker.isDegraded(host: firstHost) {
             return
         }
@@ -1176,6 +1362,11 @@ final class HLSPrefetchProxy {
         let action: (entry: HLSPlaylistRewriter.SegmentEntry?, inflight: InFlightFetch?, shouldStart: Bool) =
             session.lock.withLock {
                 guard !session.cancelled else { return (nil, nil, false) }
+                // 预拉字节软上限：已超限不再启动新的后台预拉（urgent 播放请求不受限）。
+                if !isUrgent, let cap = session.prewarmByteCap,
+                   session.prewarmBytes >= cap {
+                    return (nil, nil, false)
+                }
                 guard let entry = session.segments[index] else { return (nil, nil, false) }
                 if let existing = session.inFlightSegments[index] {
                     if let completion { existing.waiters.append(completion) }
@@ -1251,6 +1442,17 @@ final class HLSPrefetchProxy {
             let stillActive = session.lock.withLock { !session.cancelled }
             if stillActive {
                 self.cache.put(sessionId: session.id, index: index, playlistId: entry.playlistId, segment: seg)
+            }
+            let overCap: Bool = session.lock.withLock {
+                guard session.prewarmByteCap != nil else { return false }
+                session.prewarmBytes += finalData.count
+                return session.prewarmBytes >= (session.prewarmByteCap ?? Int.max)
+            }
+            if overCap {
+                AppLogger.shared.log(
+                    "PLAYER",
+                    "短剧分片预拉达字节上限 sid=\(session.id) bytes=\(session.lock.withLock { session.prewarmBytes })")
+                self.cancelBackgroundPrefetches(session: session)
             }
             for w in waiters { w(.success(seg)) }
         }

@@ -324,6 +324,14 @@ struct FavoriteRecord: Identifiable, Codable {
     }
 }
 
+/// 观看历史的播放模式（写入时打标）：主页是剧集模式，
+/// 历史展示按模式过滤，不靠源类型/条目信号猜。旧记录无此
+/// 字段解码为 nil（存量启发式识别见 ShortDramaIsolationPolicy）。
+enum HistoryPlaybackMode: String, Codable {
+    case series     // 影视详情播放
+    case shortDrama // 短剧 Tab / 短剧形态播放
+}
+
 /// 观看历史记录（含进度）。
 struct HistoryRecord: Identifiable, Codable {
     var id: UUID
@@ -341,6 +349,10 @@ struct HistoryRecord: Identifiable, Codable {
     var positionSeconds: Double
     var durationSeconds: Double
     var updatedAt: Date
+    /// 播放模式打标（2026-12-23 主页历史漏短剧根因修复）：
+    /// 短剧 Tab 播放写 .shortDrama、影视详情写 .series；
+    /// 旧数据无此字段为 nil，向后兼容解码。
+    var playbackMode: HistoryPlaybackMode?
 
     init(id: UUID = UUID(),
          sourceId: UUID,
@@ -351,7 +363,8 @@ struct HistoryRecord: Identifiable, Codable {
          lineName: String? = nil,
          positionSeconds: Double = 0,
          durationSeconds: Double = 0,
-         updatedAt: Date = Date()) {
+         updatedAt: Date = Date(),
+         playbackMode: HistoryPlaybackMode? = nil) {
         self.id = id
         self.sourceId = sourceId
         self.sourceName = sourceName
@@ -364,6 +377,7 @@ struct HistoryRecord: Identifiable, Codable {
         self.positionSeconds = positionSeconds
         self.durationSeconds = durationSeconds
         self.updatedAt = updatedAt
+        self.playbackMode = playbackMode
     }
 
     /// 可直接解析的已存集（字段齐全才有）。

@@ -510,7 +510,7 @@ enum SubscriptionImporter {
         let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URL(string: trimmed),
               url.scheme == "http" || url.scheme == "https" else {
-            throw EngineError.invalidConfig("订阅地址不是合法的 http(s) URL：\(urlString)")
+            throw EngineError.invalidConfig("订阅地址不是合法的 http(s) URL（\(SensitiveDataRedactor.displayHost(for: urlString))）")
         }
         var text: String
         do {

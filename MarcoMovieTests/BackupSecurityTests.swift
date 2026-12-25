@@ -125,7 +125,9 @@ final class BackupSecurityTests: XCTestCase {
                        "k-123", "p-123", "sk-abcdefgh1234"] {
             XCTAssertFalse(redacted.contains(secret), "日志脱敏不应包含 \(secret)")
         }
-        XCTAssertTrue(redacted.contains("ac=list"))
+        // A13 后日志完整 URL host 化：路径与普通参数也不入日志。
+        XCTAssertTrue(redacted.contains("https://example.com/…"))
+        XCTAssertFalse(redacted.contains("ac=list"))
     }
 
     func testSubscriptionNoticeForLivesAndSkipped() throws {

@@ -19,6 +19,8 @@ enum SensitiveDataRedactor {
         "bduss", "stoken", "ndus", "appsecret", "clientsecret",
         "refreshtoken", "accesstoken", "idtoken", "bearertoken",
         "otpsecret", "totp", "private", "certkey", "signkey",
+        // 生态短凭据名：ticket= / __puus= 等带前后缀变体一并命中。
+        "ticket", "puus",
     ]
     /// 归一化后与这些完全相等的键视为凭据（避免误伤 key/siteKey 等普通键）。
     private static let sensitiveExactKeys: Set<String> = [
@@ -27,6 +29,8 @@ enum SensitiveDataRedactor {
         // 只精确匹配，siteKey/monkey 等普通键不误伤。
         "key", "sid", "cid", "uid", "pin", "otp", "code",
         "xapikey", "xauthtoken", "xaccesstoken",
+        // 短参数名：订阅私有 ?k=、网盘 SEID 等，此前脱敏漏口（A13）。
+        "k", "seid",
     ]
 
     static func isSensitiveKey(_ key: String) -> Bool {
@@ -41,6 +45,22 @@ enum SensitiveDataRedactor {
     }
 
     // MARK: - URL / ext 脱敏
+
+    /// 展示用地址：只显 host（非默认端口保留端口便于区分局域网服务），
+    /// 路径/query/fragment/userinfo 一律不展示，与插件更新地址同标准。
+    /// 非远程地址（本地路径/类名/空）返回占位文案，不回显原文。
+    static func displayHost(for raw: String?) -> String {
+        guard let raw else { return "（无远程地址）" }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let components = URLComponents(string: trimmed),
+              let host = components.host, !host.isEmpty else {
+            return "（无远程地址）"
+        }
+        if let port = components.port {
+            return "\(host):\(port)"
+        }
+        return host
+    }
 
     /// 去掉 URL 的 userinfo 与敏感查询参数（token/sign/…），其余原样保留。
     /// 非 URL 字符串退回 key=value 形态的正则脱敏。
@@ -206,7 +226,7 @@ enum SensitiveDataRedactor {
     // MARK: - 文本脱敏（日志 / key=value）
 
     private static let textPatterns: [(NSRegularExpression, String)] = {
-        let keyAlternation = "authorization|cookie|set-cookie|x-api-key|x-auth-token|token|access[_-]?token|refresh[_-]?token|id[_-]?token|secret|app[_-]?secret|client[_-]?secret|password|passwd|passphrase|api[_-]?key|access[_-]?key|private[_-]?key|credential|session[_-]?id|signature|bduss|stoken|jwt|csrf|xsrf|sign|auth|key|sid"
+        let keyAlternation = "authorization|cookie|set-cookie|x-api-key|x-auth-token|token|access[_-]?token|refresh[_-]?token|id[_-]?token|secret|app[_-]?secret|client[_-]?secret|password|passwd|passphrase|api[_-]?key|access[_-]?key|private[_-]?key|auth[_-]?key|credential|session[_-]?id|signature|bduss|stoken|jwt|csrf|xsrf|sign|auth|key|sid|ticket|__puus|puus|seid|cid|uid|pwd|code|pin|otp|k"
         let specs: [(String, String)] = [
             // URL userinfo: https://user:pass@host
             (#"([a-zA-Z][a-zA-Z0-9+.-]*://)[^/@\s:]+:[^/@\s]+@"#, "$1***@"),
@@ -226,10 +246,55 @@ enum SensitiveDataRedactor {
         }
     }()
 
-    /// 日志文本脱敏：凭据键值、Authorization/Cookie、URL userinfo 与
-    /// 敏感查询参数一律替换为 ***，其余内容保留供排障。
+    private static let urlInTextRegex = try? NSRegularExpression(
+        pattern: #"(?i)\bhttps?://[^\s"'<>\]\)\}，。；：]+"#)
+
+    /// 文本中的完整 http(s) URL 一律 host 化：scheme://host[:port]/…
+    /// 路径与参数不入日志/展示（路径本身可含裸 token，参数可含私有 k=）。
+    static func hostifyURLs(in text: String) -> String {
+        guard let regex = urlInTextRegex else { return text }
+        let ns = text as NSString
+        var result = ""
+        var cursor = 0
+        for match in regex.matches(in: text,
+                                   range: NSRange(location: 0, length: ns.length)) {
+            result += ns.substring(with: NSRange(location: cursor,
+                                                 length: match.range.location - cursor))
+            let raw = ns.substring(with: match.range)
+            // 句末标点不属于 URL，保留在替换结果之后。
+            var core = raw
+            var suffix = ""
+            while let last = core.last, ".,;:!?".contains(last) {
+                suffix = String(last) + suffix
+                core.removeLast()
+            }
+            if let components = URLComponents(string: core),
+               let host = components.host, !host.isEmpty {
+                let scheme = components.scheme ?? "https"
+                let port = components.port.map { ":\($0)" } ?? ""
+                result += "\(scheme)://\(host)\(port)/…\(suffix)"
+            } else {
+                result += "https://…\(suffix)"
+            }
+            cursor = match.range.location + match.range.length
+        }
+        result += ns.substring(from: cursor)
+        return result
+    }
+
+    /// 日志文本脱敏：完整 URL host 化，凭据键值（含 k/ticket/__puus
+    /// 等短参数名）、Authorization/Cookie 替换为 ***，其余保留供排障。
     static func redactLogText(_ text: String) -> String {
-        var result = text
+        // 快路径：无 URL/键值/凭据形态的普通行零正则开销（日志热路径）。
+        let lower = text.lowercased()
+        guard lower.contains("http") || lower.contains("=")
+                || lower.contains(":")
+                || lower.contains("authorization") || lower.contains("cookie")
+                || lower.contains("bearer") || lower.contains("basic ")
+                || lower.contains("sk-") || lower.contains("enc:v1") else {
+            return text
+        }
+        var result = hostifyURLs(in: text)
         for (regex, template) in textPatterns {
             result = regex.stringByReplacingMatches(
                 in: result,

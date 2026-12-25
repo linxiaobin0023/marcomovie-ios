@@ -109,6 +109,11 @@ struct DanmakuSearchView: View {
     }
 
     private func search() {
+        // 空/纯空白回车提交给明确反馈（T3 同口径），不发空请求。
+        guard !AggregateSearchProgress.isEmptyKeyword(keyword) else {
+            errorText = "请输入片名再搜索"
+            return
+        }
         isSearching = true
         errorText = nil
         Task {
@@ -250,6 +255,11 @@ struct SubtitleSearchView: View {
     }
 
     private func search() {
+        // 空/纯空白回车提交给明确反馈（T3 同口径），不发空请求。
+        guard !AggregateSearchProgress.isEmptyKeyword(keyword) else {
+            errorText = "请输入片名再搜索"
+            return
+        }
         isSearching = true
         errorText = nil
         Task {

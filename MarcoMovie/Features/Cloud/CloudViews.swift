@@ -2,15 +2,58 @@ import CoreImage.CIFilterBuiltins
 import Photos
 import SwiftUI
 
+/// 网盘页自绘返回钮（T4）：此前走系统导航栏返回钮，App 无
+/// zh-Hans 本地化，VoiceOver 标签是英文「Back」。自绘 chevron
+/// + 中文「返回」；隐藏系统钮会连带禁用左边缘右滑返回，故复用
+/// 详情页同款 mmNavigationChrome 桥接恢复手势，状态栏字色随
+/// 当前模式（深色白字/浅色黑字，与 mmNavigationBar 口径一致）。
+/// 首页在 sheet 中作根页时此钮即关闭 sheet，标签仍为「返回」。
+/// 根治仍是给 App 加 zh-Hans 本地化（全 App 系统文案），不在本文件范围。
+private struct CloudBackButtonModifier: ViewModifier {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
+
+    func body(content: Content) -> some View {
+        content
+            .navigationBarBackButtonHidden(true)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button { dismiss() } label: {
+                        Image(systemName: "chevron.left")
+                            .font(.system(.headline, weight: .semibold))
+                            .foregroundColor(MMDesign.textPrimary)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("返回")
+                    .accessibilityHint("返回上一页")
+                }
+            }
+            .mmNavigationChrome(lightStatusBar: colorScheme == .dark,
+                                enableInteractivePop: true)
+    }
+}
+
+private extension View {
+    func mmCloudBackButton() -> some View {
+        modifier(CloudBackButtonModifier())
+    }
+}
+
 // MARK: - 网盘与媒体库首页（D4：黑白灰 + 玻璃，20pt 边距）
 
 struct CloudHomeView: View {
     @EnvironmentObject private var store: AppStore
     @State private var showAdd = false
+    /// 配置中心面板行点按直达该网盘添加页（预选类型）。
+    @State private var addKind: CloudProviderKind?
+    @State private var syncNotice: String?
+    @State private var syncing = false
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
+                configCenterCard
                 if store.cloudAccounts.isEmpty {
                     emptyState
                 } else {
@@ -65,6 +108,7 @@ struct CloudHomeView: View {
         }
         .navigationTitle("网盘与媒体库")
         .mmNavigationBar()
+        .mmCloudBackButton()
         .mmHideTabBar()
         .mmPageBackground()
         .dynamicTypeSize(...DynamicTypeSize.accessibility3)
@@ -72,6 +116,89 @@ struct CloudHomeView: View {
             CloudAddAccountView()
                 .environmentObject(store)
         }
+        .sheet(item: $addKind) { kind in
+            CloudAddAccountView(initialKind: kind)
+                .environmentObject(store)
+        }
+    }
+
+    /// 订阅配置中心原生面板（对齐安卓）：识别「配置｜中心/我的｜网盘」
+    /// 类 CSP 源，五家网盘状态以现有扫码/手动账号为准，同步走凭据桥，
+    /// 不另存明文；留空不覆盖（无账号的家同步时置空桥接文件）。
+    private var configCenterCard: some View {
+        let detected = ConfigCenterPolicy.detected(in: store.sources)
+        let status = ConfigCenterPolicy.providerStatus(accounts: store.cloudAccounts)
+        return VStack(alignment: .leading, spacing: 12) {
+            Text("订阅配置中心")
+                .font(.system(.title3, weight: .bold))
+                .foregroundColor(MMDesign.textPrimary)
+                .accessibilityAddTraits(.isHeader)
+            Text(detected.isEmpty
+                 ? "当前订阅未检测到配置中心站点。导入带「配置中心 / 我的网盘」的订阅后，这里会显示并可同步。"
+                 : "已识别 \(detected.count) 个配置中心源：\(detected.map(\.name).joined(separator: "、"))。点下方网盘行添加账号，保存后自动同步给这些源。")
+                .font(.system(.subheadline))
+                .foregroundColor(MMDesign.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+            ForEach(status, id: \.kind) { item in
+                // 面板行可点：直达该网盘账号添加/扫码页
+                // （预选类型），不再是无反应状态行。
+                Button {
+                    addKind = item.kind
+                } label: {
+                    HStack {
+                        Text(item.kind.displayName)
+                            .font(.system(.callout))
+                            .foregroundColor(MMDesign.textPrimary)
+                        Spacer()
+                        Text(item.configured ? "已配置" : "未配置")
+                            .font(.system(.caption, weight: .semibold))
+                            .foregroundColor(item.configured
+                                             ? MMDesign.textPrimary
+                                             : MMDesign.textSecondary)
+                        Image(systemName: "chevron.right")
+                            .font(.system(.caption2, weight: .semibold))
+                            .foregroundColor(MMDesign.textSecondary)
+                    }
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(MMPressStyle())
+                .accessibilityLabel("\(item.kind.displayName)，\(item.configured ? "已配置" : "未配置")")
+                .accessibilityHint(item.configured
+                                   ? "打开添加账号页，可再添加或重新扫码"
+                                   : "打开添加账号页扫码配置")
+            }
+            Button {
+                syncing = true
+                Task {
+                    let configured = await store.syncConfigCenter()
+                    syncing = false
+                    syncNotice = configured.isEmpty
+                        ? "已同步：暂无已配置网盘，请先在下方添加账号。"
+                        : "已同步到配置中心：\(configured.joined(separator: "、"))。"
+                }
+            } label: {
+                Text(syncing ? "同步中…" : "保存并同步配置中心")
+                    .font(.system(.subheadline, weight: .semibold))
+                    .foregroundColor(MMDesign.onInk)
+                    .frame(maxWidth: .infinity)
+                    .frame(minHeight: 48)
+                    .background(MMDesign.ink)
+                    .clipShape(Capsule())
+            }
+            .buttonStyle(MMPressStyle())
+            .disabled(syncing)
+            .accessibilityLabel("保存并同步配置中心")
+            if let syncNotice {
+                Text(syncNotice)
+                    .font(.system(.caption))
+                    .foregroundColor(MMDesign.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(20)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .mmCard()
     }
 
     private var emptyState: some View {
@@ -1053,6 +1180,7 @@ struct CloudBrowseView: View {
         .dynamicTypeSize(...DynamicTypeSize.accessibility3)
         .navigationTitle(title)
         .mmNavigationBar()
+        .mmCloudBackButton()
         .mmHideTabBar()
         .mmPageBackground()
         .task { await load(forceRefresh: false) }

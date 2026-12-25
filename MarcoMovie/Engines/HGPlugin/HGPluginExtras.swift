@@ -572,13 +572,13 @@ final class HGPluginService {
         let json = try await Self.offMain {
             try rt.call(method: method, input: ["page": page, "size": 24])
         }
-        return Self.mapAccountItems(json, pluginId: config.api)
+        return Self.mapAccountItems(json, pluginId: config.api, policy: rt.mediaPolicy)
     }
 
     func topics(config: SourceConfig) async throws -> [HGTopic] {
         let rt = try runtime(config)
         let json = try await Self.offMain { try rt.call(method: "topics", input: [:]) }
-        return Self.mapTopics(json, pluginId: config.api)
+        return Self.mapTopics(json, pluginId: config.api, policy: rt.mediaPolicy)
     }
 
     func topic(config: SourceConfig, slug: String, page: Int)
@@ -589,10 +589,10 @@ final class HGPluginService {
         }
         guard let obj = Self.object(json) else { return (nil, []) }
         let topic = (obj["topic"] as? [String: Any]).flatMap {
-            Self.mapTopicObject($0, pluginId: config.api)
+            Self.mapTopicObject($0, pluginId: config.api, policy: rt.mediaPolicy)
         }
         let videosJSON = HGHostFetch.jsonString(obj["videos"] ?? [:])
-        return (topic, HGPluginEngine.mapItems(videosJSON, pluginId: config.api))
+        return (topic, HGPluginEngine.mapItems(videosJSON, pluginId: config.api, policy: rt.mediaPolicy))
     }
 
     func popularAuthors(config: SourceConfig, page: Int) async throws -> [HGPluginUser] {
@@ -616,7 +616,7 @@ final class HGPluginService {
         let json = try await Self.offMain {
             try rt.call(method: "userVideos", input: ["id": id, "page": page, "size": 24])
         }
-        return HGPluginEngine.mapItems(json, pluginId: config.api)
+        return HGPluginEngine.mapItems(json, pluginId: config.api, policy: rt.mediaPolicy)
     }
 
     func follow(config: SourceConfig, uid: Int, on: Bool) async throws {
@@ -686,20 +686,23 @@ final class HGPluginService {
         return items.compactMap { mapUserObject($0) }
     }
 
-    static func mapTopicObject(_ obj: [String: Any], pluginId: String) -> HGTopic? {
+    static func mapTopicObject(_ obj: [String: Any], pluginId: String,
+                               policy: HGPluginMediaPolicy) -> HGTopic? {
         guard let slug = obj["slug"] as? String, !slug.isEmpty,
               let title = obj["title"] as? String, !title.isEmpty else { return nil }
         return HGTopic(slug: slug, title: title,
                        cover: HGPluginEngine.markedCover(
-                           obj["cover"] as? String ?? "", pluginId: pluginId),
+                           obj["cover"] as? String ?? "", pluginId: pluginId,
+                           policy: policy),
                        intro: obj["intro"] as? String ?? "",
                        videoCount: (obj["video_count"] as? NSNumber)?.intValue ?? 0)
     }
 
-    static func mapTopics(_ json: String, pluginId: String) -> [HGTopic] {
+    static func mapTopics(_ json: String, pluginId: String,
+                          policy: HGPluginMediaPolicy) -> [HGTopic] {
         guard let obj = object(json),
               let items = obj["items"] as? [[String: Any]] else { return [] }
-        return items.compactMap { mapTopicObject($0, pluginId: pluginId) }
+        return items.compactMap { mapTopicObject($0, pluginId: pluginId, policy: policy) }
     }
 
     static func mapComments(_ json: String) -> [HGComment] {
@@ -720,7 +723,8 @@ final class HGPluginService {
     }
 
     /// 云收藏/历史条目（video_id 形态）→ MediaItem。
-    static func mapAccountItems(_ json: String, pluginId: String) -> [MediaItem] {
+    static func mapAccountItems(_ json: String, pluginId: String,
+                                policy: HGPluginMediaPolicy) -> [MediaItem] {
         guard let obj = object(json),
               let items = obj["items"] as? [[String: Any]] else { return [] }
         return items.compactMap { it in
@@ -733,7 +737,7 @@ final class HGPluginService {
                 id: String(videoId),
                 title: it["title"] as? String ?? "作品 \(videoId)",
                 posterURL: HGPluginEngine.markedCover(
-                    it["cover"] as? String ?? "", pluginId: pluginId),
+                    it["cover"] as? String ?? "", pluginId: pluginId, policy: policy),
                 remarks: lastEp > 0 ? "看到第\(lastEp)集"
                     : (episodes > 0 ? "全\(episodes)集" : nil))
         }

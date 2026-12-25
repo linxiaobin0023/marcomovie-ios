@@ -1,6 +1,7 @@
 import AVFoundation
 import Combine
 import Foundation
+import MediaPlayer
 
 /// 播放器抽象层。
 ///
@@ -113,6 +114,33 @@ final class PlaybackTimeline: ObservableObject {
     }
 }
 
+/// 音频生命周期纯逻辑（来电/闹钟等中断、耳机拔出、锁屏控制）：
+/// 中断开始与耳机拔出立即暂停；中断结束永不自动续播——哪怕系统
+/// 给 shouldResume，也等用户点播放或锁屏按播放，避免摘耳机/挂电话
+/// 后突然外放（2026-12-24 批次2 状态诚实）。
+enum AudioLifecyclePolicy {
+    enum Event: Equatable {
+        case interruptionBegan
+        case interruptionEnded(shouldResume: Bool)
+        case routeOldDeviceUnavailable
+        case routeOther
+    }
+    enum Action: Equatable { case pause, none }
+
+    static func action(for event: Event, wantsToPlay: Bool) -> Action {
+        switch event {
+        case .interruptionBegan, .routeOldDeviceUnavailable:
+            return wantsToPlay ? .pause : .none
+        case .interruptionEnded, .routeOther:
+            return .none
+        }
+    }
+
+    /// 锁屏切换键：按当前播放意图翻转，不看 isPlaying
+    /// （缓冲中 isPlaying=false 但意图在播，切换应是暂停）。
+    static func toggleTarget(wantsToPlay: Bool) -> Bool { !wantsToPlay }
+}
+
 /// 跨小窗与全屏共享的播放会话容器：小窗转全屏时只重新挂载渲染层，
 /// 不销毁引擎、不断流、不二次缓冲（实现 < 16ms 无缝衔接）。
 final class PlayerSession: ObservableObject {
@@ -125,8 +153,138 @@ final class PlayerSession: ObservableObject {
     /// 后 activeKind 与格式推导可以不一致，UI 读状态必须以会话为准，
     /// 格式推导只用于尚未加载的新结果选引擎。@Published 使小窗在
     /// 全屏切引擎返回后能跟随刷新，而不是停留在旧引擎的假状态上。
-    @Published var activeURL: String?
+    @Published var activeURL: String? {
+        didSet { if activeURL != nil { Self.remoteTarget = self } }
+    }
     @Published var activeKind: PlayerEngineKind?
+
+    /// 外部（音频中断/耳机拔出/锁屏键）改播放意图时回调上层
+    /// 同步自己的意图镜像（如短剧 wantsPlay/userPaused），
+    /// 防上层以为还在播、回前台擅自续播。
+    var onExternalIntentChanged: ((Bool) -> Void)?
+
+    init() {
+        Self.installLifecycleHandlersIfNeeded()
+        Self.liveSessions[ObjectIdentifier(self)] = WeakSession(self)
+    }
+
+    // MARK: 音频生命周期与锁屏控制（全会话共用一套监听）
+
+    private final class WeakSession {
+        weak var value: PlayerSession?
+        init(_ value: PlayerSession) { self.value = value }
+    }
+    private static var liveSessions: [ObjectIdentifier: WeakSession] = [:]
+    private static weak var remoteTarget: PlayerSession?
+    private static var lifecycleInstalled = false
+
+    private static func installLifecycleHandlersIfNeeded() {
+        guard !lifecycleInstalled else { return }
+        lifecycleInstalled = true
+        let center = NotificationCenter.default
+        center.addObserver(forName: AVAudioSession.interruptionNotification,
+                           object: AVAudioSession.sharedInstance(), queue: .main) { note in
+            let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt ?? 0
+            if raw == AVAudioSession.InterruptionType.began.rawValue {
+                broadcast(.interruptionBegan)
+            } else if raw == AVAudioSession.InterruptionType.ended.rawValue {
+                let opts = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+                let shouldResume = AVAudioSession.InterruptionOptions(rawValue: opts)
+                    .contains(.shouldResume)
+                // 只记录不续播：恢复交给用户/锁屏键。
+                AppLogger.shared.log("PLAYER",
+                    "audio interruption ended shouldResume=\(shouldResume) autoResume=false")
+                broadcast(.interruptionEnded(shouldResume: shouldResume))
+            }
+        }
+        center.addObserver(forName: AVAudioSession.routeChangeNotification,
+                           object: AVAudioSession.sharedInstance(), queue: .main) { note in
+            let raw = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt ?? 0
+            if raw == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue {
+                broadcast(.routeOldDeviceUnavailable)
+            }
+        }
+        let commands = MPRemoteCommandCenter.shared()
+        commands.playCommand.isEnabled = true
+        commands.playCommand.addTarget { _ in
+            guard let target = remoteTarget, target.activeKind != nil else { return .noSuchContent }
+            target.applyExternalIntent(true)
+            return .success
+        }
+        commands.pauseCommand.isEnabled = true
+        commands.pauseCommand.addTarget { _ in
+            guard let target = remoteTarget, target.activeKind != nil else { return .noSuchContent }
+            target.applyExternalIntent(false)
+            return .success
+        }
+        commands.togglePlayPauseCommand.isEnabled = true
+        commands.togglePlayPauseCommand.addTarget { _ in
+            guard let target = remoteTarget, target.activeKind != nil else { return .noSuchContent }
+            target.applyExternalIntent(
+                AudioLifecyclePolicy.toggleTarget(wantsToPlay: target.wantsActive))
+            return .success
+        }
+        commands.changePlaybackPositionCommand.isEnabled = true
+        commands.changePlaybackPositionCommand.addTarget { event in
+            guard let target = remoteTarget, target.activeKind != nil,
+                  let seek = event as? MPChangePlaybackPositionCommandEvent
+            else { return .noSuchContent }
+            target.seekActive(to: seek.positionTime)
+            return .success
+        }
+    }
+
+    private static func broadcast(_ event: AudioLifecyclePolicy.Event) {
+        liveSessions = liveSessions.filter { $0.value.value != nil }
+        for box in liveSessions.values {
+            box.value?.handleAudioEvent(event)
+        }
+    }
+
+    private func handleAudioEvent(_ event: AudioLifecyclePolicy.Event) {
+        guard AudioLifecyclePolicy.action(for: event, wantsToPlay: wantsAny)
+                == .pause else { return }
+        pauseAll()
+        onExternalIntentChanged?(false)
+        AppLogger.shared.log("PLAYER", "audio lifecycle pause event=\(event)")
+    }
+
+    /// 任一引擎有播放意图（含缓冲中意图在播）。
+    var wantsAny: Bool {
+        avEngine.wantsToPlay || mpvEngine.wantsToPlay || fsEngine.wantsToPlay
+    }
+
+    var wantsActive: Bool {
+        switch activeKind {
+        case .avPlayer: return avEngine.wantsToPlay
+        case .mpv: return mpvEngine.wantsToPlay
+        case .fsPlayer: return fsEngine.wantsToPlay
+        case nil: return wantsAny
+        }
+    }
+
+    private func applyExternalIntent(_ play: Bool) {
+        if play {
+            switch activeKind {
+            case .avPlayer: avEngine.play()
+            case .mpv: mpvEngine.play()
+            case .fsPlayer: fsEngine.play()
+            case nil: return
+            }
+        } else {
+            pauseAll()
+        }
+        onExternalIntentChanged?(play)
+    }
+
+    private func seekActive(to seconds: Double) {
+        switch activeKind {
+        case .avPlayer: avEngine.seek(to: seconds)
+        case .mpv: mpvEngine.seek(to: seconds)
+        case .fsPlayer: fsEngine.seek(to: seconds)
+        case nil: break
+        }
+    }
 
     /// 某结果当前实际在播的引擎：会话记录与该结果一致时以会话为准，
     /// 否则（尚未加载/预缓冲的是别集）才按格式推导待加载引擎。

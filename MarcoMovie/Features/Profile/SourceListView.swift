@@ -13,6 +13,9 @@ struct SourceListView: View {
     @State private var refreshingIds: Set<UUID> = []
     @State private var errorMessage: String? = nil
     @State private var noticeMessage: String? = nil
+    @State private var pendingSubscriptionDeletion: SubscriptionRecord? = nil
+    @State private var pendingSourceDeletion: SourceConfig? = nil
+    @State private var showConfigCenter = false
     @ObservedObject private var cspConversion = CspConversionCenter.shared
 
     var body: some View {
@@ -151,6 +154,12 @@ struct SourceListView: View {
                 .presentationDetents([.large])
                 .presentationDragIndicator(.visible)
         }
+        .sheet(isPresented: $showConfigCenter) {
+            NavigationStack { CloudHomeView() }
+                .environmentObject(store)
+                .presentationDetents([.large])
+                .presentationDragIndicator(.visible)
+        }
         .alert("出错了", isPresented: errorBinding) {
             Button("好", role: .cancel) { errorMessage = nil }
         } message: {
@@ -161,11 +170,51 @@ struct SourceListView: View {
         } message: {
             Text(noticeMessage ?? "")
         }
+        .confirmationDialog("删除订阅？",
+                            isPresented: subscriptionDeletionBinding,
+                            titleVisibility: .visible,
+                            presenting: pendingSubscriptionDeletion) { subscription in
+            Button("删除订阅", role: .destructive) {
+                store.deleteSubscription(id: subscription.id)
+                pendingSubscriptionDeletion = nil
+            }
+            Button("取消", role: .cancel) { pendingSubscriptionDeletion = nil }
+        } message: { subscription in
+            Text(SourceDeletionPrompt.subscriptionMessage(
+                name: subscription.name,
+                sourceCount: store.sources(ofSubscription: subscription.id).count,
+                liveCount: store.liveSources.filter { $0.subscriptionId == subscription.id }.count,
+                includesCurrentSource: store.currentSource?.subscriptionId == subscription.id))
+        }
+        .confirmationDialog("删除源？",
+                            isPresented: sourceDeletionBinding,
+                            titleVisibility: .visible,
+                            presenting: pendingSourceDeletion) { source in
+            Button("删除源", role: .destructive) {
+                store.deleteSource(id: source.id)
+                pendingSourceDeletion = nil
+            }
+            Button("取消", role: .cancel) { pendingSourceDeletion = nil }
+        } message: { source in
+            Text(SourceDeletionPrompt.sourceMessage(
+                name: source.name,
+                isCurrentSource: store.currentSource?.id == source.id))
+        }
     }
 
     private var errorBinding: Binding<Bool> {
         Binding(get: { errorMessage != nil },
                 set: { if !$0 { errorMessage = nil } })
+    }
+
+    private var subscriptionDeletionBinding: Binding<Bool> {
+        Binding(get: { pendingSubscriptionDeletion != nil },
+                set: { if !$0 { pendingSubscriptionDeletion = nil } })
+    }
+
+    private var sourceDeletionBinding: Binding<Bool> {
+        Binding(get: { pendingSourceDeletion != nil },
+                set: { if !$0 { pendingSourceDeletion = nil } })
     }
 
     private var noticeBinding: Binding<Bool> {
@@ -193,7 +242,7 @@ struct SourceListView: View {
                     .font(.caption)
                     .foregroundColor(MMDesign.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
-                Text(subscription.url)
+                Text(SensitiveDataRedactor.displayHost(for: subscription.url))
                     .font(.caption)
                     .foregroundColor(MMDesign.textSecondary)
                     .lineLimit(2)
@@ -218,7 +267,7 @@ struct SourceListView: View {
             }
             Menu {
                 Button(role: .destructive) {
-                    store.deleteSubscription(id: subscription.id)
+                    pendingSubscriptionDeletion = subscription
                 } label: { Label("删除订阅", systemImage: "trash") }
             } label: {
                 Image(systemName: "ellipsis")
@@ -238,7 +287,7 @@ struct SourceListView: View {
                 Label("刷新订阅", systemImage: "arrow.clockwise")
             }
             Button(role: .destructive) {
-                store.deleteSubscription(id: subscription.id)
+                pendingSubscriptionDeletion = subscription
             } label: {
                 Label("删除订阅", systemImage: "trash")
             }
@@ -305,6 +354,9 @@ struct SourceListView: View {
                             .fixedSize(horizontal: false, vertical: true)
                         HStack(spacing: Theme.spacingS) {
                             badge(source.kind.displayName)
+                            if ConfigCenterPolicy.isConfigCenter(source) {
+                                badge("网盘配置", accent: true)
+                            }
                             if !source.isEngineReady {
                                 badge("引擎待接入", accent: true)
                             }
@@ -312,7 +364,7 @@ struct SourceListView: View {
                                 badge("已停用", accent: true)
                             }
                         }
-                        Text(source.api)
+                        Text(SensitiveDataRedactor.displayHost(for: source.api))
                             .font(.caption)
                             .foregroundColor(MMDesign.textSecondary)
                             .lineLimit(2)
@@ -334,6 +386,11 @@ struct SourceListView: View {
                         Label("设为当前", systemImage: "checkmark.circle")
                     }
                 }
+                if ConfigCenterPolicy.isConfigCenter(source) {
+                    Button { showConfigCenter = true } label: {
+                        Label("打开网盘配置", systemImage: "cloud")
+                    }
+                }
                 if source.kind == .httpCms {
                     Button { convertingSource = source } label: {
                         Label("转换为插件源", systemImage: "arrow.triangle.2.circlepath")
@@ -343,7 +400,7 @@ struct SourceListView: View {
                     Label("编辑", systemImage: "pencil")
                 }
                 Button(role: .destructive) {
-                    store.deleteSource(id: source.id)
+                    pendingSourceDeletion = source
                 } label: { Label("删除", systemImage: "trash") }
             } label: {
                 Image(systemName: "ellipsis")
@@ -366,6 +423,13 @@ struct SourceListView: View {
                     Label("设为当前", systemImage: "checkmark.circle")
                 }
             }
+            if ConfigCenterPolicy.isConfigCenter(source) {
+                Button {
+                    showConfigCenter = true
+                } label: {
+                    Label("打开网盘配置", systemImage: "cloud")
+                }
+            }
             if source.kind == .httpCms {
                 Button {
                     convertingSource = source
@@ -379,7 +443,7 @@ struct SourceListView: View {
                 Label("编辑", systemImage: "pencil")
             }
             Button(role: .destructive) {
-                store.deleteSource(id: source.id)
+                pendingSourceDeletion = source
             } label: {
                 Label("删除", systemImage: "trash")
             }
@@ -402,6 +466,28 @@ struct SourceListView: View {
             .padding(.vertical, 2)
             .background(MMDesign.bgSubtle)
             .clipShape(Capsule())
+    }
+}
+
+/// 删除确认文案（纯逻辑供单测）：明示影响面与保留项，取消时不执行任何删除。
+enum SourceDeletionPrompt {
+    static func subscriptionMessage(name: String, sourceCount: Int, liveCount: Int,
+                                    includesCurrentSource: Bool) -> String {
+        var message = "将删除订阅「\(name)」带来的 \(sourceCount) 个源和 \(liveCount) 组直播。"
+            + "收藏和观看历史会保留。删除后无法恢复，重新导入需要原订阅地址。"
+        if includesCurrentSource {
+            message += "其中包含当前源，删除后会自动重新选择当前源。"
+        }
+        return message
+    }
+
+    static func sourceMessage(name: String, isCurrentSource: Bool) -> String {
+        var message = "将删除源「\(name)」。"
+            + "收藏和观看历史会保留，但这个源的条目之后可能无法打开。删除后无法恢复。"
+        if isCurrentSource {
+            message += "这是当前源，删除后会自动重新选择当前源。"
+        }
+        return message
     }
 }
 

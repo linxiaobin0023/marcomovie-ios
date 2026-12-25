@@ -133,7 +133,12 @@ final class HGPluginEngineTests: XCTestCase {
         "tags":["都市"],"score":9.5,"total_episodes":21,"is_finished":true,
         "description":"简介"}],"pagination":{"page":1,"pages":3,"size":24,"total":50}}
         """
-        let items = HGPluginEngine.mapItems(itemsJSON, pluginId: "com.example.synthetic")
+        let policy = HGPluginMediaPolicy(declaredOrigins: [
+            "https://api.example.com", "https://img.example.com",
+            "https://cdn.example.com",
+        ])
+        let items = HGPluginEngine.mapItems(itemsJSON, pluginId: "com.example.synthetic",
+                                            policy: policy)
         XCTAssertEqual(items.count, 1)
         XCTAssertEqual(items.first?.id, "12")
         XCTAssertEqual(items.first?.posterURL,
@@ -147,7 +152,8 @@ final class HGPluginEngineTests: XCTestCase {
         {"id":12,"title":"剧A","cover":"","episodes":[
         {"ep_num":1,"title":"第1集"},{"ep_num":2,"title":"第2集"}]}
         """
-        let detail = HGPluginEngine.mapDetail(detailJSON, pluginId: "p", lineName: "线")
+        let detail = HGPluginEngine.mapDetail(detailJSON, pluginId: "p", lineName: "线",
+                                              policy: policy)
         XCTAssertEqual(detail?.lines.first?.episodes.count, 2)
         XCTAssertEqual(detail?.lines.first?.episodes.first?.urlHint, "12:1")
 
@@ -155,7 +161,7 @@ final class HGPluginEngineTests: XCTestCase {
         {"video_url":"https://cdn.example.com/a.m3u8",
          "headers":{"Referer":"https://api.example.com/"}}
         """
-        let play = HGPluginEngine.mapPlayback(playbackJSON)
+        let play = HGPluginEngine.mapPlayback(playbackJSON, policy: policy)
         XCTAssertEqual(play?.format, "m3u8")
         XCTAssertEqual(play?.headers["Referer"], "https://api.example.com/")
     }
@@ -233,9 +239,10 @@ final class HGPluginEngineTests: XCTestCase {
     }
 
     func testExtrasMapping() {
+        let policy = HGPluginMediaPolicy(declaredOrigins: ["https://img.example.com"])
         let topics = HGPluginService.mapTopics(
             #"{"items":[{"slug":"hot","title":"热门","cover":"https://img.example.com/t.jpg","intro":"i","video_count":9}]}"#,
-            pluginId: "p")
+            pluginId: "p", policy: policy)
         XCTAssertEqual(topics.first?.slug, "hot")
         XCTAssertEqual(topics.first?.videoCount, 9)
         XCTAssertTrue(topics.first?.cover?.hasSuffix("#hgdecrypt=p") == true)
@@ -252,7 +259,7 @@ final class HGPluginEngineTests: XCTestCase {
 
         let favs = HGPluginService.mapAccountItems(
             #"{"items":[{"video_id":42,"title":"剧","cover":"","episode_count":10},{"id":43,"title":"史","last_ep":3}]}"#,
-            pluginId: "p")
+            pluginId: "p", policy: policy)
         XCTAssertEqual(favs.map(\.id), ["42", "43"])
         XCTAssertEqual(favs.last?.remarks, "看到第3集")
     }
@@ -279,6 +286,117 @@ final class HGPluginEngineTests: XCTestCase {
         XCTAssertEqual(runtime.pluginStorage.get(HGPluginStorage.hostTokenKey), "tok-123")
         await HGPluginService.shared.logout(config: config)
         XCTAssertNil(HGPluginService.shared.cachedUser(config: config))
+    }
+
+    func testMediaPolicyAllowsDeclaredOrigins() {
+        let policy = HGPluginMediaPolicy(declaredOrigins: [
+            "https://api.example.com", "https://img.example.com",
+            "https://cdn.example.com:8443",
+        ])
+        // 同源/声明媒体域、协议相对、默认端口、尾点 host 均可用。
+        XCTAssertNotNil(policy.validatedURLString("https://api.example.com/a.jpg"))
+        XCTAssertNotNil(policy.validatedURLString("https://img.example.com/a.jpg"))
+        XCTAssertEqual(policy.validatedURLString("//img.example.com/a.jpg"),
+                       "https://img.example.com/a.jpg")
+        XCTAssertNotNil(policy.validatedURLString("https://img.example.com:443/a.jpg"))
+        XCTAssertNotNil(policy.validatedURLString("https://img.example.com./a.jpg"))
+        XCTAssertNotNil(policy.validatedURLString("https://cdn.example.com:8443/v.m3u8"))
+        // 非声明端口、scheme 降级、未声明域拒绝。
+        XCTAssertNil(policy.validatedURLString("https://cdn.example.com/v.m3u8"))
+        XCTAssertNil(policy.validatedURLString("http://img.example.com/a.jpg"))
+        XCTAssertNil(policy.validatedURLString("https://evil.example.com/a.jpg"))
+        XCTAssertNil(policy.validatedURLString("https://img.example.com.evil.com/a.jpg"))
+        XCTAssertNil(policy.validatedURLString("https://user:pass@img.example.com/a.jpg"))
+        XCTAssertNil(policy.validatedURLString("javascript:alert(1)"))
+        XCTAssertNil(policy.validatedURLString("file:///etc/passwd"))
+        XCTAssertNil(policy.validatedURLString("data:image/png;base64,AAAA"))
+    }
+
+    func testMediaPolicyRejectsPrivateAndLocalEvenIfDeclared() {
+        let policy = HGPluginMediaPolicy(declaredOrigins: [
+            "https://img.example.com",
+            "http://127.0.0.1:9978", "http://192.168.1.1",
+            "http://localhost:8080", "https://[::1]",
+        ])
+        let blocked = [
+            "http://127.0.0.1:9978/proxy", "http://127.1/x",
+            "http://2130706433/x", "http://0x7f000001/x",
+            "http://0177.0.0.1/x", "http://0.0.0.0/x",
+            "http://10.0.0.5/x", "http://172.16.0.9/x",
+            "http://192.168.1.1/admin", "http://169.254.169.254/latest",
+            "http://100.100.0.1/x", "http://[::1]/x",
+            "http://[fe80::1]/x", "http://[fd00::1]/x",
+            "http://[::ffff:127.0.0.1]/x", "http://localhost:8080/x",
+            "http://printer.local/x", "http://nas/x",
+            "https://img.example.com@127.0.0.1/x",
+        ]
+        for url in blocked {
+            XCTAssertNil(policy.validatedURLString(url), url)
+        }
+        XCTAssertNotNil(policy.validatedURLString("https://img.example.com/ok.jpg"))
+        // host.fetch 同策略：声明了私网 origin 也打不出去。
+        let manifest: [String: Any] = ["network": [
+            "origins": ["http://127.0.0.1:9978", "https://api.example.com"],
+        ]]
+        let fetcher = HGHostFetch(manifest: manifest)
+        XCTAssertFalse(fetcher.isAllowed(URL(string: "http://127.0.0.1:9978/x")!))
+        XCTAssertTrue(fetcher.isAllowed(URL(string: "https://api.example.com/x")!))
+    }
+
+    func testMediaPolicyCDNRotationChannel() {
+        // 上游 CDN 换注册域：声明 pic.old.com / yd-hls.old.cn，
+        // 实际返回 pic.new.cn / yd-hls.new.cn 应放行（封面/播放）。
+        let manifest: [String: Any] = ["network": [
+            "origins": ["https://api.example.com"],
+            "mediaOrigins": ["https://api.example.com",
+                             "https://pic.old.com",
+                             "https://yd-hls.old.cn"],
+        ]]
+        let policy = HGPluginMediaPolicy(manifest: manifest)
+        XCTAssertNotNil(policy.validatedURLString("https://pic.new.cn/a.jpg"))
+        XCTAssertNotNil(policy.validatedURLString("https://yd-hls.new.cn/v.m3u8"))
+        // 任意未声明域、裸注册域、http 降级、非默认端口、私网仍拒。
+        XCTAssertNil(policy.validatedURLString("https://evil.example.com/a.jpg"))
+        XCTAssertNil(policy.validatedURLString("https://picnew.cn/a.jpg"))
+        XCTAssertNil(policy.validatedURLString("http://pic.new.cn/a.jpg"))
+        XCTAssertNil(policy.validatedURLString("https://pic.new.cn:8443/a.jpg"))
+        XCTAssertNil(policy.validatedURLString("http://127.0.0.1/a.jpg"))
+        // origins 里的 API 首标签不进轮换通道。
+        XCTAssertNil(policy.validatedURLString("https://api.new.cn/a.jpg"))
+        // host.fetch 不走轮换通道：未声明域仍拒。
+        let fetcher = HGHostFetch(manifest: manifest)
+        XCTAssertFalse(fetcher.isAllowed(URL(string: "https://pic.new.cn/a.jpg")!))
+        XCTAssertTrue(fetcher.isAllowed(URL(string: "https://pic.old.com/a.jpg")!))
+    }
+
+    func testCoverAndPlaybackWhitelistMapping() {
+        let policy = HGPluginMediaPolicy(declaredOrigins: [
+            "https://img.example.com", "https://cdn.example.com",
+        ])
+        // 封面绕白名单：条目保留、海报降级占位；合法封面照常标记。
+        let items = HGPluginEngine.mapItems(
+            #"{"items":[{"id":1,"title":"甲","cover":"http://192.168.1.1/a.jpg"},{"id":2,"title":"乙","cover":"https://img.example.com/b.jpg"}]}"#,
+            pluginId: "p", policy: policy)
+        XCTAssertEqual(items.count, 2)
+        XCTAssertNil(items.first?.posterURL)
+        XCTAssertEqual(items.last?.posterURL,
+                       "https://img.example.com/b.jpg#hgdecrypt=p")
+        // 专题/云收藏封面同口径。
+        let topics = HGPluginService.mapTopics(
+            #"{"items":[{"slug":"s","title":"专题","cover":"https://evil.example.com/t.jpg"}]}"#,
+            pluginId: "p", policy: policy)
+        XCTAssertNil(topics.first?.cover)
+        // 播放首选指向内网时换合法候选；全不合规返回 nil 不交播放器。
+        let fallback = HGPluginEngine.mapPlayback(
+            #"{"video_url":"http://127.0.0.1:9978/v.m3u8","streams":{"hevc":"https://cdn.example.com/v.mp4"}}"#,
+            policy: policy)
+        XCTAssertEqual(fallback?.url, "https://cdn.example.com/v.mp4")
+        XCTAssertEqual(fallback?.format, "mp4")
+        XCTAssertNil(HGPluginEngine.mapPlayback(
+            #"{"video_url":"https://evil.example.com/v.m3u8"}"#, policy: policy))
+        XCTAssertNil(HGPluginEngine.mapPlayback(
+            #"{"video_url":"http://192.168.0.2/v.m3u8","streams":{"preview":"http://localhost/v.mp4"}}"#,
+            policy: policy))
     }
 
     func testRuntimeFetchOriginBlocked() throws {

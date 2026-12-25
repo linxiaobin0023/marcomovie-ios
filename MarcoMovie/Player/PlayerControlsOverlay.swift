@@ -56,14 +56,13 @@ struct PlayerControlsOverlay: View {
     var hasError: Bool = false
     /// 外部选集抽屉打开时临时隐藏主控制层，避免顶/底栏露出在抽屉背后打架。
     var suppressChrome: Bool = false
-    /// 当前解码状态文案（AVPlayer: 硬解；mpv/FSPlayer: VT硬解/软解）。
+    /// 当前解码状态文案（AVPlayer 无实测信号显示系统解码；
+    /// mpv/FSPlayer 以引擎真实回报为准，未回报显示检测中）。
     var decodeModeLabel: String = ""
     /// 真实解码流规格（分辨率/HDR/杜比视界/帧率/编码），全屏顶栏与更多面板共用。
     var streamInfo: VideoStreamInfo = VideoStreamInfo()
     /// 当前线路名（仅用于已实测为 HDR/10bit 时识别「臻彩」细分标识）。
     var lineName: String = ""
-    /// mpv 硬解偏好状态（用于未出帧前在面板中展示预期状态）。
-    var mpvHardwareDecodeEnabled: Bool = true
     var onToggleMPVHardwareDecode: (() -> Void)? = nil
     /// 更多面板开关同步给外层，避免错误卡/toast 盖住面板选项。
     var onMorePanelChange: ((Bool) -> Void)? = nil
@@ -520,12 +519,17 @@ struct PlayerControlsOverlay: View {
                             }
                             if (engineName.lowercased() == "mpv" || engineName.lowercased() == "fsplayer"),
                                let onToggleMPVHardwareDecode {
+                                // 空标签=引擎尚未回报真实解码器，
+                                // 不按硬解偏好推测显示。
                                 let label = decodeModeLabel.isEmpty
-                                    ? (mpvHardwareDecodeEnabled ? "VT硬解" : "软解")
+                                    ? "解码检测中"
                                     : decodeModeLabel
                                 panelRow("cpu", "\(engineName) 解码", value: label) { onToggleMPVHardwareDecode() }
                             } else {
-                                panelRow("cpu", "视频解码", value: "系统硬解", enabled: false) {}
+                                panelRow("cpu", "视频解码",
+                                         value: decodeModeLabel.isEmpty
+                                            ? "系统解码" : decodeModeLabel,
+                                         enabled: false) {}
                             }
                             panelRow("aspectratio", "画面比例", value: aspectLabel) { onCycleAspect?() }
                             if supportsPiP {
