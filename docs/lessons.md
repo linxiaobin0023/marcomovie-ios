@@ -49,3 +49,5 @@
 - 2026-12-24 · 订阅里的「配置｜中心/我的｜网盘」是配置入口不是影视源：安卓原生识别+面板同步 cookie 文件，iOS 此前只当普通源加载。识别须名称归一+kind限定，防普通网盘影视源误判；同步复用凭据桥不另存明文。
 
 - 2026-12-25 · 搜索第一次回车不搜修了两轮仍 2/2：根因不是英文预测条，而是模拟器/真机中文拼音键盘下英文词全程 marked text，旧策略把 zh 当组字语言不拦截硬件回车，第一次回车被 IME 提交组字串吞掉（临时诊断日志实证 pressesBegan 收到 keyCode 40、lang=zh-Hans、marked=true、shouldReturn 不发）→ 搜索框回车语义是搜当前实值，任何语言恒接管，unmarkText 提交的组字串与 IME 一致、选候选上屏不经回车；输入法相关修复必须先打诊断确认 primaryLanguage/marked 状态再定策略，凭截图猜候选条会修偏。
+- 2026-12-25/26 · Blind Press 非构建者实按三轮才收敛：截图+单测全绿仍漏短剧整批全灭无脱困（剧集模式连败不计数）、搜索完成态、线路芯片状态层弹相邻线等点按路径问题 → 可点按界面交付前必须换非构建者真实点按主路径+边缘，故障同法复按，修复触发条件要覆盖复按的真实场景形态（模式/集数/语言），不能只覆盖设计时假设的形态。
+- 2026-12-26 · 云端构建 run 51808158950 失败但代码未编译：GitHub macOS arm64 runner 容量紧张、job 未被 hosted runner 接走（Internal server error），Artifacts 为空、无 build-log → CI 失败先看 annotation 区分 runner 未分配与编译失败，前者不改代码、不归因代码；GitHub connector 无 Actions rerun/dispatch 能力，重跑只能浏览器登录点 Run workflow 或 push 触发，Mac 本地串行构建仍是可控出 IPA 路径。
