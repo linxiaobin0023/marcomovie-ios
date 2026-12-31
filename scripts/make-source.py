@@ -2,28 +2,29 @@
 """AI 制作源脚本（python3 标准库，clean-room 自有代码）。
 
 制作源不放 App 端（2026-12-27 用户纠正）：用户给站点，AI 探测接口、
-按模板写规则，本脚本负责探测/生成/校验/打包/更新索引；App 只订阅
-sources/index.json 导入与更新。流程见 docs/AI制作源流程.md。
+按模板写规则，本脚本负责探测/生成/校验/打包/更新索引；产物放到独立
+源仓库托管，App 只订阅其 index.json 导入与更新（主 App 公开仓库不入库
+真实源包）。规范见 sources/README.md 与 docs/source-lessons.md。
 
 用法：
   # 1) 制作：探测 MacCMS 接口 -> 写模板目录 -> 打包 -> 更新索引
-  python3 scripts/make-source.py --name FFZY影视 \\
-      --api https://api.ffzyapi.com/api.php/provide/vod/ \\
+  python3 scripts/make-source.py --name 示例影视 \\
+      --api https://api.example.com/api.php/provide/vod/ \\
       --template film --version 1.0.0 \\
-      --update-base https://raw.githubusercontent.com/<owner>/<repo>/main/sources/packages/ \\
-      --slug ffzy-film --self-test
+      --update-base https://raw.githubusercontent.com/<owner>/<source-repo>/main/packages/ \\
+      --slug example-film --self-test
   #    （make 子命令可省略；--template short-drama 为短剧模板：
   #      只保留命中短剧关键词的分类，名称确保含「短剧」）
 
-  # 2) 打包：从模板目录 sources/templates/<模板名>/{manifest.json,source.js}
-  #    校验后打包到 sources/packages/<id>.json 并更新 sources/index.json
-  python3 scripts/make-source.py pack --template-dir sources/templates/ffzy-film --self-test
+  # 2) 打包：从模板目录 templates/<模板名>/{manifest.json,source.js}
+  #    校验后打包到 packages/<id>.json 并更新 index.json
+  python3 scripts/make-source.py pack --template-dir templates/example-film --self-test
 
   # 3) 校验（preflight）：包结构 + JS 语法 + 接口四步
   #    （home / category / search / detail+play 直链）
-  python3 scripts/make-source.py check --package sources/packages/<id>.json
-  python3 scripts/make-source.py check --template-dir sources/templates/ffzy-film
-  python3 scripts/make-source.py check --package sources/packages/<id>.json --no-network
+  python3 scripts/make-source.py check --package packages/<id>.json
+  python3 scripts/make-source.py check --template-dir templates/example-film
+  python3 scripts/make-source.py check --package packages/<id>.json --no-network
 
 与 App 转换器（MacCMSPluginConverter.swift）同口径：插件 id 种子、
 子分类过滤（跳过按 t 查询为空的父分类）、短剧关键词、版本号与
@@ -223,7 +224,7 @@ def collect_play_origins(root, origins):
     """从一页条目的 vod_play_url 采集播放域名。
 
     2026-12-27 复测：只采首个详情样本会漏掉同站其他 CDN 首标签
-    （如 ffzy 的 vod/vip/super），App 媒体策略按 mediaOrigins 精确
+    （如不同分类走 vod/vip/super），App 媒体策略按 mediaOrigins 精确
     origin + 首标签轮换通道校验，漏采的标题在用户网络也播不了。
     分类/搜索 ac=detail 的整页条目已带 vod_play_url，零额外请求。
     """
@@ -455,7 +456,7 @@ def probe(api, short_drama, timeout=12):
         warnings.append("详情有多条线路；插件源会按「线路名 · 集名」平铺选集。")
 
     # 跨分类抽样采集媒体域名：不同分类常走不同 CDN 首标签
-    # （ffzy 电影 setup/vod、剧集 super/vip），只采首分类一页
+    # （如电影 setup/vod、剧集 super/vip），只采首分类一页
     # 会漏标签，漏采标题被 App 媒体策略拒绝。均匀抽最多 8 个
     # 货架分类各拉一页 detail（失败忽略，不拖垮制源）。
     if len(channels) > 1:
@@ -684,8 +685,14 @@ function categoryPage(cate, page) {
 
 module.exports = {
   home: function (input) {
-    var root = fetchJson({ ac: 'list' });
-    return { items: mapItems(root), pagination: pagination(root, 1) };
+    var first = fetchJson({ ac: CATEGORY_ACTION });
+    var items = mapItems(first);
+    if (items.length) {
+      return { items: items, pagination: pagination(first, 1) };
+    }
+    var other = CATEGORY_ACTION === 'detail' ? 'list' : 'detail';
+    var second = fetchJson({ ac: other });
+    return { items: mapItems(second), pagination: pagination(second, 1) };
   },
   category: function (input) {
     return categoryPage(input.cate, Math.max(parseInt(input.page, 10) || 1, 1));

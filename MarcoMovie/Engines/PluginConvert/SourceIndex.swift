@@ -86,7 +86,21 @@ enum SourceIndexUpdateStatus: Equatable {
 }
 
 enum SourceIndexParser {
-    /// 索引地址校验：只 https。http 明示拒绝（分发链路不走明文）。
+    static let maxIndexBytes = 2 * 1024 * 1024
+    static let maxPackageBytes = 8 * 1024 * 1024
+
+    /// 分发链路地址校验（纯逻辑）：仅公网 https，拒绝 http、userinfo 与本机/局域网/保留地址。
+    static func isAllowedDistributionURL(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https",
+              url.user == nil, url.password == nil,
+              let host = url.host, !host.isEmpty,
+              !HGPluginMediaPolicy.isPrivateOrLocalHost(host) else {
+            return false
+        }
+        return true
+    }
+
+    /// 索引地址校验：只允许公网 https。http 与私网/本机地址明示拒绝。
     static func validatedIndexURL(_ raw: String) throws -> URL {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URL(string: text), let host = url.host, !host.isEmpty,
@@ -96,6 +110,10 @@ enum SourceIndexParser {
         guard url.scheme?.lowercased() == "https" else {
             throw SourceIndexError.invalidIndexURL(
                 "索引地址必须是 https（http 已拒绝）")
+        }
+        guard !HGPluginMediaPolicy.isPrivateOrLocalHost(host) else {
+            throw SourceIndexError.invalidIndexURL(
+                "索引地址不能指向本机或局域网地址")
         }
         return url
     }
@@ -143,15 +161,19 @@ enum SourceIndexParser {
                 warnings.append("「\(name)」packageUrl 不是 https，已跳过（分发只接受 https）。")
                 continue
             }
+            guard isAllowedDistributionURL(packageURL) else {
+                warnings.append("「\(name)」packageUrl 指向本机或局域网地址，已跳过。")
+                continue
+            }
             var updateURL: URL?
             if let updateText = (raw["updateUrl"] as? String)?
                 .trimmingCharacters(in: .whitespacesAndNewlines),
                !updateText.isEmpty {
                 if let resolved = resolve(updateText, relativeTo: indexURL),
-                   resolved.scheme?.lowercased() == "https" {
+                   isAllowedDistributionURL(resolved) {
                     updateURL = resolved
                 } else {
-                    warnings.append("「\(name)」updateUrl 不是 https，已忽略该更新地址。")
+                    warnings.append("「\(name)」updateUrl 不是合法公网 https，已忽略该更新地址。")
                 }
             }
             entries.append(SourceIndexEntry(
@@ -210,14 +232,64 @@ enum SourceIndexParser {
         }
     }
 
+    /// 有界公网 HTTPS 下载（供索引与源包拉取共用）：
+    /// - 入口与每一跳 30x 重定向均校验公网 https（拒绝降级 http 与私网/本机 IP）；
+    /// - 跨 host 重定向剥离 Cookie/Authorization；
+    /// - 流式检查字节数，超 maxBytes 立即取消任务，防大流先读满内存 OOM。
+    static func downloadBoundedHTTPS(
+        url: URL,
+        maxBytes: Int,
+        timeout: TimeInterval = 30,
+        headers: [String: String] = ["Accept": "application/json"]
+    ) async throws -> (data: Data, statusCode: Int) {
+        guard isAllowedDistributionURL(url) else {
+            throw SourceIndexError.invalidIndexURL("仅允许公网 https 地址")
+        }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = timeout
+        configuration.timeoutIntervalForResource = max(timeout * 2, 60)
+        configuration.httpCookieAcceptPolicy = .never
+        configuration.httpShouldSetCookies = false
+
+        var request = URLRequest(url: url)
+        request.timeoutInterval = timeout
+        request.setValue(HTTPClient.userAgent, forHTTPHeaderField: "User-Agent")
+        for (key, value) in headers {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
+
+        let delegate = BoundedHTTPSDownloadDelegate(maxBytes: maxBytes)
+        let session = URLSession(configuration: configuration,
+                                 delegate: delegate, delegateQueue: nil)
+        let task = session.dataTask(with: request)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                if delegate.attach(continuation: continuation,
+                                   task: task, session: session) {
+                    task.resume()
+                }
+            }
+        } onCancel: {
+            delegate.cancel()
+        }
+    }
+
     /// 拉取并解析索引（fetcher 可注入供单测）。
     static func fetch(indexURLString: String,
                       fetcher: ((URL) async throws -> Data)? = nil)
         async throws -> (index: SourceIndex, indexURL: URL) {
         let indexURL = try validatedIndexURL(indexURLString)
         let fetch = fetcher ?? { url in
-            try await HTTPClient.shared.getData(
-                url: url, headers: ["Accept": "application/json"])
+            let (data, statusCode) = try await downloadBoundedHTTPS(
+                url: url,
+                maxBytes: maxIndexBytes,
+                headers: ["Accept": "application/json"])
+            guard (200...299).contains(statusCode) else {
+                throw SourceIndexError.network(
+                    PluginImportFetchPolicy.errorText(
+                        statusCode: statusCode, body: data))
+            }
+            return data
         }
         let data: Data
         do {
@@ -227,6 +299,131 @@ enum SourceIndexParser {
         } catch {
             throw SourceIndexError.network("请检查索引地址与网络后重试")
         }
+        guard data.count <= maxIndexBytes else {
+            throw SourceIndexError.network("索引文件过大，已拒绝加载")
+        }
         return (try parse(data: data, indexURL: indexURL), indexURL)
+    }
+}
+
+private final class BoundedHTTPSDownloadDelegate: NSObject, URLSessionDataDelegate {
+    private let maxBytes: Int
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<(data: Data, statusCode: Int), Error>?
+    private var task: URLSessionDataTask?
+    private weak var session: URLSession?
+    private var cancelled = false
+    private var buffer = Data()
+    private var statusCode = 0
+    private var rejectedRedirect = false
+    private var exceededLimit = false
+
+    init(maxBytes: Int) {
+        self.maxBytes = max(maxBytes, 1)
+    }
+
+    func attach(continuation: CheckedContinuation<(data: Data, statusCode: Int), Error>,
+                task: URLSessionDataTask,
+                session: URLSession) -> Bool {
+        lock.lock()
+        self.task = task
+        self.session = session
+        if cancelled {
+            lock.unlock()
+            session.invalidateAndCancel()
+            continuation.resume(throwing: CancellationError())
+            return false
+        }
+        self.continuation = continuation
+        lock.unlock()
+        return true
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        let activeTask = task
+        lock.unlock()
+        activeTask?.cancel()
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        guard let targetURL = request.url,
+              SourceIndexParser.isAllowedDistributionURL(targetURL) else {
+            lock.lock()
+            rejectedRedirect = true
+            lock.unlock()
+            completionHandler(nil)
+            task.cancel()
+            return
+        }
+        var forwarded = request
+        let oldHost = (response.url?.host ?? "").lowercased()
+        let newHost = (targetURL.host ?? "").lowercased()
+        if !oldHost.isEmpty && oldHost != newHost {
+            forwarded.setValue(nil, forHTTPHeaderField: "Cookie")
+            forwarded.setValue(nil, forHTTPHeaderField: "Authorization")
+        }
+        completionHandler(forwarded)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                    didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+        if response.expectedContentLength > Int64(maxBytes) {
+            lock.lock()
+            statusCode = code
+            exceededLimit = true
+            lock.unlock()
+            completionHandler(.cancel)
+            return
+        }
+        lock.lock()
+        statusCode = code
+        lock.unlock()
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                    didReceive data: Data) {
+        var shouldCancel = false
+        lock.lock()
+        if buffer.count + data.count > maxBytes {
+            exceededLimit = true
+            shouldCancel = true
+        } else {
+            buffer.append(data)
+        }
+        lock.unlock()
+        if shouldCancel {
+            dataTask.cancel()
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    didCompleteWithError error: Error?) {
+        session.finishTasksAndInvalidate()
+        lock.lock()
+        let cont = continuation
+        continuation = nil
+        let isRejected = rejectedRedirect
+        let isExceeded = exceededLimit
+        let data = buffer
+        let code = statusCode
+        lock.unlock()
+        guard let cont else { return }
+        if isRejected {
+            cont.resume(throwing: SourceIndexError.network("重定向地址不安全（仅允许公网 https）"))
+        } else if isExceeded {
+            cont.resume(throwing: SourceIndexError.network("响应体积超过安全上限，已中止下载"))
+        } else if let error {
+            cont.resume(throwing: error)
+        } else {
+            cont.resume(returning: (data: data, statusCode: code))
+        }
     }
 }

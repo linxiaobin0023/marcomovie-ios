@@ -99,7 +99,7 @@ final class RootTabRoutingTests: XCTestCase {
                 record(state: "paused"),
                 record(state: "failed"),
             ]),
-            "2 个下载中")
+            "1 个下载中")
         XCTAssertEqual(
             DownloadsEntrySummary.activeCount(records: [
                 record(state: "paused"), record(state: "completed"),

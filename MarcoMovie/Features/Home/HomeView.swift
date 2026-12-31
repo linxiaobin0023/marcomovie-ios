@@ -985,7 +985,8 @@ struct HomeView: View {
     private func categoryContent(activeItems: [MediaItem],
                                  activeCategoryName: String?) -> some View {
         let displayed = HomeFilterPolicy.apply(activeItems,
-                                               selection: filterSelection)
+                                               selection: filterSelection,
+                                               remoteApplied: !appliedExtend.isEmpty)
         if (isLoading || !hasLoaded) && activeItems.isEmpty {
             MMSkeletonGrid().mmReadableContentWidth(regularMaxWidth: MMDesign.Layout.readableContentMaxWidth)
         } else if activeItems.isEmpty, let loadFailure {

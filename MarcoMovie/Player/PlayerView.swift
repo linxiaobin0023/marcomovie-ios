@@ -517,6 +517,10 @@ struct PlayerView: View {
                     // 同一实例，实际在播的 AV 引擎单独同步。
                     avEngine.player.isMuted = ownedSession.isMuted
                 },
+                onSetMuted: { muted in
+                    ownedSession.setMuted(muted)
+                    avEngine.player.isMuted = ownedSession.isMuted
+                },
                 hasError: errorMessage != nil,
                 suppressChrome: showEpisodes,
                 decodeModeLabel: activeDecodeModeLabel,
@@ -806,10 +810,11 @@ struct PlayerView: View {
             // 外挂字幕上屏即关内封轨，防双引擎双显；
             // 用户在轨道页选内封轨时清外挂（见 tracksSheet）。
             guard !empty else { return }
-            switch kind {
-            case .avPlayer: avEngine.disableEmbeddedSubtitles()
-            case .mpv: mpvEngine.disableEmbeddedSubtitles()
-            }
+            suppressEmbeddedSubtitlesIfExternalActive()
+        }
+        .onChange(of: kind) { _ in
+            // 切引擎时 subtitleCues.isEmpty 不变，补关新引擎内封轨防双显。
+            suppressEmbeddedSubtitlesIfExternalActive()
         }
         .onChange(of: isPlaying) { playing in
             // 锁屏信息随播放/暂停即时刷新（此前只在播放中定时器
@@ -830,6 +835,8 @@ struct PlayerView: View {
                 fallbackWatchdog?.cancel()
                 fallbackWatchdog = nil
                 timeoutMessage = nil
+                // 外挂字幕若在轨道加载前已先就绪，首帧时刻再补关一次内封轨防双显。
+                suppressEmbeddedSubtitlesIfExternalActive()
                 EngineFailureMemory.recordSuccess(kind: kind, result: result)
                 if lines.indices.contains(currentLineIndex) {
                     onFirstFrameConfirmed?(lines[currentLineIndex].name)
@@ -1054,13 +1061,15 @@ struct PlayerView: View {
                     noProgress = (!mpvEngine.hasFileLoaded && duration == 0 && buffered <= currentTime + 0.5 && mpvEngine.downloadSpeed <= PlaybackSignals.progressSpeedThreshold)
                     speed = mpvEngine.downloadSpeed
                 }
-                continuousNoProgress = (noProgress && speed <= PlaybackSignals.progressSpeedThreshold)
-                    ? continuousNoProgress + 0.5 : 0
+                let hasByteFlow = speed > PlaybackSignals.progressSpeedThreshold
+                // 有字节流入绝不判超时（保护 9.7GB 夸克大文件）；
+                // 无字节流入且未出首帧继续累计，避免已读头但解码卡死/黑屏时永远清零无限转圈。
+                continuousNoProgress = hasByteFlow ? 0 : (continuousNoProgress + 0.5)
                 let otherFailed = EngineFailureMemory.isKnownFailed(kind: otherKind, result: result)
-                // 预算只对连续无进展计时；有速度永不超时（2026-12-27）。
+                // 无响应走短预算（7s/8s），已读头未出画走宽松预算（14s/18s）；有速度永不超时（2026-12-27）。
                 let budget = max(PlaybackSignals.firstFrameBudget(
-                    kind: kind, noProgress: true,
-                    downloadSpeed: 0),
+                    kind: kind, noProgress: noProgress,
+                    downloadSpeed: speed),
                                  minBudget)
                 switch PlaybackSignals.watchdogAction(
                     waited: waited, budget: budget,
@@ -1088,6 +1097,14 @@ struct PlayerView: View {
                     return
                 }
             }
+        }
+    }
+
+    private func suppressEmbeddedSubtitlesIfExternalActive() {
+        guard !subtitleCues.isEmpty else { return }
+        switch kind {
+        case .avPlayer: avEngine.disableEmbeddedSubtitles()
+        case .mpv: mpvEngine.disableEmbeddedSubtitles()
         }
     }
 

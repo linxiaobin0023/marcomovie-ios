@@ -262,12 +262,36 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
     }
 
     private func startLoadingSpeedTimer(generation: Int) {
-        loadingSpeedTimer?.invalidate()
-        loadingSpeedTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] timer in
+        let schedule = { [weak self] in
             guard let self, self.loadGeneration == generation, !self.hasFirstFrame else {
-                timer.invalidate(); return
+                return
             }
-            self.refreshDownloadSpeed()
+            self.loadingSpeedTimer?.invalidate()
+            self.loadingSpeedTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] timer in
+                guard let self, self.loadGeneration == generation, !self.hasFirstFrame else {
+                    timer.invalidate()
+                    if self?.loadingSpeedTimer === timer {
+                        self?.loadingSpeedTimer = nil
+                    }
+                    return
+                }
+                self.refreshDownloadSpeed()
+            }
+        }
+        if Thread.isMainThread {
+            schedule()
+        } else {
+            DispatchQueue.main.async(execute: schedule)
+        }
+    }
+
+    private func stopLoadingSpeedTimer() {
+        let timer = loadingSpeedTimer
+        loadingSpeedTimer = nil
+        if Thread.isMainThread {
+            timer?.invalidate()
+        } else if let timer {
+            DispatchQueue.main.async { timer.invalidate() }
         }
     }
 
@@ -411,6 +435,15 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
     deinit {
         // 立刻断开弱引用盒子防止回调访问已释放 self，再在后台队列异步销毁 mpv，
         // 绝不在主线程 mpvQueue.sync 阻塞 UI 200~800ms。
+        let timer = loadingSpeedTimer
+        loadingSpeedTimer = nil
+        if let timer {
+            if Thread.isMainThread {
+                timer.invalidate()
+            } else {
+                DispatchQueue.main.async { timer.invalidate() }
+            }
+        }
         wakeupBox?.detach()
         PlaybackProxy.cancel(hlsProxySessionId)
         hlsProxySessionId = nil
@@ -576,6 +609,7 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
     /// 彻底停止 mpv 当前文件拉流并断开底层 HTTP 连接，防止切引擎/离页/超时后僵尸流继续抢占带宽或死循环重连。
     func stop() {
         loadGeneration += 1
+        stopLoadingSpeedTimer()
         let generation = loadGeneration
         wantsToPlay = false
         isPaused = true

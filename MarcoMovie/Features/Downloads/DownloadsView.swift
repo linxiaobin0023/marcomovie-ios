@@ -423,7 +423,9 @@ struct DownloadsView: View {
 /// 纯函数供单测；VoiceOver 经 MMNavRow 的 accessibilityValue 读出。
 enum DownloadsEntrySummary {
     static func activeCount(records: [DownloadRecord]) -> Int {
-        records.filter { $0.state == "downloading" || $0.state == "pending" }.count
+        records.filter {
+            !$0.isTorrent && ($0.state == "downloading" || $0.state == "pending")
+        }.count
     }
 
     static func valueText(records: [DownloadRecord]) -> String {

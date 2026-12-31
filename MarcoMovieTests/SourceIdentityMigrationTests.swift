@@ -174,4 +174,18 @@ final class SourceIdentityMigrationTests: XCTestCase {
         XCTAssertEqual(merged.map(\.name), ["花卷", "花卷4K"])
         XCTAssertEqual(Set(merged.map(\.id)).count, 2)
     }
+
+    func testIsSameContentMatchesAcrossReassignedUUID() {
+        let sub = UUID()
+        let first = SourceConfig(id: UUID(), name: "花卷4K", kind: .cspJar,
+                                 api: "csp_HuaJuan4K", siteKey: "huajuan",
+                                 subscriptionId: sub)
+        var reassigned = first
+        reassigned.id = UUID()
+        let otherVariant = SourceConfig(id: first.id, name: "花卷", kind: .cspJar,
+                                        api: "csp_HuaJuan", siteKey: "huajuan",
+                                        subscriptionId: sub)
+        XCTAssertTrue(SourceIdentityMigration.isSameContent(first, reassigned))
+        XCTAssertFalse(SourceIdentityMigration.isSameContent(first, otherVariant))
+    }
 }

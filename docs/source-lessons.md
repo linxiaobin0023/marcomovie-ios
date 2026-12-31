@@ -1,7 +1,7 @@
 # 制源教训（source-lessons）
 
 AI 制作源时踩到的坑，一坑一条：现象 / 根因 / 规则。制源前先扫，
-新坑当批追加。流程见 `docs/AI制作源流程.md`。
+新坑当批追加。脚本与索引规范见 `scripts/make-source.py` 与 `sources/README.md`。
 
 ## 2026-12-27 父分类按 t 查询为空，误判接口不支持
 
@@ -15,7 +15,7 @@ AI 制作源时踩到的坑，一坑一条：现象 / 根因 / 规则。制源�
 
 ## 2026-12-27 播放直链地区限制 403，脚本侧拉不到不等于源坏
 
-- 现象：ffzy 接口 home/category/search/detail 全通，首集 m3u8 直链
+- 现象：部分源站接口 home/category/search/detail 全通，首集 m3u8 直链
   从云端出口拉取 403「The region has been denied」，换 UA/Referer 无效。
 - 根因：播放 CDN 按地区封禁出口 IP，与接口/规则无关。
 - 规则：preflight 的 play 步拉取失败只警告不明示为通过；报告写明
@@ -31,9 +31,9 @@ AI 制作源时踩到的坑，一坑一条：现象 / 根因 / 规则。制源�
 
 ## 2026-12-27 mediaOrigins 只采首个样本，漏 CDN 首标签全站播不了
 
-- 现象：ffzy 两源 manifest 只声明 2 个媒体域名；实测同站播放域名
-  首标签有 setup/vod/vip/super（影视）、vod/vip（短剧），未声明的
-  标题被 App 媒体策略（精确 origin + 首标签轮换通道）直接拒绝，
+- 现象：只从首个详情样本采集播放域名时，manifest 只声明了 2 个媒体域名；
+  实测同站不同分类走不同 CDN 首标签（如 setup/vod/vip/super），未声明的
+  首标签被 App 媒体策略（精确 origin + 首标签轮换通道）直接拒绝，
   与 CDN 地区 403 无关，用户网络下也播不了。
 - 根因：探测只从首个详情样本采集播放域名；不同分类走不同 CDN。
 - 规则：make-source.py 探测从分类/搜索 ac=detail 整页条目 +
@@ -42,8 +42,4 @@ AI 制作源时踩到的坑，一坑一条：现象 / 根因 / 规则。制源�
   仍是首样本采集，同坑未修（制作不放 App 端，转换导入时注意）。
 - 附带：check 的 play 步改为清单→嵌套清单→首分片可达才算
   play_ok，警告带状态码；「清单拉到」不冒充「能出画」。
-  ffzy 播放 CDN 对云端出口 403「The region has been denied」
-  （12 次尝试/3 个 CDN 域名全 403，换 UA/Referer 无效）；
-  换可播源站魔都（mdzyapi）制作新源，清单+分片+ffprobe
-  h264/aac+抽帧全通。选替代源时注意：茅台搜索返回 0、
-  百度云分片带 JFIF 头、量子首集 404，均未采用。
+  选源还需警惕搜索空返回、TS 分片带伪装图像头或首集 404 等上游问题。

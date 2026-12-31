@@ -296,8 +296,11 @@ enum ZipExtractor {
         return nil
     }
 
+    private static let maxInflatedBytes = 32 * 1024 * 1024
+
     private static func inflate(_ data: Data, expectedSize: Int) -> Data? {
-        let capacity = max(expectedSize, data.count * 4, 65_536)
+        guard expectedSize >= 0, expectedSize <= maxInflatedBytes else { return nil }
+        let capacity = min(max(expectedSize, data.count * 4, 65_536), maxInflatedBytes)
         var output = Data(count: capacity)
         let written = output.withUnsafeMutableBytes { dst -> Int in
             data.withUnsafeBytes { src -> Int in
@@ -308,7 +311,7 @@ enum ZipExtractor {
                     dstBase, capacity, srcBase, data.count, nil, COMPRESSION_ZLIB)
             }
         }
-        guard written > 0 else { return nil }
+        guard written > 0, written <= maxInflatedBytes else { return nil }
         output.count = written
         return output
     }

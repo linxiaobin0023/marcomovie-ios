@@ -833,8 +833,14 @@ enum MacCMSPluginConverter {
 
         module.exports = {
           home: function (input) {
-            var root = fetchJson({ ac: 'list' });
-            return { items: mapItems(root), pagination: pagination(root, 1) };
+            var first = fetchJson({ ac: CATEGORY_ACTION });
+            var items = mapItems(first);
+            if (items.length) {
+              return { items: items, pagination: pagination(first, 1) };
+            }
+            var other = CATEGORY_ACTION === 'detail' ? 'list' : 'detail';
+            var second = fetchJson({ ac: other });
+            return { items: mapItems(second), pagination: pagination(second, 1) };
           },
           category: function (input) {
             return categoryPage(input.cate, Math.max(parseInt(input.page, 10) || 1, 1));

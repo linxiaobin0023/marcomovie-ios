@@ -36,19 +36,20 @@ enum SubtitleParser {
     }
 
     static func decode(_ data: Data) -> String {
+        let base = data.startIndex
         // BOM 优先：Windows 字幕工具常存 UTF-16LE/BE 或 UTF-8 BOM，
         // 此前 UTF-16 字节落 GB18030 解出乱码、时间轴全丢。
         if data.count >= 2 {
-            if data[0] == 0xFF, data[1] == 0xFE,
+            if data[base] == 0xFF, data[base + 1] == 0xFE,
                let s = String(data: data, encoding: .utf16LittleEndian) {
                 return stripBOM(s)
             }
-            if data[0] == 0xFE, data[1] == 0xFF,
+            if data[base] == 0xFE, data[base + 1] == 0xFF,
                let s = String(data: data, encoding: .utf16BigEndian) {
                 return stripBOM(s)
             }
         }
-        if data.count >= 3, data[0] == 0xEF, data[1] == 0xBB, data[2] == 0xBF,
+        if data.count >= 3, data[base] == 0xEF, data[base + 1] == 0xBB, data[base + 2] == 0xBF,
            let s = String(data: data, encoding: .utf8) {
             return stripBOM(s)
         }
@@ -56,7 +57,7 @@ enum SubtitleParser {
         if data.count >= 4, data.count % 2 == 0 {
             let sample = min(data.count, 512)
             var oddZeros = 0, evenZeros = 0
-            for i in 0..<sample where data[i] == 0 {
+            for i in 0..<sample where data[base + i] == 0 {
                 if i % 2 == 1 { oddZeros += 1 } else { evenZeros += 1 }
             }
             if oddZeros > sample / 8, evenZeros == 0,

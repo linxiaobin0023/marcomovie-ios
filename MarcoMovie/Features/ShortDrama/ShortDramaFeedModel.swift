@@ -11,6 +11,8 @@ enum ShortDramaHideReason: Hashable {
     case tab
     case scene
     case cover
+    case posterPicker
+    case infoSheet
 }
 
 struct ShortDramaVisibilityGate {
@@ -1234,6 +1236,7 @@ final class ShortDramaFeedModel: ObservableObject {
                                    episodeIndex: Int? = nil) {
         // 只解除选片浮层这一层；Tab/后台隐藏仍在时不擅自起播，
         // 后续 load 的 autoplay 按 isHidden 判定。
+        _ = visibilityGate.show(.posterPicker)
         _ = visibilityGate.show(.cover)
         userPaused = false
         // 已加载过的剧（含被来源筛选挡在展示子集外的）用原条目，

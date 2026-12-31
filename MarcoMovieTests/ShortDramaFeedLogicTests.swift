@@ -621,6 +621,16 @@ final class ShortDramaVisibilityGateTests: XCTestCase {
         XCTAssertFalse(gate.show(.tab))
         XCTAssertFalse(gate.isHidden)
     }
+
+    func testPosterPickerAndInfoSheetStackIndependently() {
+        var gate = ShortDramaVisibilityGate()
+        XCTAssertTrue(gate.hide(.posterPicker))
+        XCTAssertFalse(gate.hide(.infoSheet))
+        XCTAssertFalse(gate.show(.posterPicker))
+        XCTAssertTrue(gate.isHidden)
+        XCTAssertTrue(gate.show(.infoSheet))
+        XCTAssertFalse(gate.isHidden)
+    }
 }
 
 // MARK: - 剧集锁定状态机（推荐 → 锁定 → 切集 → 退出）

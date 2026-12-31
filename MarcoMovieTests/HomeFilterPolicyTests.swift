@@ -233,4 +233,32 @@ final class HomeFilterPolicyTests: XCTestCase {
             100, hasPrevious: false, hasNext: true), 35)
     }
 
+    func testRemoteAppliedToleratesMissingMetadataAndRangeYears() {
+        // 源站远程筛选返回列表项常不含 area/year/细分类：不得被本地二次过滤误杀，
+        // 但明确带有冲突地区/年份的条目仍须剔除。
+        let sparse = [
+            item("10", type: "电影", area: nil, year: nil, rating: 7.5),
+            item("11", type: nil, area: "美国", year: "2024", rating: 8.8),
+            item("12", type: nil, area: "日本", year: "2024", rating: 9.0),
+            item("13", type: nil, area: "美国", year: "2018", rating: 8.0),
+        ]
+        var sel = HomeFilterSelection()
+        sel.pickRemote(dimension: "class", choice: SourceFilterChoice(label: "动作片", value: "动作"))
+        sel.pickLocal(dimension: "area", label: "美国")
+        sel.pickLocal(dimension: "year", label: "2024")
+        let kept = HomeFilterPolicy.apply(sparse, selection: sel, remoteApplied: true)
+        XCTAssertEqual(kept.map(\.id), ["10", "11"])
+
+        // 区间年份标签（如「2010-2019」「更早」）不按精确单年误杀。
+        var rangeSel = HomeFilterSelection()
+        rangeSel.pickRemote(dimension: "year", choice: SourceFilterChoice(label: "2010-2019", value: "2010-2019"))
+        XCTAssertNil(HomeFilterPolicy.exactFourDigitYear("2010-2019"))
+        XCTAssertNil(HomeFilterPolicy.exactFourDigitYear("更早"))
+        XCTAssertEqual(HomeFilterPolicy.exactFourDigitYear("2024年"), "2024")
+        let rangeKept = HomeFilterPolicy.apply(
+            [item("a", year: "2015"), item("b", year: nil)],
+            selection: rangeSel, remoteApplied: true)
+        XCTAssertEqual(rangeKept.map(\.id), ["a", "b"])
+    }
+
 }

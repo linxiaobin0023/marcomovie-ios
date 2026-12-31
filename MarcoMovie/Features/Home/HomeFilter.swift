@@ -179,21 +179,54 @@ enum HomeFilterPolicy {
     }
 
     /// 本地过滤 + 排序，稳定序：同键保持源序（推荐序不打乱）。
-    /// 远程通道下同样执行：源站已筛则条目全中、顺序不变；
-    /// 源站忽略条件时按已加载资料核对，不把不符条目上屏。
+    /// - `remoteApplied == false`（纯本地通道）：要求条目具备匹配元数据。
+    /// - `remoteApplied == true`（源站已按 extend 筛选返回）：CMS/CSP 列表卡片常省略
+    ///   `area`/`year`/细分类字段，或含区间年份（「更早」「2010-2019」）/别名分类，
+    ///   此时只剔除**明确有值且冲突**的条目，不把缺失元数据或区间选项全量清空。
     static func apply(_ items: [MediaItem],
-                      selection: HomeFilterSelection) -> [MediaItem] {
+                      selection: HomeFilterSelection,
+                      remoteApplied: Bool = false) -> [MediaItem] {
         // 未筛选快路径：body 每次求值都调 apply，数百条目
         // 不做无谓全量过滤拷贝。
         guard selection.isActive else { return items }
         var result = items.filter { item in
-            if let type = selection.type,
-               !typeTokens(item.typeName).contains(type) { return false }
-            if let area = selection.area, !areaMatches(item.area, area) {
-                return false
+            if let type = selection.type {
+                if remoteApplied {
+                    // 源站自声明 class 维度时其 label/value 往往与列表父分类名不同，信任源站结果；
+                    // 非声明维度则仅在条目有明确 typeName 且无匹配/包含时剔除。
+                    if selection.remoteValues["class"] == nil {
+                        let tokens = typeTokens(item.typeName)
+                        if !tokens.isEmpty,
+                           !tokens.contains(where: { $0 == type || $0.contains(type) || type.contains($0) }) {
+                            return false
+                        }
+                    }
+                } else if !typeTokens(item.typeName).contains(type) {
+                    return false
+                }
             }
-            if let year = selection.year,
-               yearValue(item.year) != yearValue(year) { return false }
+            if let area = selection.area {
+                if remoteApplied {
+                    if cleaned(item.area) != nil, !areaMatches(item.area, area) {
+                        return false
+                    }
+                } else if !areaMatches(item.area, area) {
+                    return false
+                }
+            }
+            if let year = selection.year {
+                if remoteApplied {
+                    // 仅当筛选条件是单一精确 4 位年份（非「更早」「2010-2019」等区间）
+                    // 且条目自身带有明确年份且不一致时才剔除。
+                    if let exactSelected = exactFourDigitYear(year),
+                       let itemYear = yearValue(item.year),
+                       itemYear != exactSelected {
+                        return false
+                    }
+                } else if yearValue(item.year) != yearValue(year) {
+                    return false
+                }
+            }
             return true
         }
         switch selection.sort {
@@ -219,6 +252,18 @@ enum HomeFilterPolicy {
             }
         }
         return result
+    }
+
+    /// 精确单一 4 位年份（「2024」「2024年」返回 `"2024"`；
+    /// 区间/模糊标签如「2010-2019」「2010之前」「更早」返回 nil）。
+    static func exactFourDigitYear(_ text: String?) -> String? {
+        guard let text else { return nil }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let stripped = trimmed.hasSuffix("年") ? String(trimmed.dropLast()) : trimmed
+        guard stripped.count == 4, stripped.allSatisfy(\.isNumber) else {
+            return nil
+        }
+        return stripped
     }
 
     /// typeName 常是「剧情 / 犯罪」「国产剧、连续剧」式串，拆词。

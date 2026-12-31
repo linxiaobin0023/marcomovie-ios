@@ -109,8 +109,12 @@ enum SourceIdentityMigration {
 
     /// 两行是否为同一确切条目（点选行定位用，不看 order/enabled）。
     static func isSameEntry(_ lhs: SourceConfig, _ rhs: SourceConfig) -> Bool {
-        lhs.id == rhs.id
-            && lhs.subscriptionId == rhs.subscriptionId
+        lhs.id == rhs.id && isSameContent(lhs, rhs)
+    }
+
+    /// 两行内容身份是否一致（忽略 UUID/order/enabled，供旧重复 UUID 备份二次恢复去重）。
+    static func isSameContent(_ lhs: SourceConfig, _ rhs: SourceConfig) -> Bool {
+        lhs.subscriptionId == rhs.subscriptionId
             && lhs.siteKey == rhs.siteKey
             && lhs.name == rhs.name
             && lhs.api == rhs.api

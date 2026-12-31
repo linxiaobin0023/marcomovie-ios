@@ -325,7 +325,7 @@ struct ShortDramaView: View {
             if args.contains("-MMShortAcceptInfo") {
                 try? await Task.sleep(nanoseconds: 3_000_000_000)
                 model.loadEpisodePanelRefs()
-                model.hide()
+                model.hide(.infoSheet)
                 showInfo = true
                 AppLogger.shared.log("SHORT", "accept info sheet opened")
                 return
@@ -401,12 +401,12 @@ struct ShortDramaView: View {
         .sheet(isPresented: $showPosterPicker, onDismiss: {
             // 海报选片未选直接关闭：恢复打开前的播放；
             // 已选片则 enterSeriesFromPosterPick 已起播。
-            if !posterPickHandled { model.show() }
+            if !posterPickHandled { model.show(.posterPicker) }
             posterPickHandled = false
         }) {
             posterPickerSheet
         }
-        .sheet(isPresented: $showInfo, onDismiss: { model.show() }) {
+        .sheet(isPresented: $showInfo, onDismiss: { model.show(.infoSheet) }) {
             infoSheet
         }
         .sheet(isPresented: $showSourcePicker) {
@@ -1090,7 +1090,7 @@ struct ShortDramaView: View {
     private func openInfo() {
         exitImmersive()
         model.loadEpisodePanelRefs()
-        model.hide()
+        model.hide(.infoSheet)
         showInfo = true
     }
 
@@ -1404,7 +1404,7 @@ struct ShortDramaView: View {
     private func openPosterPicker() {
         exitImmersive()
         posterPickHandled = false
-        model.hide()
+        model.hide(.posterPicker)
         showPosterPicker = true
     }
 
@@ -1444,11 +1444,11 @@ struct ShortDramaView: View {
                 isFavorite: model.isFavoriteCurrent,
                 onPlay: {
                     showInfo = false
-                    model.show()
+                    model.show(.infoSheet)
                 },
                 onSelectEpisode: { index in
                     showInfo = false
-                    model.show()
+                    model.show(.infoSheet)
                     model.selectEpisodeIndex(index)
                 },
                 onToggleFavorite: {

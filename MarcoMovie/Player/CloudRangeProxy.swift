@@ -159,6 +159,10 @@ struct CloudAdaptiveConnections: Equatable {
     static let upProbeSuccessThreshold = 24
     static let upProbeStep = 4
     static let downgradeCooldown: Double = 20
+    /// 突发限流合并窗（秒）：同一波并发 worker（如 16 路同时收到 429/403）
+    /// 在几十至数百毫秒内并发回调时，合并为一次减半与一次波次计数，
+    /// 避免一波瞬时限流直接把 24→12→6→3→2 打穿并累计 16 次永久降级单连接。
+    static let throttleBurstWindow: Double = 0.8
     static let throttleDegradeThreshold = 16
     static let floor = 2
 
@@ -208,9 +212,14 @@ struct CloudAdaptiveConnections: Equatable {
     }
 
     /// 记一次限流（403/429/503）：减半（下限 floor），
+    /// 同一突发窗口（<0.8s）内多 worker 并发限流只计一波、只减半一次；
     /// 返回 (新连接数, 是否应整会话降级单连接)。
     mutating func recordThrottle(now: Double) -> (current: Int, shouldDegrade: Bool) {
         successStreak = 0
+        if let lastDowngradeAt, now - lastDowngradeAt < Self.throttleBurstWindow {
+            return (current,
+                    consecutiveThrottles >= Self.throttleDegradeThreshold)
+        }
         consecutiveThrottles += 1
         lastDowngradeAt = now
         if current > Self.floor {

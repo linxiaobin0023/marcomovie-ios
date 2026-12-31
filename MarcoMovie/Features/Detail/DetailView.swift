@@ -4052,13 +4052,14 @@ private struct InlineMiniPlayer: View {
             // 立即切线重启，反而延迟首帧。引擎切换预算仍用
             // waited（含预缓冲），口径不变。
             var continuousNoProgress: TimeInterval = 0
+            var deadNoProgress: TimeInterval = 0
             while true {
                 try? await Task.sleep(nanoseconds: 500_000_000)
                 guard !Task.isCancelled, playbackID == expectedID,
                       result.url == expectedURL, activeKind == expectedKind,
                       !surfaceFrameReady, timeoutMessage == nil else { return }
                 // 全屏接管期不计时（全屏看门狗负责），返回小窗不误切。
-                if isHandingOff { continuousNoProgress = 0; continue }
+                if isHandingOff { continuousNoProgress = 0; deadNoProgress = 0; continue }
                 // 用户主动暂停不计时、不擅自切引擎/报错；恢复后
                 // 继续累计（此前 return 杀掉看门狗，恢复后无兜底）。
                 let wants: Bool
@@ -4074,10 +4075,14 @@ private struct InlineMiniPlayer: View {
                     noProgress = (!mpvEngine.hasFileLoaded && duration == 0 && activeBufferedTime <= currentTime + 0.5 && mpvEngine.downloadSpeed <= PlaybackSignals.progressSpeedThreshold)
                     speed = mpvEngine.downloadSpeed
                 }
-                guard wants else { continuousNoProgress = 0; continue }
+                guard wants else { continuousNoProgress = 0; deadNoProgress = 0; continue }
                 waited += 0.5
-                continuousNoProgress = noProgress ? continuousNoProgress + 0.5 : 0
-                if continuousNoProgress >= FirstFramePolicy.noProgressRaceDelay,
+                let hasByteFlow = speed > PlaybackSignals.progressSpeedThreshold
+                // 有字节流入绝不判超时（保护 9.7GB 夸克大文件）；
+                // 无字节流入且未出首帧继续累计，避免已读头但解码卡死/黑屏时永远清零无限转圈。
+                continuousNoProgress = hasByteFlow ? 0 : (continuousNoProgress + 0.5)
+                deadNoProgress = (noProgress && !hasByteFlow) ? (deadNoProgress + 0.5) : 0
+                if deadNoProgress >= FirstFramePolicy.noProgressRaceDelay,
                    !didReportSlowFirstFrame {
                     didReportSlowFirstFrame = true
                     onSlowFirstFrame?()
@@ -4087,18 +4092,17 @@ private struct InlineMiniPlayer: View {
                     && other != expectedKind
                     && !EngineFailureMemory.isKnownFailed(kind: other, result: result)
                 if canAutoSwitch, activeErrorMessage == nil {
-                    // 有速度不切引擎：只认连续无进展满预算（2026-12-27）。
+                    // 无响应走短预算（7s/8s），已读头未出画走宽松预算（14s/18s）；有速度永不切。
                     let budget = PlaybackSignals.firstFrameBudget(
-                        kind: expectedKind, noProgress: true,
-                        downloadSpeed: 0)
-                    if speed <= PlaybackSignals.progressSpeedThreshold,
-                       continuousNoProgress >= budget {
+                        kind: expectedKind, noProgress: noProgress,
+                        downloadSpeed: speed)
+                    if !hasByteFlow, continuousNoProgress >= budget {
                         autoFallbackToOtherEngine(
                             reason: noProgress ? "\(Int(budget))s 无进展" : "\(Int(budget))s 无首帧")
                         return
                     }
                 } else if activeErrorMessage == nil,
-                          speed <= PlaybackSignals.progressSpeedThreshold,
+                          !hasByteFlow,
                           continuousNoProgress >= (expectedKind == .avPlayer ? 20 : 22) {
                     session.stopAll()
                     if onExhaustedEngines?() == true { return }

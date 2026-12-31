@@ -301,4 +301,73 @@ final class CloudSubtitleAdaptiveTests: XCTestCase {
             siblings: [file("Movie.mkv"), file("Movie.smi")])
         XCTAssertEqual(result.first?.name, "Movie.smi")
     }
+
+    func testLanguageBonusTokenBoundariesAvoidFalsePositives() {
+        // Disc/Screen/Scene 含 "sc" 子串，Watch 含 "tc" 子串，French 含 "en" 子串，
+        // 均不得误判为简中/繁中/英文压过真实中文字幕。
+        let siblings = [
+            file("Movie.2024.Disc1.eng.srt"),
+            file("Movie.2024.Scene.French.srt"),
+            file("Movie.2024.Watch.zh-Hant.srt"),
+            file("Movie.2024.sc.srt"),
+        ]
+        let ranked = CloudSubtitleMatcher.candidates(
+            videoName: "Movie.2024.mkv", siblings: siblings)
+        XCTAssertEqual(ranked.map(\.name), [
+            "Movie.2024.sc.srt",
+            "Movie.2024.Watch.zh-Hant.srt",
+            "Movie.2024.Disc1.eng.srt",
+            "Movie.2024.Scene.French.srt",
+        ])
+    }
+
+    func testExternalSubtitleRedirectStripsCredentialsCrossHost() {
+        var req = URLRequest(url: URL(string: "https://cdn.other.example/sub.srt")!)
+        req.setValue("__puus=secret", forHTTPHeaderField: "Cookie")
+        req.setValue("Bearer tok", forHTTPHeaderField: "Authorization")
+        req.setValue("UA", forHTTPHeaderField: "User-Agent")
+
+        let cross = ExternalSubtitleLoader.sanitizedRedirectRequest(
+            req, from: URL(string: "https://dl.quark.cn/file"))
+        XCTAssertNotNil(cross)
+        XCTAssertNil(cross?.value(forHTTPHeaderField: "Cookie"))
+        XCTAssertNil(cross?.value(forHTTPHeaderField: "Authorization"))
+        XCTAssertEqual(cross?.value(forHTTPHeaderField: "User-Agent"), "UA")
+
+        let same = ExternalSubtitleLoader.sanitizedRedirectRequest(
+            req, from: URL(string: "https://cdn.other.example/init"))
+        XCTAssertEqual(same?.value(forHTTPHeaderField: "Cookie"), "__puus=secret")
+
+        let badScheme = ExternalSubtitleLoader.sanitizedRedirectRequest(
+            URLRequest(url: URL(string: "file:///etc/passwd")!),
+            from: URL(string: "https://cdn.other.example/init"))
+        XCTAssertNil(badScheme)
+    }
+
+    func testSubtitleDecodeHandlesDataSlice() {
+        var prefixed = Data([0xAA, 0xBB, 0xEF, 0xBB, 0xBF])
+        prefixed.append(srtSample.data(using: .utf8)!)
+        // startIndex == 2 的 Data 子切片：不得越界崩溃。
+        let slice = prefixed[2...]
+        XCTAssertEqual(slice.startIndex, 2)
+        let cues = ExternalSubtitleLoader.parse(data: slice, fileName: "a.srt")
+        XCTAssertEqual(cues.count, 2)
+        XCTAssertEqual(cues.first?.text, "你好，世界")
+    }
+
+    func testAdaptiveBurstThrottleCoalescedInSingleWave() {
+        // 24 路并发在同一突发窗口（0.5s 内）同时 429：
+        // 只合并减半一次（24 -> 12）且仅计 1 波，不直接打穿到底也不永久降级。
+        var adaptive = CloudAdaptiveConnections(current: 24)
+        var last = (current: 24, shouldDegrade: false)
+        for i in 0..<24 {
+            last = adaptive.recordThrottle(now: 10.0 + Double(i) * 0.02)
+        }
+        XCTAssertEqual(last.current, 12)
+        XCTAssertFalse(last.shouldDegrade)
+        // 超过突发合并窗后的新一波才继续减半（12 -> 6）。
+        let nextWave = adaptive.recordThrottle(now: 11.0)
+        XCTAssertEqual(nextWave.current, 6)
+        XCTAssertFalse(nextWave.shouldDegrade)
+    }
 }

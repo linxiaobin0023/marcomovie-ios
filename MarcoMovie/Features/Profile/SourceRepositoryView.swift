@@ -255,16 +255,15 @@ struct SourceRepositoryView: View {
     }
 
     private func downloadPackage(_ url: URL) async throws -> Data {
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 30
-        request.setValue(HTTPClient.userAgent, forHTTPHeaderField: "User-Agent")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        let (data, response) = try await URLSession.shared.data(for: request)
-        if let http = response as? HTTPURLResponse,
-           !(200...299).contains(http.statusCode) {
+        let (data, statusCode) = try await SourceIndexParser.downloadBoundedHTTPS(
+            url: url,
+            maxBytes: SourceIndexParser.maxPackageBytes,
+            timeout: 30,
+            headers: ["Accept": "application/json, application/gzip"])
+        if !(200...299).contains(statusCode) {
             throw EngineError.network(
                 PluginImportFetchPolicy.errorText(
-                    statusCode: http.statusCode, body: data))
+                    statusCode: statusCode, body: data))
         }
         return data
     }

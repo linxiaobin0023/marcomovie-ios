@@ -57,6 +57,7 @@ struct PlayerControlsOverlay: View {
     /// 静音（会话级状态，小窗/竖屏/横屏同步；图标口径与短剧一致）。
     var isMuted: Bool = false
     var onToggleMute: (() -> Void)? = nil
+    var onSetMuted: ((Bool) -> Void)? = nil
     var hasError: Bool = false
     /// 外部选集抽屉打开时临时隐藏主控制层，避免顶/底栏露出在抽屉背后打架。
     var suppressChrome: Bool = false
@@ -759,9 +760,14 @@ struct PlayerControlsOverlay: View {
                     // 右半屏竖滑：音量
                     let newValue = min(max(start.volume - Float(dy / max(size.height, 1)), 0), 1)
                     SystemVolume.set(newValue)
-                    // 静音中手动调出音量 = 解除静音，图标与真实
-                    // 状态保持一致。
-                    if isMuted, newValue > 0 { onToggleMute?() }
+                    // 静音中手动调出音量 = 幂等解除静音（避免 onChanged 高频帧把 toggle 翻回静音）。
+                    if isMuted, newValue > 0 {
+                        if let onSetMuted {
+                            onSetMuted(false)
+                        } else {
+                            onToggleMute?()
+                        }
+                    }
                     showHUD(icon: newValue == 0 ? "speaker.slash.fill" : "speaker.wave.2.fill",
                             text: "音量 \(Int(newValue * 100))%", sticky: true)
                 }

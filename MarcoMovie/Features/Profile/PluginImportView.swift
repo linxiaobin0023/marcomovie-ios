@@ -278,13 +278,14 @@ struct PluginImportView: View {
             // 入口选错自动识别：TVBox sites 配置转订阅导入，不让用户重贴。
             if ImportPayloadDetector.detect(data) == .subscription {
                 let text = String(decoding: data, as: UTF8.self)
-                let existing = store.subscriptions.first { $0.url == text }
+                let sourceURL = url.absoluteString
+                let existing = store.subscriptions.first { $0.url == sourceURL }
                 let parsed = try SubscriptionParser.parse(
                     text: text, baseURL: url,
                     subscriptionId: existing?.id ?? UUID())
                 noticeMessage = "已识别为订阅配置并导入："
                     + SubscriptionApplyHelper.apply(
-                        parsed: parsed, urlString: text, store: store)
+                        parsed: parsed, urlString: sourceURL, store: store)
                 return
             }
             // 静态预览：只解析 manifest，不执行 code、不落盘。

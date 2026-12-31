@@ -266,4 +266,43 @@ final class SourceRepositoryTests: XCTestCase {
         XCTAssertEqual(index.entries.count, 2)
     }
 
+    func testIndexRejectsPrivateAndLocalDistributionURLs() throws {
+        for blocked in [
+            "https://127.0.0.1/index.json",
+            "https://localhost/index.json",
+            "https://192.168.1.10/index.json",
+            "https://10.0.0.1/index.json",
+        ] {
+            XCTAssertThrowsError(
+                try SourceIndexParser.validatedIndexURL(blocked), blocked)
+            XCTAssertFalse(
+                SourceIndexParser.isAllowedDistributionURL(URL(string: blocked)!),
+                blocked)
+        }
+        XCTAssertFalse(SourceIndexParser.isAllowedDistributionURL(
+            URL(string: "http://repo.example.com/a.json")!))
+        XCTAssertTrue(SourceIndexParser.isAllowedDistributionURL(
+            URL(string: "https://repo.example.com/a.json")!))
+
+        let localPkgJSON = """
+        {
+          "schemaVersion": 1,
+          "name": "测试",
+          "sources": [
+            {"id":"local.converted.lan","name":"内网包","version":"1.0.0",
+             "packageUrl":"https://192.168.1.2/pkg.json"},
+            {"id":"local.converted.ok","name":"公网包","version":"1.0.0",
+             "packageUrl":"https://repo.example.com/pkg.json",
+             "updateUrl":"https://127.0.0.1/update.json"}
+          ]
+        }
+        """
+        let indexURL = URL(string: "https://repo.example.com/index.json")!
+        let parsed = try SourceIndexParser.parse(
+            data: Data(localPkgJSON.utf8), indexURL: indexURL)
+        XCTAssertEqual(parsed.entries.map(\.id), ["local.converted.ok"])
+        XCTAssertNil(parsed.entries[0].updateURL)
+        XCTAssertEqual(parsed.warnings.count, 2)
+    }
+
 }
