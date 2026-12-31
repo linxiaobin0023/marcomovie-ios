@@ -46,10 +46,6 @@ struct SettingsView: View {
             MMFormSection(title: "播放",
                           footer: "硬解默认开启；解不了自动软解兜底。") {
                 MMToggleRow(title: "优先 MPV 播放器", isOn: binding(\.preferMPVPlayer))
-                #if MM_FS_ENGINE
-                MMFormDivider()
-                MMToggleRow(title: "优先 FSPlayer 播放器（实验）", isOn: binding(\.preferFSPlayer))
-                #endif
                 MMFormDivider()
                 MMToggleRow(title: "硬件解码 (VideoToolbox)", isOn: binding(\.mpvHardwareDecode))
                 MMFormDivider()
@@ -62,7 +58,7 @@ struct SettingsView: View {
                 MMToggleRow(title: "网盘多连接加速", isOn: binding(\.cloudAccelEnabled))
                 MMFormDivider()
                 settingsNote(id: "playback", title: "播放说明",
-                             detail: "关闭优先 MPV 时，MP4/HLS 走系统 AVPlayer 硬解秒播，不兼容格式自动切 MPV。mpv/FSPlayer 默认开启 VideoToolbox 硬解。HLS 并发分片预拉会在播放 M3U8 时后台 3–4 路预拉后续分片，减少慢速线路卡顿；关闭即回退直连，AirPlay 投屏需要时可关。网盘多连接加速对夸克/UC 等网盘大文件多连接并行拉取，突破单连接限速；蜂窝网络自动降档连接数。")
+                             detail: "关闭优先 MPV 时，MP4/HLS 走系统 AVPlayer 硬解秒播，不兼容格式自动切 MPV。mpv 默认开启 VideoToolbox 硬解。HLS 并发分片预拉会在播放 M3U8 时后台 3–4 路预拉后续分片，减少慢速线路卡顿；关闭即回退直连，AirPlay 投屏需要时可关。网盘多连接加速对夸克/UC 等网盘大文件多连接并行拉取，突破单连接限速；蜂窝网络自动降档连接数。")
             }
             MMFormSection(title: "更新",
                           footer: "只在点「检查更新」时请求；留空不检查。") {
@@ -273,7 +269,6 @@ struct SettingsView: View {
                 draft.keepAliveEnabled = newValue
                 store.saveSettings(draft)
                 DownloadManager.shared.refreshKeepAlive()
-                TorrentManager.shared.refreshKeepAlive()
             }
         )
     }

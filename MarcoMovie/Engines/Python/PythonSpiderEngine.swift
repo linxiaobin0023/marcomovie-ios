@@ -51,6 +51,8 @@ final class PythonSpiderEngine: SourceEngine {
 
     func home(config: SourceConfig) async throws -> (categories: [MediaCategory], items: [MediaItem]) {
         let json = try await call(config: config, method: "home", args: [true])
+        SourceFilterDefinitionStore.shared.record(
+            SourceFilterParser.parse(json: json), for: config)
         let result = try CmsParser.parseHome(data: Data(json.utf8))
         AppLogger.shared.log("PY", "home 源=\(config.name) 分类=\(result.categories.count) 条目=\(result.items.count)")
         if result.categories.isEmpty && result.items.isEmpty {
@@ -59,10 +61,20 @@ final class PythonSpiderEngine: SourceEngine {
         return result
     }
 
+    var supportsRemoteFilter: Bool { true }
+
     func category(config: SourceConfig, categoryId: String, page: Int) async throws -> [MediaItem] {
+        try await category(config: config, categoryId: categoryId,
+                           page: page, extend: [:])
+    }
+
+    func category(config: SourceConfig, categoryId: String, page: Int,
+                  extend: [String: String]) async throws -> [MediaItem] {
         let pg = max(page, 1)
         let json = try await call(config: config, method: "category",
-                                  args: [categoryId, pg, false, [String: String]()])
+                                  args: [categoryId, pg, !extend.isEmpty, extend])
+        SourceFilterDefinitionStore.shared.record(
+            SourceFilterParser.parse(json: json), for: config)
         return try CmsParser.parseList(data: Data(json.utf8))
     }
 

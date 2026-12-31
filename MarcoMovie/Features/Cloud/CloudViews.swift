@@ -1139,6 +1139,8 @@ struct CloudBrowseView: View {
         let id = UUID()
         let title: String
         let result: PlayResult
+        /// 同目录字幕上下文（候选为空也带，播放器明示无字幕）。
+        let cloudSubtitle: CloudSubtitleContext
     }
 
     var body: some View {
@@ -1193,7 +1195,8 @@ struct CloudBrowseView: View {
             Text(playErrorText ?? "")
         }
         .fullScreenCover(item: $playing) { context in
-            PlayerView(title: context.title, result: context.result)
+            PlayerView(title: context.title, result: context.result,
+                       cloudSubtitle: context.cloudSubtitle)
         }
     }
 
@@ -1262,7 +1265,7 @@ struct CloudBrowseView: View {
     @ViewBuilder
     private func thumb(_ item: CloudItem) -> some View {
         if let thumb = item.thumbnailURL, URL(string: thumb) != nil {
-            PosterView(urlString: thumb, fillFrame: true, cornerRadius: 16)
+            PosterView(urlString: thumb, fillFrame: true, cornerRadius: 16, maxPixel: 240)
                 .frame(width: 52, height: 52)
         } else {
             Image(systemName: item.isFolder ? "folder.fill" : (item.isVideo ? "film" : "doc"))
@@ -1352,9 +1355,53 @@ struct CloudBrowseView: View {
             if let updated {
                 store.updateCloudSecrets(id: account.id, secrets: updated)
             }
-            playing = PlayContext(title: item.name, result: result)
+            playing = PlayContext(
+                title: item.name, result: result,
+                cloudSubtitle: makeCloudSubtitleContext(for: item))
         } catch {
             playErrorText = error.localizedDescription
+        }
+    }
+
+    /// 同目录字幕：以当前目录文件列表为据挑候选（同名/语言
+    /// 后缀/集号，见 CloudSubtitleMatcher），播放器内依次
+    /// 下载解析；无候选也给上下文，播放器明示无字幕。
+    /// 此前同目录列表从未筛字幕，网盘里放的字幕永远加载不了。
+    private func makeCloudSubtitleContext(
+        for item: CloudItem) -> CloudSubtitleContext {
+        let candidates = CloudSubtitleMatcher.candidates(
+            videoName: item.name, siblings: items)
+        let account = currentAccount
+        let appStore = store
+        return CloudSubtitleContext(
+            candidateNames: candidates.map(\.name)
+        ) {
+            guard !candidates.isEmpty else { return .none }
+            for candidate in candidates.prefix(3) {
+                do {
+                    let (subResult, updated) = try await CloudService
+                        .playURL(account: account, item: candidate)
+                    if let updated {
+                        await MainActor.run {
+                            appStore.updateCloudSecrets(
+                                id: account.id, secrets: updated)
+                        }
+                    }
+                    guard let url = URL(string: subResult.url) else {
+                        continue
+                    }
+                    let cues = await ExternalSubtitleLoader.fetch(
+                        url: url, headers: subResult.headers,
+                        fileName: candidate.name)
+                    if !cues.isEmpty {
+                        return .loaded(fileName: candidate.name,
+                                       cues: cues)
+                    }
+                } catch {
+                    continue
+                }
+            }
+            return .failed(fileName: candidates[0].name)
         }
     }
 }

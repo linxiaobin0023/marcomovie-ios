@@ -83,20 +83,11 @@ fi
 [ -n "$SIM_UDID" ] || { echo "找不到可用 iPhone 模拟器"; exit 1; }
 echo "模拟器: $SIM_NAME ($SIM_UDID)"
 
-# 依赖 Vendor（Python/OpenJDK/host.jar/libtorrent）应已由 ci-build 缓存；
+# 依赖 Vendor（Python/OpenJDK/host.jar）应已由 ci-build 缓存；
 # 缺失时提示先跑一次 mac-build.sh，不在此重复拉取。
 for d in Vendor/Python.xcframework Vendor/OpenJDK/OpenJDK.xcframework build/host.jar; do
   [ -e "$d" ] || echo "警告: 缺 $d（对应引擎可能降级；先跑 bash scripts/mac-build.sh 补齐）"
 done
-
-# FSPlayer：rsync 排除 Vendor/，Mac 上可能缺 FSPlayer.xcframework，
-# project.yml FS ENGINE 块引用它，缺失构建必失败。先 fetch 再构建。
-if [ ! -d Vendor/FSPlayer.xcframework/ios-arm64/FSPlayer.framework ]; then
-  echo "== 缺 FSPlayer.xcframework，先 fetch =="
-  bash scripts/fetch-fsplayer.sh || { echo "fetch-fsplayer 失败，预览中止"; exit 1; }
-else
-  echo "FSPlayer.xcframework 已就绪"
-fi
 
 # host.jar 新鲜度：rsync 同步排除 build/，Mac 上旧 host.jar 不会被
 # 覆盖，Java 侧修复预览会装到旧包（2026-12-22 王二小修复实测）。

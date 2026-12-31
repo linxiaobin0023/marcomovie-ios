@@ -771,7 +771,6 @@ struct DetailView: View {
         if sessionMatchesSync {
             switch playerSession.activeKind {
             case .mpv: resume = playerSession.mpvEngine.currentTime
-            case .fsPlayer: resume = playerSession.fsEngine.currentTime
             default: resume = sharedEngine.currentTime
             }
         } else {
@@ -796,12 +795,6 @@ struct DetailView: View {
         switch playerSession.kind(for: inline.result) {
         case .mpv:
             let engine = playerSession.mpvEngine
-            if engine.wantsToPlay, !engine.isPlaying,
-               engine.state != .ended, engine.errorMessage == nil {
-                engine.play()
-            }
-        case .fsPlayer:
-            let engine = playerSession.fsEngine
             if engine.wantsToPlay, !engine.isPlaying,
                engine.state != .ended, engine.errorMessage == nil {
                 engine.play()
@@ -936,7 +929,7 @@ struct DetailView: View {
             // 背景大图沉浸 + 内嵌小窗
             ZStack(alignment: .top) {
                 if let urlString = displayItem.posterURL ?? tmdb?.posterURL {
-                    PosterView(urlString: urlString, fillFrame: true, cornerRadius: 0,
+                    PosterView(urlString: urlString, fillFrame: true, cornerRadius: 0, maxPixel: 960,
                                onImageLoaded: { image in
                                    updatePosterDominant(image, cacheKey: urlString)
                                })
@@ -960,7 +953,6 @@ struct DetailView: View {
                         session: playerSession,
                         avEngine: playerSession.avEngine,
                         mpvEngine: playerSession.mpvEngine,
-                        fsEngine: playerSession.fsEngine,
                         result: inline.result,
                         episodeTitle: inline.episode.title,
                         playbackID: inline.id,
@@ -1714,7 +1706,7 @@ struct DetailView: View {
                             VStack(alignment: .leading, spacing: 7) {
                                 ZStack(alignment: .bottomLeading) {
                                     PosterView(urlString: displayItem.posterURL ?? tmdb?.posterURL,
-                                               fillFrame: true, maxPixel: 240)
+                                               fillFrame: true, maxPixel: 480)
                                         .frame(width: 108, height: 162)
                                         .opacity(isWatched(episode, in: line) ? 0.68 : 1)
                                         .clipShape(RoundedRectangle(cornerRadius: 12))
@@ -2152,29 +2144,11 @@ struct DetailView: View {
             preloadedResults[key] = (fresh, Date())
             finalResult = fresh
         }
-        // 抽屉切集磁力转换：此前 resolve 直接把 magnet: 交给
-        // PlayerView，mpv/AV 均非法地址且旧集继续播。入 BT 队列
-        // 等边下边播直链，与小窗 present 同路径。
-        var playableResult = finalResult
-        if TorrentMagnet.isMagnet(playableResult.url) {
-            guard let record = TorrentManager.shared.enqueueMagnet(
-                playableResult.url,
-                title: "\(displayItem.title) \(episode.title)") else {
-                throw EngineError.invalidConfig("磁力链接无效，无法播放。")
-            }
-            var streamURL: URL?
-            for _ in 0..<120 {
-                if let url = TorrentManager.shared.streamingURL(for: record) {
-                    streamURL = url
-                    break
-                }
-                try await Task.sleep(nanoseconds: 500_000_000)
-                try Task.checkCancellation()
-            }
-            guard let streamURL else {
-                throw EngineError.network("磁力元数据获取超时，已加入下载列表，可在「我的-下载」边下边播。")
-            }
-            playableResult = PlayResult(url: streamURL.absoluteString)
+        // 磁力/BT 已砍（2026-12-31）：明确报错提示换线，
+        // 不把 magnet: 交给播放器（非法地址且旧集继续播）。
+        let playableResult = finalResult
+        if MagnetLinkPolicy.isMagnet(playableResult.url) {
+            throw EngineError.invalidConfig(MagnetLinkPolicy.unsupportedMessage)
         }
         // 只解析不提交：fullscreenSync/历史/下一集预解析等 PlayerView
         // 真正 loadCurrent 后经 onEpisodeCommitted 写。解析结果可能被
@@ -2262,7 +2236,9 @@ struct DetailView: View {
                 noticeMessage = "已加入下载（我的-下载）：\(displayItem.title) \(episode.title)"
                 AppLogger.shared.log("DETAIL", "已加入下载: \(displayItem.title) \(episode.title)")
             } else {
-                errorMessage = "该集链接暂不支持下载。"
+                errorMessage = MagnetLinkPolicy.isMagnet(result.url)
+                    ? MagnetLinkPolicy.unsupportedMessage
+                    : "该集链接暂不支持下载。"
             }
         } catch {
             errorMessage = "下载解析失败: \(error.localizedDescription)"
@@ -2334,8 +2310,8 @@ struct DetailView: View {
     }
 
     /// 主线当前引擎状态（竞速切线门控复查用，口径与小窗看门狗
-    /// noProgress 一致：AV 认 hasLoadingProgress，mpv/FS 认
-    /// 文件已加载/时长/缓冲，FS 另认下载速度）。
+    /// noProgress 一致：AV 认 hasLoadingProgress，mpv 认
+    /// 文件已加载/时长/缓冲）。
     private func inlinePrimaryState(for inline: InlinePlayback)
         -> (kind: PlayerEngineKind, hasLoadingProgress: Bool,
             failed: Bool, wantsToPlay: Bool) {
@@ -2345,13 +2321,6 @@ struct DetailView: View {
             return (.mpv,
                     engine.hasFileLoaded || engine.duration > 0
                         || engine.bufferedTime > engine.currentTime + 0.5,
-                    engine.errorMessage != nil, engine.wantsToPlay)
-        case .fsPlayer:
-            let engine = playerSession.fsEngine
-            return (.fsPlayer,
-                    engine.hasFileLoaded || engine.duration > 0
-                        || engine.bufferedTime > engine.currentTime + 0.5
-                        || engine.downloadSpeed > 10 * 1024,
                     engine.errorMessage != nil, engine.wantsToPlay)
         case .avPlayer:
             return (.avPlayer, sharedEngine.hasLoadingProgress,
@@ -2509,7 +2478,7 @@ struct DetailView: View {
                    // 本集则预缓冲装引擎正好秒播，放行。
                    self.resolvingEpisodeId == nil
                     || self.resolvingEpisodeId == episode.id,
-                   !TorrentMagnet.isMagnet(result.url) {
+                   !MagnetLinkPolicy.isMagnet(result.url) {
                     // 按首选引擎预缓冲：先彻底停掉另一引擎旧预缓冲，杜绝双路并发抢限速带宽。
                     let kind = PlayerEngineSelection.preferredKind(for: result, titleHint: episode.title)
                     await MainActor.run {
@@ -2531,10 +2500,6 @@ struct DetailView: View {
                             guard self.playerSession.mpvEngine.loadedURL != result.url else { return }
                             self.playerSession.mpvEngine.pause()
                             self.playerSession.mpvEngine.load(result: result, startAt: startAt)
-                        case .fsPlayer:
-                            guard self.playerSession.fsEngine.loadedURL != result.url else { return }
-                            self.playerSession.fsEngine.pause()
-                            self.playerSession.fsEngine.load(result: result, startAt: startAt)
                         case .avPlayer:
                             guard self.sharedEngine.loadedURL != result.url else { return }
                             self.sharedEngine.pause()
@@ -2574,7 +2539,7 @@ struct DetailView: View {
         func engineState() -> [String: String] {
             let kind = inline.map { playerSession.kind(for: $0.result) }
                 ?? playerSession.activeKind
-            let av = playerSession.avEngine, mpv = playerSession.mpvEngine, fs = playerSession.fsEngine
+            let av = playerSession.avEngine, mpv = playerSession.mpvEngine
             let playing: Bool
             let first: Bool
             let pos: Double
@@ -2586,10 +2551,6 @@ struct DetailView: View {
                 playing = mpv.isPlaying; first = mpv.hasFirstFrame || mpv.hasPlaybackRestarted
                 pos = mpv.currentTime; dur = mpv.duration; size = mpv.videoSize
                 tracks = mpv.tracks
-            case .fsPlayer:
-                playing = fs.isPlaying; first = fs.hasFirstFrame || fs.hasPlaybackRestarted
-                pos = fs.currentTime; dur = fs.duration; size = fs.videoSize
-                tracks = fs.tracks
             default:
                 playing = av.isPlaying; first = av.hasFirstFrame
                 pos = av.currentTime; dur = av.duration; size = av.videoSize
@@ -2768,7 +2729,6 @@ struct DetailView: View {
                 wasPlaying: {
                     switch playerSession.kind(for: inline.result) {
                     case .mpv: return playerSession.mpvEngine.wantsToPlay
-                    case .fsPlayer: return playerSession.fsEngine.wantsToPlay
                     case .avPlayer: return sharedEngine.wantsToPlay
                     }
                 }(),
@@ -2955,9 +2915,6 @@ struct DetailView: View {
             case .mpv:
                 livePos = playerSession.mpvEngine.currentTime
                 liveDur = playerSession.mpvEngine.duration
-            case .fsPlayer:
-                livePos = playerSession.fsEngine.currentTime
-                liveDur = playerSession.fsEngine.duration
             case .avPlayer:
                 livePos = sharedEngine.currentTime
                 liveDur = sharedEngine.duration
@@ -3233,12 +3190,6 @@ struct DetailView: View {
                 playerSession.mpvEngine.play()
                 return
             }
-        case .fsPlayer:
-            if sessionLoaded, playerSession.fsEngine.state != .idle,
-               playerSession.fsEngine.errorMessage == nil {
-                playerSession.fsEngine.play()
-                return
-            }
         case .avPlayer:
             if sessionLoaded, sharedEngine.loadedURL == inline.result.url,
                sharedEngine.player.currentItem != nil,
@@ -3474,35 +3425,16 @@ struct DetailView: View {
         }
     }
 
-    /// 解析结果进小窗（磁力先入 BT 队列等边下边播直链）。
+    /// 解析结果进小窗（磁力/BT 已砍：明确提示换线，不进播放器）。
     private func present(_ rawResult: PlayResult, episode: PlayEpisode,
                          lineName: String, generation: Int,
                          overrideResume: Double? = nil,
                          isAutoLineFailover: Bool = false) async {
-        var result = rawResult
-        if TorrentMagnet.isMagnet(result.url) {
-            // 磁力源：入 BT 队列，等元数据后边下边播。
-            guard let record = TorrentManager.shared.enqueueMagnet(
-                result.url, title: "\(displayItem.title) \(episode.title)") else {
-                resumeInlinePlayback()
-                errorMessage = "磁力链接无效，无法播放。"
-                return
-            }
-            var streamURL: URL?
-            for _ in 0..<120 {
-                if let url = TorrentManager.shared.streamingURL(for: record) {
-                    streamURL = url
-                    break
-                }
-                try? await Task.sleep(nanoseconds: 500_000_000)
-                if Task.isCancelled || generation != playGeneration { return }
-            }
-            guard let streamURL else {
-                resumeInlinePlayback()
-                errorMessage = "磁力元数据获取超时，已加入下载列表，可在「我的-下载」边下边播。"
-                return
-            }
-            result = PlayResult(url: streamURL.absoluteString)
+        let result = rawResult
+        if MagnetLinkPolicy.isMagnet(result.url) {
+            resumeInlinePlayback()
+            errorMessage = MagnetLinkPolicy.unsupportedMessage
+            return
         }
         guard generation == playGeneration else { return }
         let resume = overrideResume ?? resumePosition(forEpisodeTitle: episode.title)
@@ -3553,7 +3485,6 @@ struct DetailView: View {
         guard let inline else { return false }
         switch playerSession.kind(for: inline.result) {
         case .mpv: return playerSession.mpvEngine.hasFirstFrame
-        case .fsPlayer: return playerSession.fsEngine.hasFirstFrame
         case .avPlayer: return sharedEngine.hasFirstFrame
         }
     }
@@ -3595,7 +3526,6 @@ private struct InlineMiniPlayer: View {
     @ObservedObject var session: PlayerSession
     @ObservedObject var avEngine: AVPlayerEngine
     @ObservedObject var mpvEngine: MPVPlayerEngine
-    @ObservedObject var fsEngine: FSPlayerEngine
     let result: PlayResult
     let episodeTitle: String
     /// 本次点播的标识：present 每集新建、全屏返回同步沿用。
@@ -3652,7 +3582,7 @@ private struct InlineMiniPlayer: View {
     /// hasFirstFrame 是状态、层未挂载/被移交时画面仍黑），mpv 以
     /// PLAYBACK_RESTART + 表面挂载合成的 hasFirstFrame 为准。
     private var surfaceFrameReady: Bool {
-        let nonAVFirstFrame = activeKind == .fsPlayer ? fsEngine.hasFirstFrame : mpvEngine.hasFirstFrame
+        let nonAVFirstFrame = mpvEngine.hasFirstFrame
         return PlaybackSignals.surfaceFrameReady(
             kind: activeKind, layerReady: frameReady,
             engineFirstFrame: nonAVFirstFrame)
@@ -3662,63 +3592,54 @@ private struct InlineMiniPlayer: View {
         switch activeKind {
         case .avPlayer: return avEngine.hasFirstFrame
         case .mpv: return mpvEngine.hasPlaybackRestarted
-        case .fsPlayer: return fsEngine.hasPlaybackRestarted
         }
     }
     private var activeErrorMessage: String? {
         switch activeKind {
         case .avPlayer: return avEngine.errorMessage
         case .mpv: return mpvEngine.errorMessage
-        case .fsPlayer: return fsEngine.errorMessage
         }
     }
     private var activeBufferedTime: Double {
         switch activeKind {
         case .avPlayer: return avEngine.bufferedTime
         case .mpv: return mpvEngine.bufferedTime
-        case .fsPlayer: return fsEngine.bufferedTime
         }
     }
     private var isPlaying: Bool {
         switch activeKind {
         case .avPlayer: return avEngine.isPlaying
         case .mpv: return mpvEngine.isPlaying
-        case .fsPlayer: return fsEngine.isPlaying
         }
     }
     private var wantsToPlay: Bool {
         switch activeKind {
         case .avPlayer: return avEngine.wantsToPlay
         case .mpv: return mpvEngine.wantsToPlay
-        case .fsPlayer: return fsEngine.wantsToPlay
         }
     }
     private var isBuffering: Bool {
         switch activeKind {
         case .avPlayer: return avEngine.isBuffering
         case .mpv: return mpvEngine.isBuffering
-        case .fsPlayer: return fsEngine.isBuffering
         }
     }
     private var currentTime: Double {
         switch activeKind {
         case .avPlayer: return avEngine.currentTime
         case .mpv: return mpvEngine.currentTime
-        case .fsPlayer: return fsEngine.currentTime
         }
     }
     private var duration: Double {
         switch activeKind {
         case .avPlayer: return avEngine.duration
         case .mpv: return mpvEngine.duration
-        case .fsPlayer: return fsEngine.duration
         }
     }
     private var activeTimeline: PlaybackTimeline {
         switch activeKind {
         case .avPlayer: return avEngine.timeline
         case .mpv: return mpvEngine.timeline
-        case .fsPlayer: return fsEngine.timeline
         }
     }
 
@@ -3726,7 +3647,6 @@ private struct InlineMiniPlayer: View {
         switch activeKind {
         case .avPlayer: return avEngine.streamInfo
         case .mpv: return mpvEngine.streamInfo
-        case .fsPlayer: return fsEngine.streamInfo
         }
     }
 
@@ -3744,7 +3664,6 @@ private struct InlineMiniPlayer: View {
     private var videoSize: CGSize {
         switch activeKind {
         case .mpv: return mpvEngine.videoSize
-        case .fsPlayer: return fsEngine.videoSize
         case .avPlayer:
             if avEngine.videoSize != .zero { return avEngine.videoSize }
             let info = avEngine.streamInfo
@@ -3788,8 +3707,6 @@ private struct InlineMiniPlayer: View {
                     // 此前只置 true，黑屏仍假报出画、浮层被藏。
                     frameReady = ready
                 }
-            } else if activeKind == .fsPlayer {
-                FSRenderView(engine: fsEngine)
             } else {
                 MPVRenderView(engine: mpvEngine)
             }
@@ -3896,7 +3813,6 @@ private struct InlineMiniPlayer: View {
                             switch activeKind {
                             case .avPlayer: avEngine.pause()
                             case .mpv: mpvEngine.pause()
-                            case .fsPlayer: fsEngine.pause()
                             }
                         } else {
                             // 若全屏阶段超时/报错已清空引擎，直接强制重载而非对着空引擎 play。
@@ -3909,8 +3825,6 @@ private struct InlineMiniPlayer: View {
                                         && avEngine.errorMessage == nil
                                 case .mpv:
                                     return mpvEngine.state != .idle && mpvEngine.errorMessage == nil
-                                case .fsPlayer:
-                                    return fsEngine.state != .idle && fsEngine.errorMessage == nil
                                 }
                             }()
                             if !engineHasMedia {
@@ -3919,7 +3833,6 @@ private struct InlineMiniPlayer: View {
                                 switch activeKind {
                                 case .avPlayer: avEngine.play()
                                 case .mpv: mpvEngine.play()
-                                case .fsPlayer: fsEngine.play()
                                 }
                                 if !surfaceFrameReady {
                                     armFirstFrameWatchdog(expectedKind: activeKind)
@@ -3933,6 +3846,20 @@ private struct InlineMiniPlayer: View {
                     }
                     .accessibilityLabel(wantsToPlay ? "暂停" : "播放")
                     .accessibilityHint(wantsToPlay ? "暂停小窗播放" : "继续小窗播放")
+                    // 静音与全屏横竖屏共用会话状态（此前小窗/
+                    // 全屏都没有静音钮，只有短剧有）。
+                    Button {
+                        session.toggleMuted()
+                        avEngine.player.isMuted = session.isMuted
+                    } label: {
+                        Image(systemName: session.isMuted
+                              ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                            .font(.system(.subheadline, weight: .semibold)).foregroundColor(.white)
+                            .frame(width: 44, height: 44).contentShape(Circle())
+                    }
+                    .accessibilityLabel(session.isMuted ? "已静音" : "静音")
+                    .accessibilityHint(session.isMuted ? "恢复声音" : "静音播放")
+                    .accessibilityAddTraits(session.isMuted ? [.isButton, .isSelected] : [.isButton])
                     InlineTimelineBar(timeline: activeTimeline)
                     Button {
                         onFullscreen(currentTime, expandLandscape)
@@ -3957,11 +3884,10 @@ private struct InlineMiniPlayer: View {
         // 去掉实时视频层上的 radius: 24 动态阴影，避免 60fps 视频帧每帧触发大半径离屏合成。
         .overlay(RoundedRectangle(cornerRadius: 14).stroke(.white.opacity(0.20), lineWidth: 0.8))
         .onAppear {
-            // 小窗三引擎统一铺满裁切：AV 小窗层为 resizeAspectFill，
-            // FS/mpv 此前默认原始比例 fit，2:1 等影片上下黑边与
+            // 小窗双引擎统一铺满裁切：AV 小窗层为 resizeAspectFill，
+            // mpv 此前默认原始比例 fit，2:1 等影片上下黑边与
             // AV 不一致（用户 2026-12-23 反馈）。全屏 PlayerView
             // onAppear 按其 aspect（默认原始比例）恢复。
-            fsEngine.setAspect(.fill)
             mpvEngine.setAspect(.fill)
             if activeStreamInfo.hasResolution {
                 onStreamInfoDetected?(activeStreamInfo)
@@ -4019,7 +3945,6 @@ private struct InlineMiniPlayer: View {
                 frameReady = false
             } else {
                 // 全屏返回小窗恢复铺满裁切（与 AV 小窗一致）。
-                fsEngine.setAspect(.fill)
                 mpvEngine.setAspect(.fill)
             }
         }
@@ -4066,7 +3991,6 @@ private struct InlineMiniPlayer: View {
         switch kind {
         case .avPlayer:
             mpvEngine.stop()
-            fsEngine.stop()
             if !forceReload, avEngine.loadedURL == result.url,
                avEngine.player.currentItem != nil,
                avEngine.errorMessage == nil {
@@ -4079,7 +4003,6 @@ private struct InlineMiniPlayer: View {
             avEngine.play()
         case .mpv:
             avEngine.stop()
-            fsEngine.stop()
             mpvEngine.play()
             if !forceReload, sessionWasLoaded,
                mpvEngine.loadedURL == result.url,
@@ -4090,19 +4013,6 @@ private struct InlineMiniPlayer: View {
                 AppLogger.shared.log("DETAIL", "小窗切集加载(mpv) \(episodeTitle) host=\(URL(string: result.url)?.host ?? "local")")
             }
             mpvEngine.play()
-        case .fsPlayer:
-            avEngine.stop()
-            mpvEngine.stop()
-            fsEngine.play()
-            if !forceReload, sessionWasLoaded,
-               fsEngine.loadedURL == result.url,
-               fsEngine.errorMessage == nil {
-                if abs(fsEngine.currentTime - resume) > 3 { fsEngine.seek(to: resume) }
-            } else {
-                fsEngine.load(result: result, startAt: resume)
-                AppLogger.shared.log("DETAIL", "小窗切集加载(FSPlayer) \(episodeTitle) host=\(URL(string: result.url)?.host ?? "local")")
-            }
-            fsEngine.play()
         }
         armFirstFrameWatchdog(expectedKind: kind)
     }
@@ -4131,9 +4041,6 @@ private struct InlineMiniPlayer: View {
         case .mpv:
             stalledAtArm = (!mpvEngine.hasFileLoaded && duration == 0 && activeBufferedTime <= currentTime + 0.5)
             sinceLoad = mpvEngine.secondsSinceLoad
-        case .fsPlayer:
-            stalledAtArm = (!fsEngine.hasFileLoaded && duration == 0 && activeBufferedTime <= currentTime + 0.5 && fsEngine.downloadSpeed <= 10 * 1024)
-            sinceLoad = fsEngine.secondsSinceLoad
         }
         let alreadyWaited = stalledAtArm ? sinceLoad : 0
         firstFrameWatchdog = Task { @MainActor in
@@ -4164,12 +4071,8 @@ private struct InlineMiniPlayer: View {
                     speed = avEngine.downloadSpeed
                 case .mpv:
                     wants = mpvEngine.wantsToPlay
-                    noProgress = (!mpvEngine.hasFileLoaded && duration == 0 && activeBufferedTime <= currentTime + 0.5)
+                    noProgress = (!mpvEngine.hasFileLoaded && duration == 0 && activeBufferedTime <= currentTime + 0.5 && mpvEngine.downloadSpeed <= PlaybackSignals.progressSpeedThreshold)
                     speed = mpvEngine.downloadSpeed
-                case .fsPlayer:
-                    wants = fsEngine.wantsToPlay
-                    noProgress = (!fsEngine.hasFileLoaded && duration == 0 && activeBufferedTime <= currentTime + 0.5 && fsEngine.downloadSpeed <= 10 * 1024)
-                    speed = fsEngine.downloadSpeed
                 }
                 guard wants else { continuousNoProgress = 0; continue }
                 waited += 0.5
@@ -4184,16 +4087,19 @@ private struct InlineMiniPlayer: View {
                     && other != expectedKind
                     && !EngineFailureMemory.isKnownFailed(kind: other, result: result)
                 if canAutoSwitch, activeErrorMessage == nil {
+                    // 有速度不切引擎：只认连续无进展满预算（2026-12-27）。
                     let budget = PlaybackSignals.firstFrameBudget(
-                        kind: expectedKind, noProgress: noProgress,
-                        downloadSpeed: speed)
-                    if waited >= budget {
+                        kind: expectedKind, noProgress: true,
+                        downloadSpeed: 0)
+                    if speed <= PlaybackSignals.progressSpeedThreshold,
+                       continuousNoProgress >= budget {
                         autoFallbackToOtherEngine(
                             reason: noProgress ? "\(Int(budget))s 无进展" : "\(Int(budget))s 无首帧")
                         return
                     }
                 } else if activeErrorMessage == nil,
-                          waited >= (expectedKind == .avPlayer ? 20 : 22) {
+                          speed <= PlaybackSignals.progressSpeedThreshold,
+                          continuousNoProgress >= (expectedKind == .avPlayer ? 20 : 22) {
                     session.stopAll()
                     if onExhaustedEngines?() == true { return }
                     timeoutMessage = "加载超时：源站响应过慢或不支持断点续传（4K MP4 常见），请换一条线路或稍后重试。"

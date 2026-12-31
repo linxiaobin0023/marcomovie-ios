@@ -1,0 +1,46 @@
+{
+  "code": "'use strict';\nvar API = \"https://api.ffzyapi.com/api.php/provide/vod/\";\nvar HEADERS = {};\nvar CATEGORY_ACTION = \"detail\";\nvar LINE_ORDER = [];\nvar EPISODE_STRIDE = 100000;\n\nfunction str(v) {\n  if (v === null || v === undefined || typeof v === 'boolean') return '';\n  return String(v).trim();\n}\nfunction cleanText(v) {\n  var text = str(v);\n  if (!text) return '';\n  text = text.replace(/<[^>]+>/g, ' ')\n    .replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&')\n    .replace(/&lt;/g, '<').replace(/&gt;/g, '>')\n    .replace(/&quot;/g, '\"').replace(/&#39;/g, \"'\");\n  return text.split(/\\s+/).filter(function (p) { return p; }).join(' ');\n}\nfunction buildUrl(params) {\n  var parts = API.split('?');\n  var base = parts[0];\n  var query = {};\n  if (parts.length > 1) {\n    parts.slice(1).join('?').split('&').forEach(function (pair) {\n      if (!pair) return;\n      var idx = pair.indexOf('=');\n      var key = idx >= 0 ? pair.slice(0, idx) : pair;\n      var value = idx >= 0 ? pair.slice(idx + 1) : '';\n      try { query[decodeURIComponent(key)] = decodeURIComponent(value); }\n      catch (e) { query[key] = value; }\n    });\n  }\n  Object.keys(params).forEach(function (key) { query[key] = String(params[key]); });\n  var encoded = Object.keys(query).map(function (key) {\n    return encodeURIComponent(key) + '=' + encodeURIComponent(query[key]);\n  }).join('&');\n  return encoded ? base + '?' + encoded : base;\n}\nfunction fetchJson(params) {\n  var response = host.fetch({\n    url: buildUrl(params), method: 'GET',\n    headers: HEADERS, timeoutMs: 10000\n  });\n  if (!response || response.status === 0) {\n    throw new Error((response && response.error) || '接口请求失败');\n  }\n  if (!response.ok) throw new Error('接口 HTTP ' + response.status);\n  var root = JSON.parse(response.text || '{}');\n  if (Array.isArray(root)) return { list: root };\n  return root || {};\n}\nfunction listOf(root) {\n  if (Array.isArray(root.list)) return root.list;\n  if (Array.isArray(root.data)) return root.data;\n  return [];\n}\nfunction poster(v) {\n  var text = str(v);\n  if (text.indexOf('//') === 0) text = 'https:' + text;\n  return /^https?:\\/\\//.test(text) ? text : '';\n}\nfunction mapItem(dict) {\n  if (!dict || typeof dict !== 'object') return null;\n  var id = parseInt(str(dict.vod_id), 10);\n  var title = str(dict.vod_name);\n  if (!(id > 0) || !title) return null;\n  var remarks = str(dict.vod_remarks);\n  var tags = [remarks, str(dict.vod_year), str(dict.vod_area),\n              str(dict.type_name)].filter(function (p) { return p; });\n  var total = 0;\n  var matched = remarks.match(/(\\d+)\\s*集/);\n  if (matched) total = parseInt(matched[1], 10) || 0;\n  return {\n    id: id,\n    title: title,\n    cover: poster(dict.vod_pic),\n    tags: tags,\n    description: cleanText(dict.vod_content || dict.vod_blurb),\n    score: parseFloat(str(dict.vod_score)) || 0,\n    total_episodes: total,\n    is_finished: remarks.indexOf('完结') >= 0\n  };\n}\nfunction mapItems(root) {\n  return listOf(root).map(mapItem).filter(function (item) { return item; });\n}\nfunction pagination(root, page) {\n  return {\n    page: parseInt(str(root.page), 10) || page || 1,\n    pages: parseInt(str(root.pagecount), 10) || 0,\n    size: parseInt(str(root.limit), 10) || 24,\n    total: parseInt(str(root.total), 10) || 0\n  };\n}\nfunction playableUrl(hint) {\n  var text = str(hint);\n  var idx = text.lastIndexOf('$');\n  if (idx >= 0) {\n    var tail = text.slice(idx + 1).trim();\n    if (/^https?:\\/\\//.test(tail)) return tail;\n  }\n  return text;\n}\nfunction parseLines(dict) {\n  var fromRaw = str(dict.vod_play_from);\n  var urlRaw = str(dict.vod_play_url);\n  if (!urlRaw) return [];\n  var names = fromRaw ? fromRaw.split('$$$') : [];\n  var groups = urlRaw.split('$$$');\n  var lines = [];\n  groups.forEach(function (group, lineIndex) {\n    var name = str(names[lineIndex]) || ('线路' + (lineIndex + 1));\n    var episodes = [];\n    group.split('#').forEach(function (part) {\n      var segment = part.trim();\n      if (!segment) return;\n      var title = '';\n      var hint = segment;\n      var dollar = segment.indexOf('$');\n      if (dollar >= 0) {\n        title = segment.slice(0, dollar).trim();\n        hint = segment.slice(dollar + 1).trim();\n      }\n      if (!title) title = '第' + (episodes.length + 1) + '集';\n      var url = playableUrl(hint);\n      if (!/^https?:\\/\\//.test(url)) return;\n      episodes.push({ title: title, url: url });\n    });\n    if (episodes.length) lines.push({ name: name, episodes: episodes });\n  });\n  // 平铺后首集即详情自动播放目标：实测可拉清单的线路与 m3u8 线路优先。\n  function lineScore(line) {\n    var url = line.episodes[0] ? line.episodes[0].url.toLowerCase() : '';\n    if (url.indexOf('.m3u8') >= 0) return 0;\n    if (url.indexOf('.mp4') >= 0) return 1;\n    return 2;\n  }\n  return lines.map(function (line, index) {\n    var preferred = LINE_ORDER.indexOf(line.name);\n    return { line: line, index: index,\n             score: (preferred >= 0 ? preferred : 100 + lineScore(line)) };\n  }).sort(function (a, b) {\n    return a.score - b.score || a.index - b.index;\n  }).map(function (entry) { return entry.line; });\n}\nfunction flattenLines(lines) {\n  var result = [];\n  lines.forEach(function (line, lineIndex) {\n    line.episodes.forEach(function (episode, episodeIndex) {\n      result.push({\n        ep_num: lineIndex * EPISODE_STRIDE + episodeIndex + 1,\n        title: lines.length > 1 ? line.name + ' · ' + episode.title : episode.title,\n        url: episode.url\n      });\n    });\n  });\n  return result;\n}\nfunction detailDict(id) {\n  var root = fetchJson({ ac: 'detail', ids: id });\n  var list = listOf(root);\n  if (list.length && list[0] && typeof list[0] === 'object') return list[0];\n  if (root.vod_id !== undefined) return root;\n  throw new Error('详情接口没有返回条目');\n}\nfunction categoryPage(cate, page) {\n  var first = fetchJson({ ac: CATEGORY_ACTION, t: cate, pg: page });\n  var items = mapItems(first);\n  if (items.length || page > 1) {\n    return { items: items, pagination: pagination(first, page) };\n  }\n  var other = CATEGORY_ACTION === 'detail' ? 'list' : 'detail';\n  var second = fetchJson({ ac: other, t: cate, pg: page });\n  return { items: mapItems(second), pagination: pagination(second, page) };\n}\n\nmodule.exports = {\n  home: function (input) {\n    var root = fetchJson({ ac: 'list' });\n    return { items: mapItems(root), pagination: pagination(root, 1) };\n  },\n  category: function (input) {\n    return categoryPage(input.cate, Math.max(parseInt(input.page, 10) || 1, 1));\n  },\n  search: function (input) {\n    var keyword = str(input.q);\n    if (!keyword) throw new Error('搜索关键词为空');\n    var page = Math.max(parseInt(input.page, 10) || 1, 1);\n    var root = fetchJson({ ac: 'detail', wd: keyword, pg: page });\n    return { items: mapItems(root), pagination: pagination(root, page) };\n  },\n  detail: function (input) {\n    var dict = detailDict(input.id);\n    var item = mapItem(dict);\n    if (!item) throw new Error('详情接口没有返回条目');\n    var lines = parseLines(dict);\n    var flat = flattenLines(lines);\n    var maxEpisodes = 0;\n    lines.forEach(function (line) {\n      maxEpisodes = Math.max(maxEpisodes, line.episodes.length);\n    });\n    item.episodes = flat.map(function (episode) {\n      return { ep_num: episode.ep_num, title: episode.title };\n    });\n    item.total_episodes = Math.max(item.total_episodes || 0, maxEpisodes);\n    return item;\n  },\n  playback: function (input) {\n    var dict = detailDict(input.id);\n    var flat = flattenLines(parseLines(dict));\n    var ep = parseInt(input.ep, 10);\n    for (var i = 0; i < flat.length; i++) {\n      if (flat[i].ep_num === ep) {\n        return { video_url: flat[i].url, headers: HEADERS };\n      }\n    }\n    throw new Error('该集播放地址已变化，请重新进入详情');\n  }\n};\n",
+  "manifest": {
+    "author": "AI制作",
+    "capabilities": {
+      "category": true,
+      "detail": true,
+      "home": true,
+      "playback": true,
+      "search": true
+    },
+    "catalog": {
+      "channels": [
+        {
+          "id": "36",
+          "label": "短剧"
+        }
+      ]
+    },
+    "converted": {
+      "categoryAction": "detail",
+      "kind": "short-drama"
+    },
+    "description": "由 AI 按短剧模板制作：只保留短剧分类，接口直链播放。",
+    "id": "local.converted.808e9325a9b40dfa",
+    "name": "FFZY短剧（插件源）",
+    "network": {
+      "mediaOrigins": [
+        "https://vip.ffzy-play9.com",
+        "https://vod.ffzy-plays50.com",
+        "https://web.feifeiacc.vip"
+      ],
+      "origins": [
+        "https://api.ffzyapi.com"
+      ],
+      "releaseOrigins": [
+        "https://raw.githubusercontent.com"
+      ]
+    },
+    "update": {
+      "url": "https://raw.githubusercontent.com/linxiaobin0023/marcomovie-ios/main/sources/packages/local.converted.808e9325a9b40dfa.json"
+    },
+    "version": "1.0.1"
+  },
+  "schemaVersion": 1
+}

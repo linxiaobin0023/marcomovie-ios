@@ -1,38 +1,28 @@
 import Foundation
 
-/// 播放引擎种类。主力 AVPlayer + mpv，外加实验验证引擎 FSPlayer（FFmpeg 8.1.2 + Metal + VT 硬解）。
+/// 播放引擎种类。mpv 主力 + AVPlayer 兜底（HLS 仍走 AVPlayer）。
 enum PlayerEngineKind: String, CaseIterable {
     case avPlayer
     case mpv
-    case fsPlayer
 
     var displayName: String {
         switch self {
         case .avPlayer: return "AVPlayer"
         case .mpv: return "mpv"
-        case .fsPlayer: return "FSPlayer"
         }
     }
 }
 
 /// 按格式自动选引擎。
 ///
-/// AVPlayer 只可靠支持 HLS（m3u8）与 MP4/MOV 系封装；MKV/FLV/AVI/TS
-/// 等封装或其中的非系统编码（HEVC 10bit、AC3/DTS 音轨、外挂字幕）
-/// 交给 mpv。判定顺序：`PlayResult.format` 提示优先，其次 URL 路径
-/// 后缀（忽略 query）；都判不出来时默认 AVPlayer（无后缀直链多为
-/// HLS，AVPlayer 可嗅探；失败后用户可在播放页手动切 mpv/FSPlayer）。
+/// HLS（m3u8）走 AVPlayer（原生 PiP/AirPlay/后台音频）；MP4、网盘
+/// 大文件与 MKV/FLV/AVI/TS 等封装或其中的非系统编码（HEVC 10bit、
+/// AC3/DTS 音轨、外挂字幕）交给 mpv 主力。判定顺序：`PlayResult.format`
+/// 提示优先，其次 URL 路径后缀（忽略 query）；都判不出来时默认
+/// AVPlayer（无后缀直链多为 HLS，AVPlayer 可嗅探；失败后自动/手动切 mpv）。
 enum PlayerEngineSelection {
     static var isMPVAvailable: Bool {
         #if MM_MPV_ENGINE
-        return true
-        #else
-        return false
-        #endif
-    }
-
-    static var isFSAvailable: Bool {
-        #if MM_FS_ENGINE
         return true
         #else
         return false
@@ -43,48 +33,52 @@ enum PlayerEngineSelection {
     static var availableKinds: [PlayerEngineKind] {
         var kinds: [PlayerEngineKind] = [.avPlayer]
         if isMPVAvailable { kinds.append(.mpv) }
-        if isFSAvailable { kinds.append(.fsPlayer) }
         return kinds
     }
 
-    /// 自动兜底目标引擎（不改变现有 AVPlayer <-> mpv 基线；FSPlayer 失败回退 AVPlayer）。
+    /// 自动兜底目标引擎（AVPlayer <-> mpv 互兜）。
     static func fallbackKind(from current: PlayerEngineKind) -> PlayerEngineKind {
         switch current {
         case .avPlayer:
-            return isMPVAvailable ? .mpv : (isFSAvailable ? .fsPlayer : .avPlayer)
+            return isMPVAvailable ? .mpv : .avPlayer
         case .mpv:
-            return .avPlayer
-        case .fsPlayer:
             return .avPlayer
         }
     }
 
-    /// 手动轮换引擎（AVPlayer -> mpv -> FSPlayer -> AVPlayer）。
+    /// 手动轮换引擎（AVPlayer -> mpv -> AVPlayer）。
     static func nextManualKind(after current: PlayerEngineKind) -> PlayerEngineKind {
         let all = availableKinds
         guard all.count > 1, let idx = all.firstIndex(of: current) else { return current }
         return all[(idx + 1) % all.count]
     }
 
-    /// 按片源兜底：AVPlayer 明确不支持的容器/编码时，mpv 与 FSPlayer
-    /// 互为兜底，绝不把 mkv/REMUX 兜底到 AVPlayer 静默黑屏等看门狗。
-    /// AV 可播/未知时保持原基线（AV<->mpv、FS->AV）。
+    /// 按片源兜底：AVPlayer 明确不支持的容器/编码时，mpv 失败返回
+    /// mpv 自身（调用方走报错/换线路径），绝不把 mkv/REMUX 兜底到
+    /// AVPlayer 静默黑屏等看门狗。AV 可播/未知时保持 AV<->mpv 互兜。
     static func fallbackKind(from current: PlayerEngineKind,
                              for result: PlayResult,
                              streamInfo: VideoStreamInfo? = nil,
                              titleHint: String = "") -> PlayerEngineKind {
-        if case .unsupported = avPlayerSupport(for: result, streamInfo: streamInfo,
-                                               titleHint: titleHint) {
-            switch current {
-            case .avPlayer:
-                return isMPVAvailable ? .mpv : (isFSAvailable ? .fsPlayer : .avPlayer)
-            case .mpv:
-                return isFSAvailable ? .fsPlayer : .mpv
-            case .fsPlayer:
-                return isMPVAvailable ? .mpv : .fsPlayer
-            }
+        // 网盘 lease/直链容器未知（unknown）同样不兜 AV：4K HDR
+        // mp4 AV 直接 Cannot Open（2026-12-27 实测），mpv 失败不落 AV。
+        let isCloud = CloudRangeProxy.isChunkLeaseResult(result)
+            || CloudRangeProxy.isEligible(result: result)
+        let support = avPlayerSupport(for: result, streamInfo: streamInfo,
+                                      titleHint: titleHint)
+        if case .unsupported = support {
+        } else if isCloud, case .unknown = support {
+        } else {
+            return fallbackKind(from: current)
         }
-        return fallbackKind(from: current)
+        switch current {
+        case .avPlayer:
+            return isMPVAvailable ? .mpv : .avPlayer
+        case .mpv:
+            // AV 不支持且无其他可播引擎：返回自身，报错路径保持，
+            // 不落 AV 黑屏（调用方以 otherKind == kind 判定）。
+            return .mpv
+        }
     }
 
     /// AVPlayer 支持判定（纯逻辑，合成数据可测）。
@@ -152,7 +146,7 @@ enum PlayerEngineSelection {
             return .supported
         }
         // chunk lease 未带 format：上游容器未知（网盘大文件多为 mkv），
-        // 自动路由已走 mpv/FS，手动选 AV 必须先提示。
+        // 自动路由已走 mpv，手动选 AV 必须先提示。
         if CloudRangeProxy.isChunkLeaseResult(result) {
             return .unknown(reason: "网盘文件容器未知（大文件多为 MKV），AVPlayer 可能黑屏")
         }
@@ -172,8 +166,7 @@ enum PlayerEngineSelection {
                                      streamInfo: VideoStreamInfo? = nil,
                                      titleHint: String = "") -> ManualSwitchDecision {
         guard target == .avPlayer else { return .allow }
-        let suggested: PlayerEngineKind = isMPVAvailable ? .mpv
-            : (isFSAvailable ? .fsPlayer : .avPlayer)
+        let suggested: PlayerEngineKind = isMPVAvailable ? .mpv : .avPlayer
         guard suggested != .avPlayer else { return .allow }
         switch avPlayerSupport(for: result, streamInfo: streamInfo, titleHint: titleHint) {
         case .supported:
@@ -200,21 +193,21 @@ enum PlayerEngineSelection {
 
     static func preferredKind(for result: PlayResult,
                               preferMPV: Bool = AppStore.shared.settings.preferMPVPlayer,
-                              preferFS: Bool = AppStore.shared.settings.preferFSPlayer,
                               titleHint: String = "") -> PlayerEngineKind {
-        var base = basePreferredKind(for: result, preferMPV: preferMPV, preferFS: preferFS)
+        var base = basePreferredKind(for: result, preferMPV: preferMPV)
         // AV 明确不支持的容器/编码绝不自动落 AV（无后缀 mkv、REMUX
-        // 线索、format 与真实容器不一致时兜底），直走 mpv/FS。
+        // 线索、format 与真实容器不一致时兜底），直走 mpv。
         // lease 未带 format 时集名是唯一线索（.mkv/REMUX/TrueHD），
         // 调用方须传 titleHint，否则判定 unknown 兜底会落 AV 黑屏
         // （2026-12-23 小窗看门狗实测）。
         if base == .avPlayer,
            case .unsupported = avPlayerSupport(for: result, titleHint: titleHint) {
-            base = isMPVAvailable ? .mpv : (isFSAvailable ? .fsPlayer : .avPlayer)
+            base = isMPVAvailable ? .mpv : .avPlayer
         }
         // 已知失败组合不重试：同 host+格式类某引擎刚失败（如 mpv
         // m3u8 TLS 全灭），直接选另一引擎，省一轮失败等待。兜底目标
-        // 同样尊重 AV 不支持判定（mpv 失败的 mkv 兜 FS，不兜 AV）。
+        // 同样尊重 AV 不支持判定（mpv 失败的 mkv 不兜 AV，
+        // other == base 时下方守卫不切换、保持 mpv 报错路径）。
         let other = fallbackKind(from: base, for: result, titleHint: titleHint)
         if other != base,
            EngineFailureMemory.isKnownFailed(kind: base, result: result),
@@ -232,16 +225,12 @@ enum PlayerEngineSelection {
     }
 
     private static func basePreferredKind(for result: PlayResult,
-                                          preferMPV: Bool,
-                                          preferFS: Bool) -> PlayerEngineKind {
-        if preferFS, isFSAvailable {
-            return .fsPlayer
-        }
+                                          preferMPV: Bool) -> PlayerEngineKind {
         guard isMPVAvailable else { return .avPlayer }
 
-        // 网盘大文件（chunk lease / 网盘直链，非 HLS）：直走 mpv/FS
+        // 网盘大文件（chunk lease / 网盘直链，非 HLS）：直走 mpv
         // 吃多连接代理 + 大缓冲，跳过 AVPlayer 单连接白等。
-        // HLS 仍走 AV；preferMPV 语义保留；普通 mp4 路由不变。
+        // HLS 仍走 AV；preferMPV 语义保留。
         let isCloudResult = CloudRangeProxy.isChunkLeaseResult(result)
             || CloudAccelPolicy.policy(for: CloudProvider.detect(
                 url: URL(string: result.url) ?? URL(fileURLWithPath: "/"),
@@ -250,10 +239,6 @@ enum PlayerEngineSelection {
             let fmt = (result.format ?? "").lowercased()
             let ext = URL(string: result.url)?.pathExtension.lowercased() ?? ""
             if fmt != "m3u8", !fmt.contains("mpegurl"), ext != "m3u8" {
-                if preferMPV { return .mpv }
-                if (fmt.contains("mp4") || ext == "mp4"), isFSAvailable {
-                    return .fsPlayer
-                }
                 return .mpv
             }
         }
@@ -271,22 +256,23 @@ enum PlayerEngineSelection {
                 // HLS 还带 PiP/AirPlay。网盘特殊 UA 除外（见下）。
                 return hasNetdiskUA(result) ? .mpv : .avPlayer
             }
-            if avPlayerFormats.contains(format) || format.contains("mp4") {
-                if preferMPV { return .mpv }
-                // 首帧路由 A/B 结论（日志 n=39/44）：mp4 系 FS 中位首帧
-                // 2.06s 优于 mpv 2.83s，AV mp4 有有声无画/TLS 史；
-                // FS 硬解+PiP，失败看门狗回 AV。MOV/M4V 保持 AV 原生。
-                if format.contains("mp4"), isFSAvailable,
-                   AppStore.shared.settings.firstFrameRaceEnabled {
-                    return .fsPlayer
-                }
-                return .avPlayer
+            if format.contains("mp4") || format == "mov" || format == "m4v" {
+                // mp4/mov/m4v 直走 mpv 主力：同为 moov 尾部容器，
+                // AV 单连接探尾慢（2026-12-31 真机夸克 1.0GB
+                // E01.mov 等待 13s 无速率），mpv 吃多连接代理+
+                // 探针快路；失败由看门狗回 AV 兜底 PiP/AirPlay。
+                return .mpv
+            }
+            if avPlayerFormats.contains(format) {
+                return preferMPV ? .mpv : .avPlayer
             }
         }
         let parsedURL = URL(string: result.url)
         let ext = parsedURL?.pathExtension.lowercased() ?? ""
         if mpvFormats.contains(ext) { return .mpv }
         if ext == "m3u8" { return hasNetdiskUA(result) ? .mpv : .avPlayer }
+        // 无 format 提示的 .mp4/.mov/.m4v 直链同口径走 mpv。
+        if ext == "mp4" || ext == "mov" || ext == "m4v" { return .mpv }
         if preferMPV { return .mpv }
 
         // 无后缀或需强透传非浏览器 UA（如百度网盘 P2SP UA、Emby 直出流）交 mpv 避免 AVPlayer 403/探测失败。

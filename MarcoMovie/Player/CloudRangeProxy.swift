@@ -3,26 +3,22 @@ import Foundation
 import Network
 import UIKit
 
-// MARK: - 网盘大文件本地多连接 Range 代理（已接线三引擎）
+// MARK: - 网盘大文件本地多连接 Range 代理（已接线双引擎）
 //
 // 背景：用户反馈安卓版网盘（夸克/UC 等）播放可达 ~20MB/s、50GB 不卡，
 // iOS 版大容量片源只有 1~2MB/s。代码审计结论（2026-12-23 线B）：
 // - HLS 已有 HLSPrefetchProxy 做 4 并发分片预拉，但 isEligibleHLS 只认
-//   .m3u8/hls，网盘 mp4/mkv 直链完全绕过，三引擎均为单连接顺序拉流；
+//   .m3u8/hls，网盘 mp4/mkv 直链完全绕过，双引擎均为单连接顺序拉流；
 // - AVPlayer 首帧 preferredForwardBufferDuration 压到 0.5s 后恢复系统默认，
 //   单连接吞吐由系统与 CDN 单流限速决定，无并行；
 // - mpv cache=yes、demuxer-max-bytes=64MiB、readahead 首帧 5s 后 20s，
-//   仍是单条 HTTP 连接（http_persistent=0），缓冲再大也突破不了单流限速；
-// - FSPlayer 底层 FFmpeg 单连接顺序读，无缓冲参数暴露给 Swift 层。
+//   仍是单条 HTTP 连接（http_persistent=0），缓冲再大也突破不了单流限速。
 // 因此加速杠杆是「本地代理 + N 连接并行 Range 分片」，与安卓多连接
-// 下载器同理。三引擎不一致审计（2026-12-23 线A）：三引擎 load() 均经
-// PlaybackProxy.prepare 接入代理，FS 约 2MB/s 不是没接线，而是
-// (1) FS 读模式与代理调度互打：小块/探针读（mkv 尾部 Cues、seek）
-// 每次请求都 moveWindow 取消窗口外全部在途预取，当前片又与预取
-// 重复拉取（无 in-flight 合并），并行退化为单连接等整片；
-// (2) FS packet 队列默认上限小（见 FSRuntimeBridge 云盘档），
-// demux 读速被解码消费 pace 限住；(3) 浮层速率是 FS 引擎读速
-// （currentDownloadSpeed），不是代理上游流入，mpv 则根本不报速。
+// 下载器同理。双引擎 load() 均经 PlaybackProxy.prepare 接入代理；
+// 代理调度审计（2026-12-23 线A）发现：小块/探针读（mkv 尾部 Cues、
+// seek）每次请求都 moveWindow 取消窗口外全部在途预取，当前片又与
+// 预取重复拉取（无 in-flight 合并），并行退化为单连接等整片；浮层
+// 速率口径亦不统一（引擎读速 vs 代理上游流入）。
 // 修复：in-flight 合并、探针小 Range 快路且不抢主窗口、窗口移动
 // 不再取消在途（仅主窗口远跳时修剪非 serve 合并片）、预取计划按
 // 在途总数限流、代理吞吐计量统一浮层口径。线A实测校准：夸克 CDN 单连接硬封顶
@@ -33,8 +29,8 @@ import UIKit
 // 切引擎退化单连接根因（2026-12-23 线B同片实测）：手动切引擎复用
 // 同一 PlayResult 旧 lease 新建会话，再探针 bytes=0-0 时 jar chunk0
 // 已缓存、不再向上游发请求，捕获槽为空快速失败（18–136ms）→ 降级
-// 单连接透传 provider=unknown 约 2MB/s；冷启捕获成功时 FS 18.15、
-// mpv 28.63MB/s，引擎本身无问题。修复双防线：(1) lease 捕获结果
+// 单连接透传 provider=unknown 约 2MB/s；冷启捕获成功时 mpv
+// 28.63MB/s，引擎本身无问题。修复双防线：(1) lease 捕获结果
 // 内存缓存复用（key=lease 哈希，不落盘不打日志），同 lease 切引擎
 // 直接以已捕获直链+headers+__puus 重建多连接会话，不再探针旧
 // lease；(2) 无缓存时探针多偏移（head→tail→64MiB）绕开 jar 已
@@ -102,9 +98,13 @@ struct CloudAccelPolicy: Equatable {
             // 线A实测：单连接封顶 ~1.05MB/s，16 连接 16.59MB/s 线性；
             // 50GB REMUX 平均码率 ~9.8MB/s，16 起步、自适应至 24。
             // UC 无已存账号未实测，同框架同档（标注未实测）。
+            // 分片 1MiB（2026-12-27 真机调优假设，待模拟器实测）：
+            // 单连接封顶 ~1.05MB/s 时 2MiB 片整片等待 ~2s，慢连接
+            // 拖住顺序拼流的队头阻塞更久；1MiB 减半等待、预取窗
+            // 扩到 96MiB 保管线深度（缓存 128MiB 不变，防真机内存）。
             return CloudAccelPolicy(enabled: true, connections: 16, maxConnections: 24,
-                                    cellularConnections: 4, chunkBytes: 2 * mib,
-                                    prefetchWindowBytes: 64 * mib, cacheBytes: 128 * 1024 * 1024,
+                                    cellularConnections: 4, chunkBytes: 1 * mib,
+                                    prefetchWindowBytes: 96 * mib, cacheBytes: 128 * 1024 * 1024,
                                     passthroughHeaders: defaultPassthrough)
         case .baidu, .pan115, .aliyun:
             // 未实测（无已存账号）：同框架保守 8 连接，百度 netdisk UA 原样透传。
@@ -113,8 +113,10 @@ struct CloudAccelPolicy: Equatable {
                                     prefetchWindowBytes: 48 * mib, cacheBytes: 128 * 1024 * 1024,
                                     passthroughHeaders: defaultPassthrough)
         case .emby, .alist:
-            // 多为局域网/自建服务，单连接通常够快，2 连接避免打爆小服务器。
-            return CloudAccelPolicy(enabled: true, connections: 2, chunkBytes: 4 * mib,
+            // 多为局域网/自建服务，单连接通常够快，2 连接避免打爆
+            // 小服务器；maxConnections 同钉 2，自适应上探不越界。
+            return CloudAccelPolicy(enabled: true, connections: 2, maxConnections: 2,
+                                    chunkBytes: 4 * mib,
                                     prefetchWindowBytes: 32 * mib, cacheBytes: 64 * 1024 * 1024,
                                     passthroughHeaders: defaultPassthrough)
         case .unknown:
@@ -123,6 +125,99 @@ struct CloudAccelPolicy: Equatable {
                                     prefetchWindowBytes: 0, cacheBytes: 0,
                                     passthroughHeaders: defaultPassthrough)
         }
+    }
+}
+
+/// 网络路径档位：低数据（constrained）与蜂窝/热点
+/// （expensive）分开——此前两者合并压到 4 连接，真机
+/// WiFi 开低数据或走热点时恒 4 连接 ≈4MB/s（单连接封顶
+/// ~1.05MB/s），与用户真机「最快 4MB/s」吻合，且日志
+/// 不记档位无从诊断。现：低数据 4、蜂窝/热点 8、WiFi 全速，
+/// 档位随路径实时变化（会话中途切网不钉死创建时刻档位）。
+enum CloudPathKind: String, Equatable {
+    case wifi
+    case expensive   // 蜂窝 / 个人热点
+    case constrained // 低数据模式
+}
+
+/// 连接数自适应（纯逻辑，合成时间单测）。
+///
+/// 根因（2026-12-27 真机 4MB/s vs 模拟器峰值 29MB/s）：
+/// 旧实现只有 403/429 减半、没有上探恢复，maxConnections
+/// 是死代码——真机 CDN 对并行连接更敏感，一次限流把
+/// 16→8→4 后整场钉死 4 连接（≈4.2MB/s）；且在 4 连接时
+/// 再遇一次 403 直接整会话降级单连接。现：
+/// - 成功 streak 达标且距上次降档过冷却期 → +4 上探至档位上限；
+/// - 限流减半下限 2，不再一遇 403 就降级；连续限流无成功
+///   达阈值（直链过期形态）才降级单连接透传保可播。
+struct CloudAdaptiveConnections: Equatable {
+    private(set) var current: Int
+    private var successStreak = 0
+    private var consecutiveThrottles = 0
+    private var lastDowngradeAt: Double?
+
+    static let upProbeSuccessThreshold = 24
+    static let upProbeStep = 4
+    static let downgradeCooldown: Double = 20
+    static let throttleDegradeThreshold = 16
+    static let floor = 2
+
+    init(current: Int) {
+        self.current = max(current, 1)
+    }
+
+    /// 档位连接上限：WiFi=maxConnections，蜂窝/热点=
+    /// min(max, cellular×2)，低数据=cellular。
+    static func cap(policy: CloudAccelPolicy,
+                    pathKind: CloudPathKind) -> Int {
+        switch pathKind {
+        case .wifi:
+            return max(policy.maxConnections, 1)
+        case .expensive:
+            return max(min(policy.maxConnections,
+                           policy.cellularConnections * 2), 1)
+        case .constrained:
+            return max(min(policy.maxConnections,
+                           policy.cellularConnections), 1)
+        }
+    }
+
+    /// 记一次分片成功；触发上探时返回新连接数。
+    mutating func recordSuccess(now: Double, cap: Int) -> Int? {
+        consecutiveThrottles = 0
+        // 中途切到蜂窝/低数据：按实时 cap 收缩，不等限流。
+        if current > cap {
+            current = max(cap, 1)
+            successStreak = 0
+            return current
+        }
+        guard current < cap else {
+            successStreak = 0
+            return nil
+        }
+        if let lastDowngradeAt, now - lastDowngradeAt < Self.downgradeCooldown {
+            return nil
+        }
+        successStreak += 1
+        guard successStreak >= Self.upProbeSuccessThreshold else {
+            return nil
+        }
+        successStreak = 0
+        current = min(current + Self.upProbeStep, cap)
+        return current
+    }
+
+    /// 记一次限流（403/429/503）：减半（下限 floor），
+    /// 返回 (新连接数, 是否应整会话降级单连接)。
+    mutating func recordThrottle(now: Double) -> (current: Int, shouldDegrade: Bool) {
+        successStreak = 0
+        consecutiveThrottles += 1
+        lastDowngradeAt = now
+        if current > Self.floor {
+            current = max(current / 2, Self.floor)
+        }
+        return (current,
+                consecutiveThrottles >= Self.throttleDegradeThreshold)
     }
 }
 
@@ -563,7 +658,7 @@ protocol CloudFetchToken: AnyObject {
 
 extension URLSessionDataTask: CloudFetchToken {}
 
-/// 预取调度状态机：窗口移动不再取消在途任务——FS/AV 的探针读与
+/// 预取调度状态机：窗口移动不再取消在途任务——引擎探针读与
 /// seek 会在文件头尾间跳，旧实现每次请求取消窗口外全部预取，
 /// 并行管线被打穿退化单连接。仅当主窗口远跳且在途超限时，
 /// 由调用方 trimExcess 修剪远离新窗口且未被 serve 合并的片；
@@ -813,8 +908,10 @@ final class CloudRangeProxy {
         var contentType = "application/octet-stream"
         /// 上游不支持 Range / 限流时降级单连接透传（仍走代理保请求头）。
         var degraded = false
-        /// 当前连接数（403/429 减半降级，健康时可自适应上探）。
+        /// 当前连接数（与 adaptive.current 同步镜像，
+        /// 403/429 减半、健康 streak 上探恢复）。
         var currentConnections: Int
+        var adaptive: CloudAdaptiveConnections
         var downgrades = 0
         var capturedPuus: String?
         var bytesFetched: Int64 = 0
@@ -850,6 +947,8 @@ final class CloudRangeProxy {
             self.leaseURL = leaseURL
             self.cache = CloudChunkCache(maxBytes: policy.cacheBytes)
             self.currentConnections = policy.connections
+            self.adaptive = CloudAdaptiveConnections(
+                current: policy.connections)
         }
     }
 
@@ -874,7 +973,7 @@ final class CloudRangeProxy {
 
     private func nextWorkerSession(maxWorkers: Int) -> URLSession {
         stateLock.withLock {
-            let want = max(1, min(maxWorkers, 24))
+            let want = max(1, min(maxWorkers, 32))
             while workerSessions.count < want {
                 let cfg = URLSessionConfiguration.ephemeral
                 cfg.httpMaximumConnectionsPerHost = 1
@@ -912,7 +1011,7 @@ final class CloudRangeProxy {
         workerSessions.forEach { $0.invalidateAndCancel() }
     }
 
-    // MARK: 对外接口（接线时三引擎统一调用，形态对齐 HLSPrefetchProxy）
+    // MARK: 对外接口（接线时双引擎统一调用，形态对齐 HLSPrefetchProxy）
 
     /// 是否适合接入：远端 http(s) 非 HLS 直链 + 策略启用。
     static func isEligible(result: PlayResult, provider: CloudProvider? = nil) -> Bool {
@@ -961,19 +1060,29 @@ final class CloudRangeProxy {
         return nil
     }
 
-    /// 蜂窝/低数据降档：连接数压到策略 cellularConnections。
+    /// 起步连接数按当前路径档位压档；maxConnections 不钉死
+    /// （旧实现创建时刻蜂窝就把上限钉 4，中途切回 WiFi 也
+    /// 永远 4 连接）。上限由自适应按实时档位 cap 计算，
+    /// 切网后成功 streak 触发上探恢复。
+    static func effectivePolicy(_ policy: CloudAccelPolicy,
+                                pathKind: CloudPathKind) -> CloudAccelPolicy {
+        var p = policy
+        p.connections = min(p.connections,
+                            CloudAdaptiveConnections.cap(
+                                policy: policy, pathKind: pathKind))
+        return p
+    }
+
+    /// 兼容旧调用/单测的布尔形态（true 按低数据档）。
     static func effectivePolicy(_ policy: CloudAccelPolicy,
                                 expensiveOrConstrained: Bool) -> CloudAccelPolicy {
-        guard expensiveOrConstrained else { return policy }
-        var p = policy
-        p.connections = min(p.connections, p.cellularConnections)
-        p.maxConnections = min(p.maxConnections, p.cellularConnections)
-        return p
+        effectivePolicy(policy,
+                        pathKind: expensiveOrConstrained ? .constrained : .wifi)
     }
 
     /// 回环 URL 扩展名：format 提示优先（lease 无后缀时唯一线索），
     /// 其次直链后缀，白名单外回退 mp4。扩展名只影响引擎容器嗅探，
-    /// mpv/FS 按内容探测，AV 按扩展名判定（不支持容器已在选引擎层拦截）。
+    /// mpv 按内容探测，AV 按扩展名判定（不支持容器已在选引擎层拦截）。
     static func playbackExtension(format: String?, url: URL?) -> String {
         let known: Set<String> = ["mp4", "mkv", "mov", "m4v", "ts", "m2ts",
                                   "flv", "avi", "webm", "wmv", "mpg", "mpeg"]
@@ -1003,7 +1112,7 @@ final class CloudRangeProxy {
             if let cached = leaseCaptureCache.get(leaseKey) {
                 let policy = Self.effectivePolicy(
                     CloudAccelPolicy.policy(for: cached.provider),
-                    expensiveOrConstrained: NetworkPathGate.shared.isExpensiveOrConstrained)
+                    pathKind: NetworkPathGate.shared.pathKind)
                 let sid = makeSession(upstreamURL: cached.upstreamURL,
                                       headers: cached.headers.filter {
                                           policy.passthroughHeaders.contains($0.key.lowercased())
@@ -1028,7 +1137,7 @@ final class CloudRangeProxy {
             }
             let policy = Self.effectivePolicy(
                 CloudAccelPolicy.policy(for: .quark),
-                expensiveOrConstrained: NetworkPathGate.shared.isExpensiveOrConstrained)
+                pathKind: NetworkPathGate.shared.pathKind)
             let sid = makeSession(upstreamURL: url, headers: result.headers,
                                   provider: .unknown, policy: policy, leaseURL: url)
             if let session = lookup(sid) {
@@ -1046,7 +1155,7 @@ final class CloudRangeProxy {
         let p = provider ?? CloudProvider.detect(url: url, headers: result.headers)
         let policy = Self.effectivePolicy(
             CloudAccelPolicy.policy(for: p),
-            expensiveOrConstrained: NetworkPathGate.shared.isExpensiveOrConstrained)
+            pathKind: NetworkPathGate.shared.pathKind)
         let filtered = result.headers.filter {
             policy.passthroughHeaders.contains($0.key.lowercased())
         }
@@ -1100,7 +1209,7 @@ final class CloudRangeProxy {
         let provider = CloudProvider.detect(url: url, headers: headers)
         let policy = Self.effectivePolicy(
             CloudAccelPolicy.policy(for: provider),
-            expensiveOrConstrained: NetworkPathGate.shared.isExpensiveOrConstrained)
+            pathKind: NetworkPathGate.shared.pathKind)
         guard policy.enabled, let port = ensureStarted() else { return nil }
         let filtered = headers.filter {
             policy.passthroughHeaders.contains($0.key.lowercased())
@@ -1158,7 +1267,8 @@ final class CloudRangeProxy {
              leaseKeyHash: source.leaseKeyHash,
              captureReused: source.captureReused,
              degradedReason: source.degradedReason,
-             currentConnections: source.currentConnections)
+             currentConnections: source.currentConnections,
+             adaptive: source.adaptive)
         }
         let sid = makeSession(upstreamURL: snapshot.upstream,
                               headers: snapshot.headers,
@@ -1177,6 +1287,7 @@ final class CloudRangeProxy {
                 clone.degradedReason = snapshot.degradedReason
                 clone.currentConnections = snapshot.degraded
                     ? 1 : snapshot.currentConnections
+                clone.adaptive = snapshot.adaptive
             }
         }
         let ext = Self.playbackExtension(format: nil, url: snapshot.upstream)
@@ -1410,7 +1521,7 @@ final class CloudRangeProxy {
                                source: String) {
         let policy = Self.effectivePolicy(
             CloudAccelPolicy.policy(for: captured.provider),
-            expensiveOrConstrained: NetworkPathGate.shared.isExpensiveOrConstrained)
+            pathKind: NetworkPathGate.shared.pathKind)
         session.lock.withLock {
             session.upstreamURL = captured.upstreamURL
             session.headers = captured.headers.filter {
@@ -1419,6 +1530,8 @@ final class CloudRangeProxy {
             session.provider = captured.provider
             session.policy = policy
             session.currentConnections = policy.connections
+            session.adaptive = CloudAdaptiveConnections(
+                current: policy.connections)
             session.cache = CloudChunkCache(maxBytes: policy.cacheBytes)
             if let puus = captured.puus, !puus.isEmpty {
                 session.capturedPuus = puus
@@ -1613,7 +1726,7 @@ final class CloudRangeProxy {
             let conns = session.degraded ? 1 : session.currentConnections
             let reason = session.degraded
                 ? " degradedReason=\(session.degradedReason ?? "unknown")" : ""
-            return "网盘代理吞吐 provider=\(session.provider.rawValue) host=\(session.upstreamURL.host ?? "-") conns=\(conns)\(reason) MBps=\(String(format: "%.2f", mbps)) fetchedMiB=\(session.bytesFetched / 1024 / 1024)"
+            return "网盘代理吞吐 provider=\(session.provider.rawValue) host=\(session.upstreamURL.host ?? "-") conns=\(conns) inFlight=\(session.chunkFetches.count) path=\(NetworkPathGate.shared.pathKind.rawValue)\(reason) MBps=\(String(format: "%.2f", mbps)) fetchedMiB=\(session.bytesFetched / 1024 / 1024)"
         }
         if let logLine { AppLogger.shared.log("PLAYER", logLine) }
     }
@@ -1782,23 +1895,66 @@ final class CloudRangeProxy {
             if outcome.status == 206, rangeAligned, let data = outcome.data,
                Int64(data.count) == chunk.range.length {
                 session.cache.put(chunk.index, data: data)
+                // 健康 streak 上探：限流减半后靠成功恢复连接数
+                // （旧实现只降不升，maxConnections 是死代码，
+                // 真机一次限流整场钉死 4 连接 ≈4MB/s）。
+                let upProbed: Int? = session.lock.withLock {
+                    guard !session.degraded else { return nil }
+                    let cap = CloudAdaptiveConnections.cap(
+                        policy: session.policy,
+                        pathKind: NetworkPathGate.shared.pathKind)
+                    guard let newConns = session.adaptive.recordSuccess(
+                        now: ProcessInfo.processInfo.systemUptime,
+                        cap: cap) else { return nil }
+                    session.currentConnections = newConns
+                    return newConns
+                }
+                if let upProbed {
+                    AppLogger.shared.log("PLAYER",
+                        "网盘代理连接数调整至 \(upProbed) provider=\(session.provider.rawValue) path=\(NetworkPathGate.shared.pathKind.rawValue)")
+                }
                 self.finishChunkFetch(session: session, entry: entry, data: data)
                 return
             }
             let throttled = outcome.status == 403 || outcome.status == 429
                 || outcome.status == 503
-            if throttled, attempt < 2 {
-                let newConns: Int? = session.lock.withLock {
-                    guard session.currentConnections > 4 else { return nil }
-                    session.currentConnections = max(session.currentConnections / 2, 4)
-                    session.downgrades += 1
-                    return session.currentConnections
-                }
-                if let newConns {
+            if throttled {
+                // 限流先减半重试（下限 2），不再一遇 403 整会话
+                // 降级单连接；连续限流无成功达阈值（直链过期
+                // 形态）才降级。退避重试防限流期连打。
+                let verdict: (conns: Int, degrade: Bool) =
+                    session.lock.withLock {
+                        let result = session.adaptive.recordThrottle(
+                            now: ProcessInfo.processInfo.systemUptime)
+                        session.currentConnections = result.current
+                        session.downgrades += 1
+                        return (result.current, result.shouldDegrade)
+                    }
+                if !verdict.degrade, attempt < 4 {
                     AppLogger.shared.log("PLAYER",
-                        "网盘代理限流 status=\(outcome.status) provider=\(session.provider.rawValue)，连接数降档至 \(newConns) 重试")
-                    self.fetchChunkAttempt(session: session, chunk: chunk,
-                                           entry: entry, attempt: attempt + 1)
+                        "网盘代理限流 status=\(outcome.status) provider=\(session.provider.rawValue)，连接数降档至 \(verdict.conns) 重试 attempt=\(attempt + 1)")
+                    let delay = 0.3 * Double(attempt + 1)
+                    DispatchQueue.global(qos: .userInitiated)
+                        .asyncAfter(deadline: .now() + delay) {
+                            [weak self, weak session] in
+                            guard let self, let session else { return }
+                            // 等待期间被修剪取消则不再重试。
+                            let stillCurrent = session.lock.withLock {
+                                session.chunkFetches[chunk.index] === entry
+                                    && !session.cancelled
+                            }
+                            guard stillCurrent else { return }
+                            self.fetchChunkAttempt(
+                                session: session, chunk: chunk,
+                                entry: entry, attempt: attempt + 1)
+                        }
+                    return
+                }
+                if !verdict.degrade {
+                    // 本片重试耗尽但会话未判死：只失败本片，
+                    // 引擎重请求时再拉，不拖整会话降级。
+                    self.finishChunkFetch(session: session, entry: entry,
+                                          data: nil)
                     return
                 }
             }
@@ -2166,7 +2322,7 @@ final class CloudRangeProxy {
     }
 }
 
-// MARK: - 三引擎统一入口
+// MARK: - 双引擎统一入口
 
 /// 播放代理协调：网盘多连接优先，HLS 预拉其次，互斥。
 /// 关闭 cloudAccelEnabled 时网盘 0 介入（lease/直链走旧路径）。
@@ -2180,7 +2336,7 @@ enum PlaybackProxy {
     static func prepare(for result: PlayResult, startAt: Double) -> Prepared {
         // 302 交棒已注册的回环云盘 URL：克隆会话归本引擎所有
         // （stop/load 时 cancel），cloud 标记与速率口径随之生效；
-        // 旧实现原样透传且 sessionId=nil，FS 大缓冲/mpv 大 demuxer/
+        // 旧实现原样透传且 sessionId=nil，mpv 大 demuxer/
         // AV 前向缓冲与网盘速率全不触发，会话也无人回收。
         if let existingSid = CloudRangeProxy.cloudSessionId(fromLoopbackURL: result.url),
            let cloned = CloudRangeProxy.shared.cloneSession(existingSid) {
@@ -2208,8 +2364,8 @@ enum PlaybackProxy {
     }
 
     /// 浮层速率口径统一（纯逻辑）：代理流入优先并标注「网盘加速」，
-    /// 无代理流入回退引擎读速标注「引擎缓冲」——旧实现 FS 显示引擎
-    /// 读速、AV 显示 accessLog、mpv 不显示，三引擎不可比。
+    /// 无代理流入回退引擎读速标注「引擎缓冲」——旧实现 AV 显示
+    /// accessLog、mpv 不显示，双引擎不可比。
     static func resolveSpeed(proxyRate: Double?,
                              engineRate: Double) -> (rate: Double, label: String) {
         if let proxyRate, proxyRate > 0 {

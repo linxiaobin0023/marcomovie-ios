@@ -97,7 +97,15 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
     /// 口径统一：网盘会话显示代理上游流入（标注网盘加速），
     /// 否则 accessLog 累计字节差分平滑（标注引擎缓冲）。
     private(set) var downloadSpeed: Double {
-        get { timeline.downloadSpeed }
+        // 看门狗口径：网盘代理上游流入也算加载速度。首帧前
+        // 引擎 timeline 速率常为 0（mpv 无 cache 事件），只认
+        // timeline 会把多连接正在拉流的大文件误判无进展切引擎
+        // （2026-12-27 模拟器 2.5GB 夸克 7s 切 AV 实测）。
+        get {
+            let proxy = cloudProxyActive
+                ? (PlaybackProxy.cloudThroughput(sessionId: hlsProxySessionId) ?? 0) : 0
+            return max(timeline.downloadSpeed, proxy)
+        }
         set { timeline.updateDownloadSpeed(newValue) }
     }
 
@@ -781,7 +789,7 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.loadGeneration == generation else { return }
             self.player.currentItem?.preferredForwardBufferDuration =
-                self.cloudProxyActive ? 15 : 0
+                self.cloudProxyActive ? 30 : 0
         }
         bufferRestoreWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: work)
@@ -808,6 +816,14 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
                                               selected: option == selected))
                 }
             }
+            if result.contains(where: { $0.kind == .subtitle }) {
+                let anySelected = result.contains {
+                    $0.kind == .subtitle && $0.selected
+                }
+                result.append(PlayerTrack(id: "subtitle-off", kind: .subtitle,
+                                          title: "关闭字幕",
+                                          selected: !anySelected))
+            }
             let snapshot = result
             await MainActor.run { [weak self] in
                 guard let self, self.loadGeneration == generation else { return }
@@ -816,15 +832,26 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
         }
     }
 
+    /// 外挂字幕加载后关内封轨，防双显（用户可在轨道页重选）。
+    func disableEmbeddedSubtitles() {
+        selectTrack(PlayerTrack(id: "subtitle-off", kind: .subtitle,
+                                title: "关闭字幕", selected: true))
+    }
+
     func selectTrack(_ track: PlayerTrack) {
         guard let item = player.currentItem else { return }
         let characteristic: AVMediaCharacteristic = track.kind == .audio ? .audible : .legible
         let asset = item.asset
         Task { @MainActor [weak self] in
-            guard let group = try? await asset.loadMediaSelectionGroup(for: characteristic),
-                  let idx = Int(track.id.split(separator: "-").last ?? ""),
-                  group.options.indices.contains(idx) else { return }
-            item.select(group.options[idx], in: group)
+            guard let group = try? await asset.loadMediaSelectionGroup(for: characteristic)
+            else { return }
+            if track.id.hasSuffix("-off") {
+                item.select(nil, in: group)
+            } else {
+                guard let idx = Int(track.id.split(separator: "-").last ?? ""),
+                      group.options.indices.contains(idx) else { return }
+                item.select(group.options[idx], in: group)
+            }
             self?.refreshTracks()
         }
     }
@@ -1015,8 +1042,8 @@ final class AVPlayerEngine: ObservableObject, PlayerEngine {
                     // 提前清除会让加载转圈消失、黑屏无状态（用户反馈）。
                     if self.hasFirstFrame && self.isBuffering { self.isBuffering = false }
                     if self.firstFrameLogged {
-                        // 缓冲已健康，提前恢复前向缓冲（网盘线 15s 抗抖动）。
-                        item.preferredForwardBufferDuration = self.cloudProxyActive ? 15 : 0
+                        // 缓冲已健康，提前恢复前向缓冲（网盘线 30s 抗抖动，吃满多连接流入）。
+                        item.preferredForwardBufferDuration = self.cloudProxyActive ? 30 : 0
                     }
                 }
             },

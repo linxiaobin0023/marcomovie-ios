@@ -1,0 +1,155 @@
+{
+  "id": "local.converted.7292e7a4c5d134a8",
+  "name": "FFZY影视（插件源）",
+  "version": "1.0.1",
+  "author": "AI制作",
+  "description": "由 AI 按影视模板制作：分类、搜索、详情直链播放。",
+  "network": {
+    "origins": [
+      "https://api.ffzyapi.com"
+    ],
+    "mediaOrigins": [
+      "https://setup.ffzy-ting.com",
+      "https://super.ffzy-online6.com",
+      "https://vip.ffzy-online1.com",
+      "https://vip.ffzy-online3.com",
+      "https://vip.ffzy-online5.com",
+      "https://vip.ffzy-play5.com",
+      "https://vip.ffzy-play9.com",
+      "https://vip.ffzy-plays.com",
+      "https://vod.feifei-kan.com",
+      "https://vod.ffzy-bofang.com",
+      "https://vod.ffzy-plays50.com",
+      "https://web.feifeiacc.vip"
+    ],
+    "releaseOrigins": [
+      "https://raw.githubusercontent.com"
+    ]
+  },
+  "capabilities": {
+    "home": true,
+    "category": true,
+    "search": true,
+    "detail": true,
+    "playback": true
+  },
+  "catalog": {
+    "channels": [
+      {
+        "id": "6",
+        "label": "动作片"
+      },
+      {
+        "id": "7",
+        "label": "喜剧片"
+      },
+      {
+        "id": "8",
+        "label": "爱情片"
+      },
+      {
+        "id": "9",
+        "label": "科幻片"
+      },
+      {
+        "id": "10",
+        "label": "恐怖片"
+      },
+      {
+        "id": "11",
+        "label": "剧情片"
+      },
+      {
+        "id": "12",
+        "label": "战争片"
+      },
+      {
+        "id": "13",
+        "label": "国产剧"
+      },
+      {
+        "id": "14",
+        "label": "香港剧"
+      },
+      {
+        "id": "15",
+        "label": "韩国剧"
+      },
+      {
+        "id": "16",
+        "label": "欧美剧"
+      },
+      {
+        "id": "20",
+        "label": "记录片"
+      },
+      {
+        "id": "21",
+        "label": "台湾剧"
+      },
+      {
+        "id": "22",
+        "label": "日本剧"
+      },
+      {
+        "id": "23",
+        "label": "海外剧"
+      },
+      {
+        "id": "24",
+        "label": "泰国剧"
+      },
+      {
+        "id": "25",
+        "label": "大陆综艺"
+      },
+      {
+        "id": "26",
+        "label": "港台综艺"
+      },
+      {
+        "id": "27",
+        "label": "日韩综艺"
+      },
+      {
+        "id": "28",
+        "label": "欧美综艺"
+      },
+      {
+        "id": "29",
+        "label": "国产动漫"
+      },
+      {
+        "id": "30",
+        "label": "日韩动漫"
+      },
+      {
+        "id": "31",
+        "label": "欧美动漫"
+      },
+      {
+        "id": "32",
+        "label": "港台动漫"
+      },
+      {
+        "id": "33",
+        "label": "海外动漫"
+      },
+      {
+        "id": "34",
+        "label": "伦理片"
+      },
+      {
+        "id": "36",
+        "label": "短剧"
+      }
+    ]
+  },
+  "converted": {
+    "kind": "cms-json",
+    "categoryAction": "detail"
+  },
+  "update": {
+    "url": "https://raw.githubusercontent.com/linxiaobin0023/marcomovie-ios/main/sources/packages/local.converted.7292e7a4c5d134a8.json"
+  }
+}

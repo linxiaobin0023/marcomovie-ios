@@ -41,7 +41,7 @@ protocol ShortDramaPrewarming: AnyObject {
 /// 首段分片预拉策略（纯逻辑，单测覆盖）：当前集首帧后且缓冲
 /// 健康持续达阈值才启动；Wi-Fi 拉首 3 片/4MB 软上限，蜂窝与
 /// unknown 只拉首片/1MB，低数据不拉。HLS 经本地代理预建会话，
-/// 播放接管后三引擎复用缓存；非 HLS 直链只 Range 拉头部热
+/// 播放接管后双引擎复用缓存；非 HLS 直链只 Range 拉头部热
 /// CDN/连接，引擎不复用该数据（如实标注，不算分片命中）。
 enum ShortDramaSegmentPrefetchPolicy {
     struct Plan: Equatable {

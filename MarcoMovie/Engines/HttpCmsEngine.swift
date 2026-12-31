@@ -17,6 +17,8 @@ final class HttpCmsEngine: SourceEngine {
 
     func home(config: SourceConfig) async throws -> (categories: [MediaCategory], items: [MediaItem]) {
         let data = try await fetch(config: config, query: [("ac", "list")])
+        SourceFilterDefinitionStore.shared.record(
+            SourceFilterParser.parse(data: data), for: config)
         let result = try CmsParser.parseHome(data: data)
         AppLogger.shared.log(logTag, "home 源=\(config.name) 分类=\(result.categories.count) 条目=\(result.items.count)")
         if result.categories.isEmpty && result.items.isEmpty {
@@ -25,17 +27,29 @@ final class HttpCmsEngine: SourceEngine {
         return result
     }
 
+    var supportsRemoteFilter: Bool { true }
+
     func category(config: SourceConfig, categoryId: String, page: Int) async throws -> [MediaItem] {
+        try await category(config: config, categoryId: categoryId,
+                           page: page, extend: [:])
+    }
+
+    func category(config: SourceConfig, categoryId: String, page: Int,
+                  extend: [String: String]) async throws -> [MediaItem] {
         let pg = max(page, 1)
+        // 筛选条件作查询参数传给 CMS（class/area/year 等，
+        // 安卓 remoteValues 同口径）；站点忽略时首页本地核对兜底。
+        let ext = extend.sorted { $0.key < $1.key }
+            .map { ($0.key, $0.value) }
         if SourceHealthTracker.shared.prefersCmsListAction(sourceId: config.id) {
-            let data = try await fetch(config: config, query: [("ac", "list"), ("t", categoryId), ("pg", String(pg))])
+            let data = try await fetch(config: config, query: [("ac", "list"), ("t", categoryId), ("pg", String(pg))] + ext)
             let items = try CmsParser.parseList(data: data)
             if !items.isEmpty || pg > 1 {
                 AppLogger.shared.log(logTag, "category(ac=list直连) 源=\(config.name) t=\(categoryId) pg=\(pg) 条目=\(items.count)")
                 return items
             }
             // 若该站点恢复支持 ac=detail，回退探测一次。
-            if let detailData = try? await fetch(config: config, query: [("ac", "detail"), ("t", categoryId), ("pg", String(pg))]),
+            if let detailData = try? await fetch(config: config, query: [("ac", "detail"), ("t", categoryId), ("pg", String(pg))] + ext),
                let detailItems = try? CmsParser.parseList(data: detailData),
                !detailItems.isEmpty {
                 SourceHealthTracker.shared.markCmsListAction(sourceId: config.id, useList: false)
@@ -44,7 +58,7 @@ final class HttpCmsEngine: SourceEngine {
             return items
         }
         do {
-            let data = try await fetch(config: config, query: [("ac", "detail"), ("t", categoryId), ("pg", String(pg))])
+            let data = try await fetch(config: config, query: [("ac", "detail"), ("t", categoryId), ("pg", String(pg))] + ext)
             let items = try CmsParser.parseList(data: data)
             if !items.isEmpty || pg > 1 {
                 AppLogger.shared.log(logTag, "category 源=\(config.name) t=\(categoryId) pg=\(pg) 条目=\(items.count)")
@@ -56,9 +70,9 @@ final class HttpCmsEngine: SourceEngine {
             // ac=detail 返回了非预期内容（如错误页），同样改用 ac=list 重试。
             AppLogger.shared.log(logTag, "category ac=detail 解析失败（\(message)），改用 ac=list 重试 t=\(categoryId)")
         }
-        let data = try await fetch(config: config, query: [("ac", "list"), ("t", categoryId), ("pg", String(pg))])
+        let data = try await fetch(config: config, query: [("ac", "list"), ("t", categoryId), ("pg", String(pg))] + ext)
         let items = try CmsParser.parseList(data: data)
-        if !items.isEmpty {
+        if !items.isEmpty, extend.isEmpty {
             SourceHealthTracker.shared.markCmsListAction(sourceId: config.id, useList: true)
         }
         AppLogger.shared.log(logTag, "category(ac=list) 源=\(config.name) t=\(categoryId) pg=\(pg) 条目=\(items.count)")

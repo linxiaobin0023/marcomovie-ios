@@ -19,6 +19,48 @@ enum HomeRefreshFeedback: Equatable {
     }
 }
 
+/// 首页快照 SWR 静默刷新处置策略（2026-12-31 用户批准：冷启动先出
+/// 本地快照海报墙、后台静默刷新、刷新失败保留旧内容）。
+/// fresh/stale 快照冷启动都走静默刷新（旧实现 fresh 直接零网络，
+/// 5 分钟内冷启永远看不到源站更新）；刷新失败与空结果一律保留
+/// 在屏旧内容；内容未变只刷新快照时间戳、不重排界面，避免用户
+/// 已滚到下方时海报墙跳变/Hero 轮播重置。
+enum HomeSnapshotRefreshPolicy {
+    enum Decision: Equatable {
+        /// 用新结果替换在屏内容并落盘快照。
+        case apply
+        /// 保留在屏旧内容（失败/空结果），不闪空、不报错。
+        case retainDisplayed
+        /// 内容未变：只刷新快照时间戳，界面零重排。
+        case refreshTimestampOnly
+    }
+
+    static func decide(hasDisplayedSnapshot: Bool,
+                       fetchedItemsEmpty: Bool,
+                       contentUnchanged: Bool) -> Decision {
+        guard hasDisplayedSnapshot else { return .apply }
+        if fetchedItemsEmpty { return .retainDisplayed }
+        if contentUnchanged { return .refreshTimestampOnly }
+        return .apply
+    }
+
+    /// 隔离后新结果与在屏内容是否完全一致（分类+条目全字段）。
+    static func contentUnchanged(newCategories: [MediaCategory],
+                                 newItems: [MediaItem],
+                                 displayedCategories: [MediaCategory],
+                                 displayedItems: [MediaItem]) -> Bool {
+        newCategories == displayedCategories && newItems == displayedItems
+    }
+}
+
+/// 分类海报区实测高度（高度锁定防切分类塌陷弹起，见 categorySwipeArea）。
+private struct HomePagerHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+
 /// Hero 文案去重纯逻辑：源数据常把类型重复塞进 meta 与标签串
 /// （如 meta「电视剧」+ 标签串再来「电视剧」，或「剧情·剧情」），
 /// 展示层按序去重、标签串再剔除已在 meta 行出现的词；
@@ -140,6 +182,41 @@ struct HomeView: View {
     @State private var homeItems: [MediaItem]
     @State private var items: [MediaItem]
     @State private var selectedCategoryId: String? = nil // nil = 推荐
+    /// 分类左右滑真分页（2026-12-27 整改）：拖动中当前页随
+    /// 手指移动、相邻页同屏滑入，松手吸附动画落定或回弹。
+    /// 不用 TabView 分页装网格：分页页高=网格全高（数万 pt）
+    /// 会让 LazyVGrid 全量实例化、上拉页脚 onAppear 误触发
+    /// 自动翻到最后一页、页高变化还会让分页自行跳类
+    /// （2026-12-27 模拟器实测）。单网格仍留在外层纵滚里
+    /// （懒加载/页脚哨兵口径不变），分页器只做横向偏移+
+    /// 相邻页预览（首 24 条、只读、无页脚哨兵、状态隔离），
+    /// 落定后才切分类加载真实页。邻页落定后懒预取首屏，
+    /// 拖动时预览即真实条目、落定无跳变。
+    /// 海报区高度锁定下限（封顶约一屏防深滚后留大片空白/空态沉底）：切分类
+    /// 清屏/骨架期间不塌陷（塌陷再撑开正是「向上弹起」），
+    /// 内容落定且未筛选时才按实测收。
+    @State private var lockedGridHeight: CGFloat = 520
+    /// 双击分类条/标题行或点「筛选」展开（安卓 InlineFilters）。
+    @State private var showFilterPanel = false
+    @State private var filterSelection = HomeFilterSelection()
+    /// 筛选维度缓存：展开时按已加载条目提取一次，面板打开
+    /// 期间条目变化（上拉续页）才重提，避免每次 body 求值
+    /// 对数百条目全量拆词统计（Hero 定时器也会触发重绘）。
+    @State private var filterDimensions = HomeFilterDimensions()
+    /// 源站筛选定义（home/category 响应 filters，按分类 id）。
+    @State private var remoteFilterDefinitions:
+        [String: [SourceFilterDefinition]] = [:]
+    /// 当前分类已请求的源站筛选传参；与选择组装出的 extend
+    /// 不同才重拉（排序/本地维度变化不打源站）。
+    @State private var appliedExtend: [String: String] = [:]
+    /// 相邻页预览条目（键=分类 id，推荐用 recommendPageId）：
+    /// 只存首屏条目供拖动同屏预览，不参与真实页状态。
+    @State private var neighborPreviews: [String: [MediaItem]] = [:]
+    @State private var neighborPrefetchTask: Task<Void, Never>? = nil
+    /// 当前页实测高度（邻页预览同高裁剪，拖动不撑高整区）。
+    @State private var measuredGridHeight: CGFloat = 520
+
+    private static let recommendPageId = "__recommend__"
     @State private var isLoading = false
     @State private var hasLoaded: Bool
     @State private var errorMessage: String? = nil
@@ -384,6 +461,13 @@ struct HomeView: View {
         recommendPage = 0
         recommendHasMore = true
         loadMoreFailed = false
+        // 切源/清屏后旧筛选不带进新源（维度资料已换）。
+        appliedExtend = [:]
+        filterSelection.clear()
+        showFilterPanel = false
+        remoteFilterDefinitions = [:]
+        neighborPreviews = [:]
+        neighborPrefetchTask?.cancel()
     }
 
     var body: some View {
@@ -477,48 +561,39 @@ struct HomeView: View {
                             .mmReadableContentWidth(regularMaxWidth: MMDesign.Layout.readableContentMaxWidth)
                             .padding(.top, 30)
                             .padding(.bottom, 14)
+                            // 双击标题行展开/收起筛选（海报卡双击与
+                            // 单击进详情冲突，入口放分类条/标题行/
+                            // 「筛选」chip，见 categoryBar）。
+                            .onTapGesture(count: 2) { toggleFilterPanel() }
                         categoryBar
                             .mmReadableContentWidth(regularMaxWidth: MMDesign.Layout.readableContentMaxWidth)
-                        Group {
-                            if (isLoading || !hasLoaded) && activeItems.isEmpty {
-                                MMSkeletonGrid().mmReadableContentWidth(regularMaxWidth: MMDesign.Layout.readableContentMaxWidth).padding(.top, 18)
-                            } else if activeItems.isEmpty, let loadFailure {
-                                EmptyStateView(title: "加载失败",
-                                               message: loadFailure,
-                                               systemImage: "wifi.exclamationmark",
-                                               actionTitle: "重试") {
-                                    Task { await retryLoad() }
-                                }
-                                .frame(minHeight: 300)
-                            } else if activeItems.isEmpty,
-                                      ShortDramaIsolationPolicy
-                                        .isDedicatedShortDramaSource(store.currentSource) {
-                                // 专用短剧源整源隔离出首页：明示去向，
-                                // 不假装无内容（首页剧集/短剧 Tab 分工）。
-                                EmptyStateView(title: "这是短剧源",
-                                               message: "首页是剧集模式，短剧请到第二个 Tab 观看；也可切换到其它源看影视剧。",
-                                               systemImage: "rectangle.stack.badge.play")
-                                    .frame(minHeight: 300)
-                            } else if activeItems.isEmpty {
-                                EmptyStateView(title: "暂无内容",
-                                               message: "当前源没有返回条目，下拉刷新重试。",
-                                               systemImage: "film")
-                                    .frame(minHeight: 300)
-                            } else if let source = itemsSource {
-                                MediaGrid(items: activeItems, isShortDrama: { item in
-                                    ShortDramaIsolationPolicy.isShortDramaForm(
-                                        item: item, source: source,
-                                        categoryName: activeCategoryName)
-                                }) { item in
-                                    DetailView(item: item, source: source)
-                                }
-                                .mmReadableContentWidth(regularMaxWidth: MMDesign.Layout.readableContentMaxWidth)
-                                .padding(.top, 18)
-                                loadMoreFooter
+                        if showFilterPanel {
+                            HomeFilterPanel(
+                                dimensions: filterDimensions,
+                                definitions: currentFilterDefinitions,
+                                channelNote: filterChannelNote,
+                                selection: $filterSelection) {
+                                showFilterPanel = false
                             }
+                            .mmReadableContentWidth(regularMaxWidth: MMDesign.Layout.readableContentMaxWidth)
+                            .padding(.top, 12)
+                            .transition(MMDesign.Motion.reduceMotion
+                                        ? .opacity
+                                        : .opacity.combined(
+                                            with: .offset(y: -6)))
                         }
-                        .mmAnimation(MMDesign.Motion.fade, value: isLoading)
-                        .mmAnimation(MMDesign.Motion.fade, value: selectedCategoryId)
+                        // 分类左右滑：海报区横滑切换推荐/电影/
+                        // 电视剧…，分类条同步；高度锁定不清屏
+                        // 塌陷，整区不再向上弹起。
+                        categorySwipeArea(activeItems: activeItems,
+                                          activeCategoryName: activeCategoryName)
+                            .padding(.top, 18)
+                        // 上拉页脚必须是 LazyVStack 独立子项：
+                        // 塞进网格容器会随容器实例化立即
+                        // onAppear，自动翻页到最后一页。
+                        if !activeItems.isEmpty {
+                            loadMoreFooter
+                        }
                     }
                 }
                 .padding(.bottom, MMDesign.Layout.pageBottomInset)
@@ -548,25 +623,34 @@ struct HomeView: View {
             }
             .task(id: sourceIdentity) {
                 if initialSeedSourceIdentity == sourceIdentity {
-                    let wasFresh = initialSeedFresh
-                    let wasStale = initialSeedStale
+                    let hasSnapshot = initialSeedFresh || initialSeedStale
                     initialSeedSourceIdentity = nil
                     initialSeedFresh = false
                     initialSeedStale = false
-                    if wasFresh {
-                        // init() 已同步命中 fresh 缓存：零重复写 @State、零首页网络请求；
-                        // 延后把未落盘的首两屏海报补写进 BingTVPosterThumbs，供下次秒出。
+                    if hasSnapshot {
+                        // 快照已在 init() 同步上屏（秒开海报墙）：先补齐
+                        // 筛选定义/邻页/首屏海报预取，再后台静默刷新
+                        // （fresh/stale 同口径，0.8s 延后避首帧抢资源；
+                        // 失败/空结果保留旧墙，内容未变零重排）。
+                        refreshFilterDefinitions()
+                        prefetchNeighbors()
                         let urls = Array(homeItems.prefix(18).map(\.posterURL))
                             + Self.homeHistoryRecords(from: store)
                                 .prefix(6).map(\.item.posterURL)
+                        let heroURL = homeItems.first {
+                            PosterView.normalizedURL($0.posterURL) != nil
+                        }?.posterURL
                         Task.detached(priority: .utility) {
                             try? await Task.sleep(nanoseconds: 500_000_000)
                             PosterImageLoader.shared.prefetch(urls: urls)
+                            // Hero 大图 960 档单独预取落盘，下次冷启直接高清。
+                            PosterImageLoader.shared.prefetch(urls: [heroURL],
+                                                             maxPixel: 960)
                         }
-                        return
                     }
-                    // stale 或 miss 都跳过二次同步盘查，直接走网络（stale 走 0.8s 延后静默刷新）。
-                    await reload(force: false, seedState: wasStale ? .staleDisplayed : .knownMiss)
+                    // 快照/miss 都跳过二次同步盘查：快照走静默刷新，miss 走正常加载。
+                    await reload(force: false,
+                                 seedState: hasSnapshot ? .snapshotDisplayed : .knownMiss)
                 } else {
                     restoreCache()
                     await reload()
@@ -651,6 +735,308 @@ struct HomeView: View {
                 UIAccessibility.post(notification: .announcement,
                                      argument: feedback.text)
             }
+        }
+        // 筛选面板打开期间条目变化（上拉续页/切分类）重提维度；
+        // 关闭时不算，展开瞬间在 toggleFilterPanel 提取。
+        .onChange(of: items.count) { _ in
+            if showFilterPanel {
+                filterDimensions = HomeFilterPolicy
+                    .dimensions(from: visibleItems)
+            }
+        }
+        // 筛选选择变化：组装出的源站传参变了才重拉分类
+        // （远程通道）；排序/本地核对维度即时本地生效。
+        .onChange(of: filterSelection) { selection in
+            handleFilterSelectionChange(selection)
+        }
+    }
+
+    /// 当前分类的源站筛选定义（分类专属优先，通配兜底）。
+    private var currentFilterDefinitions: [SourceFilterDefinition] {
+        guard let categoryId = selectedCategoryId else { return [] }
+        return remoteFilterDefinitions[categoryId]
+            ?? remoteFilterDefinitions["*"] ?? []
+    }
+
+    private var supportsRemoteFilter: Bool {
+        guard let source = store.currentSource else { return false }
+        return EngineRegistry.shared.engine(for: source)
+            .supportsRemoteFilter
+    }
+
+    /// 面板通道明示：源站筛选/本地筛选不混称。
+    private var filterChannelNote: String {
+        if selectedCategoryId == nil {
+            return "推荐页按已加载影片资料本地筛选 · 进入分类可请求源站筛选"
+        }
+        if !currentFilterDefinitions.isEmpty {
+            return "源站筛选 · 点选实时刷新，同时按已加载资料核对"
+        }
+        if supportsRemoteFilter {
+            return "已请求源站筛选（类型 / 地区 / 年份）· 同时按已加载资料核对，排序本地"
+        }
+        return "本地筛选 · 按已加载影片资料，当前源未提供筛选接口"
+    }
+
+    private func handleFilterSelectionChange(
+        _ selection: HomeFilterSelection) {
+        guard let categoryId = selectedCategoryId,
+              let category = visibleCategories
+                .first(where: { $0.id == categoryId })
+        else { return }
+        let extend = HomeFilterPolicy.extend(
+            selection: selection,
+            definitions: currentFilterDefinitions,
+            supportsRemote: supportsRemoteFilter)
+        guard extend != appliedExtend else { return }
+        appliedExtend = extend
+        categoryTask?.cancel()
+        categoryTask = Task {
+            await loadCategory(category, extend: extend)
+        }
+    }
+
+    /// 刷新源站筛选定义缓存到界面状态（引擎解析 home/category
+    /// 时已写入定义仓，此处按当前源同步读取）。
+    private func refreshFilterDefinitions() {
+        guard let source = store.currentSource else { return }
+        remoteFilterDefinitions = SourceFilterDefinitionStore.shared
+            .definitions(for: source)
+    }
+
+    private func toggleFilterPanel() {
+        if !showFilterPanel {
+            filterDimensions = HomeFilterPolicy
+                .dimensions(from: visibleItems)
+        }
+        withMMAnimation(MMDesign.Motion.spring) {
+            showFilterPanel.toggle()
+        }
+    }
+
+    /// 全部可滑分类 id：推荐 + 首页分类（短剧分类已隔离不进首页）。
+    private var swipeCategoryIds: [String?] {
+        [nil] + ShortDramaIsolationPolicy
+            .homeCategories(visibleCategories, source: store.currentSource)
+            .map { Optional($0.id) }
+    }
+
+    /// 海报区真分页：当前页随手指移动、相邻页同屏滑入，
+    /// 松手吸附落定才切分类（分类条同步揭示）。单网格仍在
+    /// 外层纵滚（LazyVGrid 懒实例化/页脚哨兵口径不变），
+    /// 相邻页只渲染首屏预览（只读、无页脚、不可点），
+    /// 不全量实例化、不自动翻页、不自行跳类。
+    private func categorySwipeArea(activeItems: [MediaItem],
+                                   activeCategoryName: String?) -> some View {
+        let ids = swipeCategoryIds
+        let index = ids.firstIndex(of: selectedCategoryId) ?? 0
+        let previousId: String?? = index > 0 ? ids[index - 1] : nil
+        let nextId: String?? = index + 1 < ids.count
+            ? ids[index + 1] : nil
+        return HomeCategoryPager(
+            hasPrevious: previousId != nil,
+            hasNext: nextId != nil,
+            onCommit: { offset in swipeCategory(offset: offset) },
+            content: {
+                categoryContent(activeItems: activeItems,
+                                activeCategoryName: activeCategoryName)
+                    .frame(minHeight: lockedGridHeight, alignment: .top)
+                    .background(GeometryReader { geo in
+                        Color.clear.preference(
+                            key: HomePagerHeightKey.self,
+                            value: geo.size.height)
+                    })
+                    .onPreferenceChange(HomePagerHeightKey.self) {
+                        measured in
+                        guard measured > 0 else { return }
+                        if abs(measured - measuredGridHeight) > 1 {
+                            measuredGridHeight = measured
+                        }
+                        // 只长不缩（封顶 760≈一屏）：加载中/筛选
+                        // 生效时缩高会让整区上弹；内容落定且未
+                        // 筛选时才按实测收。
+                        let capped = min(measured, 760)
+                        if capped > lockedGridHeight {
+                            lockedGridHeight = capped
+                        } else if !isLoading, !activeItems.isEmpty,
+                                  !filterSelection.isActive,
+                                  abs(capped - lockedGridHeight) > 1 {
+                            lockedGridHeight = capped
+                        }
+                    }
+            },
+            previous: {
+                neighborPreview(pageId: previousId ?? nil)
+            },
+            next: {
+                neighborPreview(pageId: nextId ?? nil)
+            })
+        // 不给容器 accessibilityLabel（会吞海报卡子元素），
+        // 分类切换对 VoiceOver 由分类条 chip 承担。
+    }
+
+    /// 相邻页预览：首 24 条只读网格，与当前页同高裁剪；
+    /// 未预取到时骨架占位（落定后真实页加载，不假装有内容）。
+    @ViewBuilder
+    private func neighborPreview(pageId: String?) -> some View {
+        let key = pageId ?? Self.recommendPageId
+        let previewItems = pageId == nil
+            ? Array(visibleHomeItems.prefix(24))
+            : Array((neighborPreviews[key] ?? []).prefix(24))
+        Group {
+            if previewItems.isEmpty {
+                MMSkeletonGrid()
+                    .mmReadableContentWidth(
+                        regularMaxWidth: MMDesign.Layout
+                            .readableContentMaxWidth)
+            } else if let source = itemsSource ?? homeSource {
+                let categoryName = visibleCategories
+                    .first(where: { $0.id == pageId })?.name
+                MediaGrid(items: previewItems, isShortDrama: { item in
+                    ShortDramaIsolationPolicy.isShortDramaForm(
+                        item: item, source: source,
+                        categoryName: categoryName)
+                }) { _ in EmptyView() }
+                .mmReadableContentWidth(
+                    regularMaxWidth: MMDesign.Layout
+                        .readableContentMaxWidth)
+            }
+        }
+        .frame(maxWidth: .infinity,
+               minHeight: lockedGridHeight,
+               maxHeight: max(measuredGridHeight, lockedGridHeight),
+               alignment: .top)
+        .clipped()
+    }
+
+    /// 落定后懒预取相邻页首屏（缓存优先、延后 0.8s 不抢
+    /// 当前页渲染/海报解码、只取左右各一页）：拖动时预览
+    /// 即真实条目。切源/切分类取消旧预取，结果按源校验。
+    private func prefetchNeighbors() {
+        neighborPrefetchTask?.cancel()
+        guard let source = store.currentSource else { return }
+        let ids = swipeCategoryIds
+        guard let index = ids.firstIndex(of: selectedCategoryId)
+        else { return }
+        let targets: [String] = [index - 1, index + 1]
+            .filter { ids.indices.contains($0) }
+            .compactMap { ids[$0] }
+            .filter { neighborPreviews[$0]?.isEmpty ?? true }
+        guard !targets.isEmpty else { return }
+        neighborPrefetchTask = Task {
+            try? await Task.sleep(nanoseconds: 800_000_000)
+            guard !Task.isCancelled, isStillCurrent(source) else {
+                return
+            }
+            for categoryId in targets {
+                guard !Task.isCancelled, isStillCurrent(source)
+                else { return }
+                if let cached = await HomeDataCache.shared
+                    .lookupCategoryAsync(source: source,
+                                         categoryId: categoryId).value,
+                   !cached.isEmpty {
+                    let name = visibleCategories
+                        .first(where: { $0.id == categoryId })?.name
+                    neighborPreviews[categoryId] = Array(
+                        ShortDramaIsolationPolicy.homeItems(
+                            cached, source: source,
+                            categoryName: name).prefix(24))
+                    continue
+                }
+                let engine = EngineRegistry.shared.engine(for: source)
+                guard let fetched = try? await AsyncTimeout.run(
+                        seconds: 20, operation: {
+                            try await engine.category(
+                                config: source,
+                                categoryId: categoryId, page: 1)
+                        }),
+                      !Task.isCancelled, isStillCurrent(source)
+                else { continue }
+                let name = visibleCategories
+                    .first(where: { $0.id == categoryId })?.name
+                let isolated = ShortDramaIsolationPolicy.homeItems(
+                    fetched, source: source, categoryName: name)
+                if !fetched.isEmpty {
+                    HomeDataCache.shared.storeCategory(
+                        source: source, categoryId: categoryId,
+                        items: isolated)
+                }
+                neighborPreviews[categoryId] = Array(
+                    isolated.prefix(24))
+            }
+        }
+    }
+
+    /// 横滑吸附落定切到相邻分类（不循环：首类右滑/末类
+    /// 左滑橡皮筋回弹，分页器已阻尼）。
+    private func swipeCategory(offset: Int) {
+        let ids = swipeCategoryIds
+        guard ids.count > 1,
+              let current = ids.firstIndex(of: selectedCategoryId)
+        else { return }
+        let target = current + offset
+        guard ids.indices.contains(target) else { return }
+        selectCategory(id: ids[target])
+    }
+
+    /// 当前分类内容：筛选先作用于已加载条目（本地过滤+排序），
+    /// 筛空给明示空态+清除入口，不与「暂无内容」混同。
+    @ViewBuilder
+    private func categoryContent(activeItems: [MediaItem],
+                                 activeCategoryName: String?) -> some View {
+        let displayed = HomeFilterPolicy.apply(activeItems,
+                                               selection: filterSelection)
+        if (isLoading || !hasLoaded) && activeItems.isEmpty {
+            MMSkeletonGrid().mmReadableContentWidth(regularMaxWidth: MMDesign.Layout.readableContentMaxWidth)
+        } else if activeItems.isEmpty, let loadFailure {
+            EmptyStateView(title: "加载失败",
+                           message: loadFailure,
+                           systemImage: "wifi.exclamationmark",
+                           actionTitle: "重试") {
+                Task { await retryLoad() }
+            }
+            .frame(minHeight: 300)
+        } else if activeItems.isEmpty,
+                  ShortDramaIsolationPolicy
+                    .isDedicatedShortDramaSource(store.currentSource) {
+            // 专用短剧源整源隔离出首页：明示去向，
+            // 不假装无内容（首页剧集/短剧 Tab 分工）。
+            EmptyStateView(title: "这是短剧源",
+                           message: "首页是剧集模式，短剧请到第二个 Tab 观看；也可切换到其它源看影视剧。",
+                           systemImage: "rectangle.stack.badge.play")
+                .frame(minHeight: 300)
+        } else if activeItems.isEmpty, filterSelection.isActive,
+                  !appliedExtend.isEmpty {
+            // 源站筛选返回空：明示是筛选结果为空而非分类无内容。
+            EmptyStateView(title: "没有符合筛选的影片",
+                           message: "源站按当前条件没有返回条目，调整或清除筛选再看。",
+                           systemImage: "line.3.horizontal.decrease.circle",
+                           actionTitle: "清除筛选") {
+                filterSelection.clear()
+            }
+            .frame(minHeight: 300)
+        } else if activeItems.isEmpty {
+            EmptyStateView(title: "暂无内容",
+                           message: "当前源没有返回条目，下拉刷新重试。",
+                           systemImage: "film")
+                .frame(minHeight: 300)
+        } else if displayed.isEmpty {
+            EmptyStateView(title: "没有符合筛选的影片",
+                           message: "已加载的 \(activeItems.count) 部里没有匹配的，调整或清除筛选再看。",
+                           systemImage: "line.3.horizontal.decrease.circle",
+                           actionTitle: "清除筛选") {
+                filterSelection.clear()
+            }
+            .frame(minHeight: 300)
+        } else if let source = itemsSource {
+            MediaGrid(items: displayed, isShortDrama: { item in
+                ShortDramaIsolationPolicy.isShortDramaForm(
+                    item: item, source: source,
+                    categoryName: activeCategoryName)
+            }) { item in
+                DetailView(item: item, source: source)
+            }
+            .mmReadableContentWidth(regularMaxWidth: MMDesign.Layout.readableContentMaxWidth)
         }
     }
 
@@ -1044,42 +1430,87 @@ struct HomeView: View {
     // MARK: - 分类横滑
 
     private var categoryBar: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: Theme.spacingS) {
-                chip(title: "推荐", isSelected: selectedCategoryId == nil) {
-                    categoryTask?.cancel()
-                    loadGeneration += 1
-                    resetLoadMore()
-                    isLoading = false
-                    loadFailure = nil
-                    withMMAnimation(MMDesign.Motion.spring) {
-                        selectedCategoryId = nil
-                        categoryPage = 1
-                        categoryHasMore = false
-                        recommendPage = 0
-                        recommendHasMore = true
-                        loadMoreFailed = false
-                        // 首页戳不是当前源时不拿旧 homeItems 冒充推荐。
-                        if homeStampIsCurrent {
-                            items = homeItems
-                            itemsStamp = homeStamp
-                        } else {
-                            items = []
-                            itemsStamp = nil
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: Theme.spacingS) {
+                    // 筛选入口 chip（安卓 InlineFilters entryChip）：
+                    // 点按展开/收起，生效时明示项数；双击分类条
+                    // 任意处同样展开（simultaneous 不吞 chip 点按）。
+                    chip(title: filterSelection.activeCount > 0
+                         ? "筛选 · \(filterSelection.activeCount)"
+                         : "筛选",
+                         isSelected: showFilterPanel
+                            || filterSelection.isActive) {
+                        toggleFilterPanel()
+                    }
+                    chip(title: "推荐", isSelected: selectedCategoryId == nil) {
+                        selectCategory(id: nil)
+                    }
+                    .id(Self.recommendPageId)
+                    // 资源隔离：短剧分类整架不进首页分类栏，
+                    // 短剧分类只在短剧 Tab 召回。
+                    ForEach(ShortDramaIsolationPolicy.homeCategories(
+                        visibleCategories, source: store.currentSource)) { category in
+                        chip(title: category.name,
+                             isSelected: selectedCategoryId == category.id) {
+                            selectCategory(id: category.id)
                         }
+                        .id(category.id)
                     }
                 }
-                // 资源隔离：短剧分类整架不进首页分类栏，
-                // 短剧分类只在短剧 Tab 召回。
-                ForEach(ShortDramaIsolationPolicy.homeCategories(
-                    visibleCategories, source: store.currentSource)) { category in
-                    chip(title: category.name, isSelected: selectedCategoryId == category.id) {
-                        categoryTask?.cancel()
-                        categoryTask = Task { await loadCategory(category) }
-                    }
+                .padding(.horizontal, MMDesign.Space.page)
+            }
+            .simultaneousGesture(TapGesture(count: 2).onEnded {
+                toggleFilterPanel()
+            })
+            // 横滑切分类时分类条跟随揭示选中 chip（最小滚动，
+            // 不居中切字）；点 chip 本身不触发额外滚动动画打架——
+            // selectedCategoryId 同值时 onChange 不发。
+            .onChange(of: selectedCategoryId) { categoryId in
+                withMMAnimation(MMDesign.Motion.snappy) {
+                    proxy.scrollTo(categoryId ?? Self.recommendPageId,
+                                   anchor: nil)
                 }
             }
-            .padding(.horizontal, MMDesign.Space.page)
+        }
+    }
+
+    /// 选分类统一入口（点分类条/海报区横滑共用）：同分类重复
+    /// 选不重拉（双击分类条展开筛选时第一击会落到 chip 上）；
+    /// 切分类清筛选（维度资料随分类换，旧条件多半筛空）。
+    /// 转场方向按分类序位差定（点条跳类也按方向滑入）。
+    private func selectCategory(id: String?) {
+        guard id != selectedCategoryId else { return }
+        // 先清已请求传参再清选择：onChange 组装 extend 为空
+        // 与 appliedExtend 相等，不误重拉旧分类。
+        appliedExtend = [:]
+        filterSelection.clear()
+        if let id {
+            guard let category = visibleCategories
+                .first(where: { $0.id == id }) else { return }
+            categoryTask?.cancel()
+            categoryTask = Task { await loadCategory(category) }
+        } else {
+            categoryTask?.cancel()
+            loadGeneration += 1
+            resetLoadMore()
+            isLoading = false
+            loadFailure = nil
+            selectedCategoryId = nil
+            categoryPage = 1
+            categoryHasMore = false
+            recommendPage = 0
+            recommendHasMore = true
+            loadMoreFailed = false
+            // 首页戳不是当前源时不拿旧 homeItems 冒充推荐。
+            if homeStampIsCurrent {
+                items = homeItems
+                itemsStamp = homeStamp
+            } else {
+                items = []
+                itemsStamp = nil
+            }
+            prefetchNeighbors()
         }
     }
 
@@ -1161,7 +1592,7 @@ struct HomeView: View {
     private func retryLoad() async {
         if let categoryId = selectedCategoryId,
            let category = visibleCategories.first(where: { $0.id == categoryId }) {
-            await loadCategory(category)
+            await loadCategory(category, extend: appliedExtend)
         } else {
             await reload(force: true)
         }
@@ -1169,7 +1600,8 @@ struct HomeView: View {
 
     private enum InitialSeedState {
         case none
-        case staleDisplayed
+        /// 冷启动快照已上屏（fresh/stale 同口径）：只做后台静默刷新。
+        case snapshotDisplayed
         case knownMiss
     }
 
@@ -1184,8 +1616,10 @@ struct HomeView: View {
             hasLoaded = true
             return
         }
-        // SWR 二级缓存（键带配置指纹）：fresh 秒出零网络；stale 先秒出再静默刷新。
-        var hasDisplayedCache = (seedState == .staleDisplayed)
+        // SWR 二级缓存（键带配置指纹）：会话内切回 fresh 秒出零网络；
+        // stale 先秒出再静默刷新。冷启动快照（seedState）不走此查，
+        // fresh/stale 都已上屏并在下方静默刷新。
+        var hasDisplayedCache = (seedState == .snapshotDisplayed)
         if !force && seedState == .none {
             let lookup = await LocalCache.shared.lookupAsync(
                 namespace: "home",
@@ -1210,6 +1644,11 @@ struct HomeView: View {
         }
         // 在屏内容不是本源本配置的（切源/改配后无缓存）：先清再载，
         // 旧内容不挂新源名下。stale 已上屏时戳已是本源，不误清。
+        // 冷启动静默刷新启动前用户已切到分类：放弃本次刷新，
+        // 不把人拽回推荐（分类加载自带 SWR）。
+        if seedState == .snapshotDisplayed, selectedCategoryId != nil {
+            return
+        }
         if !homeStampIsCurrent {
             clearContent()
         }
@@ -1220,7 +1659,7 @@ struct HomeView: View {
                 hasLoaded = true
             }
         }
-        // 命中 stale 缓存已秒出首屏时，静默刷新延后 0.8s 再发起，
+        // 快照已秒出首屏时，静默刷新延后 0.8s 再发起，
         // 避免冷启首秒就和首屏渲染/海报解码抢 CPU 与网络（尤其是 CSP 源需点火 JVM）。
         if hasDisplayedCache {
             try? await Task.sleep(nanoseconds: 800_000_000)
@@ -1238,16 +1677,46 @@ struct HomeView: View {
             // 代际+源+指纹三校验：切源/改配/新刷新后旧结果整批丢弃。
             guard generation == loadGeneration, isStillCurrent(source) else { return }
             lastReloadFailed = false
-            // 空结果不覆盖已有海报（源站偶发空返回 != 真没内容）。
-            if result.items.isEmpty, !visibleHomeItems.isEmpty {
+            // 静默刷新处置（HomeSnapshotRefreshPolicy）：空结果不覆盖
+            // 已有海报（源站偶发空返回 != 真没内容）；内容未变只刷新
+            // 快照时间戳、界面零重排（不打断滚动/Hero 轮播）。
+            let isolatedCategories = ShortDramaIsolationPolicy
+                .homeCategories(result.categories, source: source)
+            let isolatedItems = ShortDramaIsolationPolicy
+                .homeItems(result.items, source: source)
+            let decision = HomeSnapshotRefreshPolicy.decide(
+                hasDisplayedSnapshot: !visibleHomeItems.isEmpty,
+                fetchedItemsEmpty: isolatedItems.isEmpty,
+                contentUnchanged: HomeSnapshotRefreshPolicy.contentUnchanged(
+                    newCategories: isolatedCategories,
+                    newItems: isolatedItems,
+                    displayedCategories: visibleCategories,
+                    displayedItems: visibleHomeItems))
+            switch decision {
+            case .retainDisplayed:
                 loadFailure = nil
                 return
+            case .refreshTimestampOnly:
+                loadFailure = nil
+                HomeDataCache.shared.storeHome(
+                    source: source,
+                    categories: isolatedCategories,
+                    items: isolatedItems)
+                AppLogger.shared.log("HOME", "源 \(source.name) 静默刷新内容未变，仅刷新快照时间戳")
+                return
+            case .apply:
+                break
             }
             applyHomeResult(source: source, categories: result.categories, items: result.items, persist: true)
             let prefetchURLs = Array(homeItems.prefix(18).map(\.posterURL))
                 + Self.homeHistoryRecords(from: store)
                     .prefix(6).map(\.item.posterURL)
             PosterImageLoader.shared.prefetch(urls: prefetchURLs)
+            PosterImageLoader.shared.prefetch(
+                urls: [homeItems.first {
+                    PosterView.normalizedURL($0.posterURL) != nil
+                }?.posterURL],
+                maxPixel: 960)
             AppLogger.shared.log("HOME", "源 \(source.name) 首页加载完成: 分类 \(result.categories.count) / 条目 \(result.items.count) 隔离后分类 \(categories.count) / 条目 \(homeItems.count) \(Int(elapsedMs))ms")
         } catch {
             let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000
@@ -1285,6 +1754,9 @@ struct HomeView: View {
         loadFailure = nil
         items = isolatedItems
         itemsStamp = homeStamp
+        refreshFilterDefinitions()
+        neighborPreviews[Self.recommendPageId] = Array(
+            isolatedItems.prefix(24))
         if persist {
             HomeDataCache.shared.storeHome(source: source, categories: isolatedCategories, items: isolatedItems)
         } else {
@@ -1293,9 +1765,14 @@ struct HomeView: View {
             HomeDataCache.shared.categories = isolatedCategories
             HomeDataCache.shared.items = isolatedItems
         }
+        prefetchNeighbors()
     }
 
-    private func loadCategory(_ category: MediaCategory) async {
+    /// 加载分类首屏。extend 非空为源站筛选请求：跳过未筛选
+    /// 缓存、结果不写分类缓存（防筛选结果冒充整类），
+    /// 失败保留在屏条目由本地核对兜底并明示失败。
+    private func loadCategory(_ category: MediaCategory,
+                              extend: [String: String] = [:]) async {
         guard let source = store.currentSource else { return }
         // 资源隔离防线：短剧分类/专用短剧源不经首页加载
         // （分类栏已不展示，此处挡旧选中态/重试路径）。
@@ -1306,14 +1783,25 @@ struct HomeView: View {
         let generation = loadGeneration
         let categoryStamp = stamp(for: source, categoryId: category.id)
         resetLoadMore()
-        withMMAnimation(MMDesign.Motion.spring) { selectedCategoryId = category.id }
+        appliedExtend = extend
+        selectedCategoryId = category.id
         categoryPage = 1
         categoryHasMore = false
         loadMoreFailed = false
         loadFailure = nil
 
         var hasDisplayedCache = false
-        switch await HomeDataCache.shared.lookupCategoryAsync(source: source, categoryId: category.id) {
+        // 筛选请求不读未筛选缓存；在屏已有本分类条目时保留
+        // 上屏（本地核对先行），源站结果回来再替换，不闪骨架。
+        let cacheLookup: CacheLookup<[MediaItem]> = extend.isEmpty
+            ? await HomeDataCache.shared.lookupCategoryAsync(
+                source: source, categoryId: category.id)
+            : .miss
+        if !extend.isEmpty, itemsStamp == categoryStamp,
+           !items.isEmpty {
+            hasDisplayedCache = true
+        }
+        switch cacheLookup {
         case .fresh(let cached) where !cached.isEmpty:
             guard !Task.isCancelled, generation == loadGeneration,
                   selectedCategoryId == category.id,
@@ -1323,6 +1811,9 @@ struct HomeView: View {
             itemsStamp = categoryStamp
             categoryHasMore = true
             isLoading = false
+            neighborPreviews[category.id] = Array(items.prefix(24))
+            refreshFilterDefinitions()
+            prefetchNeighbors()
             return
         case .stale(let cached) where !cached.isEmpty:
             guard !Task.isCancelled, generation == loadGeneration,
@@ -1335,9 +1826,12 @@ struct HomeView: View {
             isLoading = false
             hasDisplayedCache = true
         default:
-            // 切分类先清屏：无本分类缓存时不留上一分类内容冒充。
-            items = []
-            itemsStamp = nil
+            if !hasDisplayedCache {
+                // 切分类先清屏：无本分类缓存时不留上一分类
+                // 内容冒充（邻页预览已同屏滑入，落定骨架衔接）。
+                items = []
+                itemsStamp = nil
+            }
         }
 
         if !hasDisplayedCache { isLoading = true }
@@ -1348,7 +1842,9 @@ struct HomeView: View {
         do {
             let engine = EngineRegistry.shared.engine(for: source)
             let fetched = try await AsyncTimeout.run(seconds: 20) {
-                try await engine.category(config: source, categoryId: category.id, page: 1)
+                try await engine.category(config: source,
+                                          categoryId: category.id,
+                                          page: 1, extend: extend)
             }
             let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000
             SourceHealthTracker.shared.record(sourceId: source.id, elapsedMs: elapsedMs, succeeded: !fetched.isEmpty)
@@ -1359,19 +1855,23 @@ struct HomeView: View {
             let isolated = ShortDramaIsolationPolicy.homeItems(
                 fetched, source: source, categoryName: category.name)
             if !fetched.isEmpty {
-                HomeDataCache.shared.storeCategory(source: source, categoryId: category.id, items: isolated)
+                if extend.isEmpty {
+                    HomeDataCache.shared.storeCategory(source: source, categoryId: category.id, items: isolated)
+                    neighborPreviews[category.id] = Array(
+                        isolated.prefix(24))
+                }
                 PosterImageLoader.shared.prefetch(urls: isolated.prefix(12).map(\.posterURL))
             }
+            refreshFilterDefinitions()
             // 空分类显示空态，不能留上一分类内容冒充；仅当已上屏的是
             // 本分类 stale 缓存时保留（SWR 静默刷新不闪空）。
             if !fetched.isEmpty || !hasDisplayedCache {
-                withMMAnimation(MMDesign.Motion.spring) {
-                    items = isolated
-                    itemsStamp = categoryStamp
-                }
+                items = isolated
+                itemsStamp = categoryStamp
             }
             categoryHasMore = !fetched.isEmpty
             loadFailure = nil
+            prefetchNeighbors()
         } catch {
             guard !Task.isCancelled, generation == loadGeneration,
                   selectedCategoryId == category.id,
@@ -1393,7 +1893,8 @@ struct HomeView: View {
         let generation = loadGeneration
         let result = await loadMore(categoryId: categoryId, page: categoryPage,
                                     hasMore: categoryHasMore,
-                                    context: context, generation: generation)
+                                    context: context, generation: generation,
+                                    extend: appliedExtend)
         guard generation == loadGeneration, currentStamp == context else { return }
         categoryPage = result.page
         categoryHasMore = result.hasMore
@@ -1422,7 +1923,9 @@ struct HomeView: View {
     private func loadMore(categoryId: String, page startPage: Int,
                           hasMore startHasMore: Bool,
                           context: ContentStamp,
-                          generation: Int) async -> (page: Int, hasMore: Bool) {
+                          generation: Int,
+                          extend: [String: String] = [:])
+        async -> (page: Int, hasMore: Bool) {
         var page = startPage
         var hasMore = startHasMore
         guard let source = store.currentSource,
@@ -1450,7 +1953,8 @@ struct HomeView: View {
                 let fetched = try await AsyncTimeout.run(seconds: 20) {
                     try await engine.category(config: source,
                                               categoryId: categoryId,
-                                              page: nextPage)
+                                              page: nextPage,
+                                              extend: extend)
                 }
                 guard stillCurrent() else { return (page, hasMore) }
                 if fetched.isEmpty {
@@ -1482,6 +1986,133 @@ struct HomeView: View {
         }
         // 连试 3 页全重复：源站忽略 page 参数，判定到底防页脚无限续触发打源站。
         return (page, false)
+    }
+}
+
+// MARK: - 分类真分页器（跟手偏移 + 松手吸附）
+
+/// 横向分页容器：拖动中当前页 1:1 随手指移动、相邻页同屏
+/// 滑入（两页同屏可见），松手按位移/甩动吸附到相邻页
+/// （先滑满一整页再回调切分类、无动画归零，落定无跳变）
+/// 或回弹。拖动状态隔离在本视图，偏移逐帧变化只重绘
+/// 分页区，不触发整页 HomeView.body 重算；当前页网格仍在
+/// 外层纵滚懒容器内，相邻页预览由调用方限量渲染。
+/// 方向锁：横向主导才接管，纵滚/斜滑不误切；到头方向
+/// 橡皮筋阻尼。Reduce Motion 时不跟手滑满，直接切类。
+private struct HomeCategoryPager<Content: View,
+                                 Previous: View,
+                                 Next: View>: View {
+    let hasPrevious: Bool
+    let hasNext: Bool
+    let onCommit: (Int) -> Void
+    @ViewBuilder let content: () -> Content
+    @ViewBuilder let previous: () -> Previous
+    @ViewBuilder let next: () -> Next
+
+    @State private var dragOffset: CGFloat = 0
+    @State private var pageWidth: CGFloat = 0
+    @State private var directionLocked: Bool? = nil
+    @State private var settling = false
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            if dragOffset > 0, hasPrevious, pageWidth > 0 {
+                previous()
+                    .offset(x: dragOffset - pageWidth)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+            if dragOffset < 0, hasNext, pageWidth > 0 {
+                next()
+                    .offset(x: dragOffset + pageWidth)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+            content()
+                .offset(x: dragOffset)
+                // 拖动中禁用内容防松手误触卡片进详情：内容跟手
+                // 移动时卡片仍在触点下，并行手势下按钮按压不
+                // 会自动取消（allowsHitTesting 切换不取消在途
+                // 按压，2026-12-27 idb 慢滑实按复现进详情）；
+                // disabled 切换取消按压。手势挂容器层不受影响。
+                .disabled(dragOffset != 0 || settling)
+                .allowsHitTesting(dragOffset == 0 && !settling)
+        }
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .clipped()
+        .background(GeometryReader { geo in
+            Color.clear
+                .onAppear { pageWidth = geo.size.width }
+                .onChange(of: geo.size.width) { width in
+                    pageWidth = width
+                }
+        })
+        // 空态/骨架区空白处也要能横滑（无 contentShape 时
+        // 手势只落在有内容的子视图上）。
+        .contentShape(Rectangle())
+        // simultaneousGesture 与纵滚/卡片点按并行识别：
+        // 普通 gesture 会被 ScrollView pan 抢走、拖动中途
+        // 页面不动（2026-12-27 idb 慢滑实按）；误触卡片靠
+        // 上面 disabled 取消按压，方向锁挡斜滑误切。
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 14)
+                .onChanged { value in
+                    guard !settling else { return }
+                    let dx = value.translation.width
+                    let dy = value.translation.height
+                    if directionLocked == nil {
+                        if abs(dx) > 14, abs(dx) > abs(dy) * 1.2 {
+                            directionLocked = true
+                        } else if abs(dy) > 14,
+                                  abs(dy) >= abs(dx) {
+                            directionLocked = false
+                        }
+                    }
+                    guard directionLocked == true else { return }
+                    dragOffset = HomePagerPolicy.resistedOffset(
+                        dx, hasPrevious: hasPrevious, hasNext: hasNext)
+                }
+                .onEnded { value in
+                    defer { directionLocked = nil }
+                    guard !settling, directionLocked == true else {
+                        if dragOffset != 0 {
+                            withMMAnimation(MMDesign.Motion.snappy) {
+                                dragOffset = 0
+                            }
+                        }
+                        return
+                    }
+                    let target = HomePagerPolicy.snapTarget(
+                        offset: value.translation.width,
+                        predictedOffset:
+                            value.predictedEndTranslation.width,
+                        width: pageWidth,
+                        hasPrevious: hasPrevious, hasNext: hasNext)
+                    guard target != 0, pageWidth > 0 else {
+                        withMMAnimation(MMDesign.Motion.snappy) {
+                            dragOffset = 0
+                        }
+                        return
+                    }
+                    if MMDesign.Motion.reduceMotion {
+                        dragOffset = 0
+                        onCommit(target)
+                        return
+                    }
+                    // 先把偏移滑满一整页（相邻页预览完整入屏），
+                    // 动画完成再切分类并无动画归零：真实页与
+                    // 预览同位衔接，不原地跳变（短剧 Feed 同教训）。
+                    settling = true
+                    withAnimation(.easeOut(duration: 0.26)) {
+                        dragOffset = target > 0 ? -pageWidth : pageWidth
+                    }
+                    DispatchQueue.main.asyncAfter(
+                        deadline: .now() + 0.28) {
+                        onCommit(target)
+                        dragOffset = 0
+                        settling = false
+                    }
+                })
     }
 }
 
@@ -1526,7 +2157,7 @@ private struct HeroCarouselView: View {
                         }
                     } label: {
                         ZStack(alignment: .bottomLeading) {
-                            PosterView(urlString: item.posterURL, fillFrame: true, cornerRadius: 0)
+                            PosterView(urlString: item.posterURL, fillFrame: true, cornerRadius: 0, maxPixel: 960)
                                 .frame(maxWidth: .infinity)
                                 .frame(height: min(heroHeight, 680))
                                 .clipped()
@@ -1718,12 +2349,9 @@ struct SourceSwitcherSheet: View {
     @State private var query = ""
 
     private var candidates: [SourceConfig] {
-        let ready = store.sources.filter { $0.enabled && $0.isEngineReady }
-        let enabled = store.sources.filter { $0.enabled }
-        let base = !ready.isEmpty ? ready : (!enabled.isEmpty ? enabled : store.sources)
-        let trimmed = query.trimmingCharacters(in: .whitespaces)
-        guard !trimmed.isEmpty else { return base }
-        return base.filter { $0.name.localizedCaseInsensitiveContains(trimmed) }
+        // 不按 id 去重藏行：存量重复 UUID 已在加载时迁移重分配，
+        // 藏行会让花卷4K 这类第二行根本点不到（上一批真机未生效）。
+        SourceSwitcherPolicy.candidates(sources: store.sources, query: query)
     }
 
     var body: some View {
@@ -1748,7 +2376,12 @@ struct SourceSwitcherSheet: View {
             .mmPageBackground()
             .navigationTitle("切换源")
             .navigationBarTitleDisplayMode(.inline)
-            .searchable(text: $query, prompt: "搜索源名")
+            // 搜索框固定导航栏下：系统默认（iOS 26 底部）会遮住
+            // 列表末行、点按落到搜索框上（2026-12-27 花卷|4K）。
+            .searchable(text: $query,
+                        placement: .navigationBarDrawer(displayMode: .always),
+                        prompt: "搜索源名")
+            .scrollDismissesKeyboard(.interactively)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("完成") { dismiss() }
@@ -1760,11 +2393,10 @@ struct SourceSwitcherSheet: View {
     private func sourceRow(_ source: SourceConfig) -> some View {
         let isCurrent = store.currentSource?.id == source.id
         let selectable = source.enabled && source.isEngineReady
-        return Button {
-            guard selectable else { return }
-            withMMAnimation(MMDesign.Motion.spring) { store.setCurrentSource(id: source.id) }
-            dismiss()
-        } label: {
+        // 不用 Button：LazyVStack+searchable 下个别行 Button 点按
+        // 无反应（2026-12-27 我的网盘行实测，AX enabled 仍不触发），
+        // 改整卡 onTapGesture + 无障碍动作。
+        return Group {
             HStack(spacing: 12) {
                 Image(systemName: isCurrent ? "checkmark.circle.fill" : "circle")
                     .font(.title3.weight(.medium))
@@ -1797,8 +2429,22 @@ struct SourceSwitcherSheet: View {
             .opacity(selectable ? 1 : 0.55)
             .mmCard(radius: 18)
             .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .onTapGesture {
+                guard selectable else { return }
+                AppLogger.shared.log("HOME", "切换源点选 \(source.name)")
+                // 先同步设源再关抽屉：旧实现 dismiss 后 async 设源，
+                // 关抽屉触发的首页刷新先按旧源跑、选中态闪回；
+                // 且按确切行设源，同 id 重复行不冒充。
+                store.setCurrentSource(source)
+                dismiss()
+            }
         }
-        .buttonStyle(MMPressStyle(scale: 0.98))
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction {
+            guard selectable else { return }
+            store.setCurrentSource(source)
+            dismiss()
+        }
         .accessibilityLabel("\(source.name)\(isCurrent ? "，当前源" : "")\(selectable ? "" : "，不可用")")
         .accessibilityHint(selectable ? "切换为当前内容源" : "该源已停用或引擎待接入")
         .accessibilityAddTraits(isCurrent ? [.isSelected] : [])

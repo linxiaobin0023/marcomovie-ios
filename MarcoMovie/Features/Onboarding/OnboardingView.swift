@@ -445,7 +445,7 @@ struct HomeRecommendationsView: View {
     private func heroCard(_ item: RecommendationItem) -> some View {
         Button { tap(item) } label: {
             ZStack(alignment: .bottomLeading) {
-                PosterView(urlString: item.posterURL, fillFrame: true)
+                PosterView(urlString: item.posterURL, fillFrame: true, maxPixel: 960)
                     .frame(maxWidth: .infinity)
                     .frame(minHeight: horizontalSizeClass == .regular ? 300 : 220)
                     .clipped()

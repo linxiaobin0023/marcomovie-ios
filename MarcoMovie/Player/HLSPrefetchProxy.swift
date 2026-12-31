@@ -5,10 +5,10 @@ import UIKit
 // MARK: - HLS 本地并发分片预拉代理（127.0.0.1 回环）
 //
 // 解决实测痛点：
-// - mpv / FSPlayer 底层 FFmpeg hls 解复用器一次只顺序下载 1 个分片（且自定义 io_open 下禁用 http_multiple）；
+// - mpv 底层 FFmpeg hls 解复用器一次只顺序下载 1 个分片（且自定义 io_open 下禁用 http_multiple）；
 // - 海外 4K 线路（如 4K海外-官方C）单连接吞吐仅 ~0.40 MB/s，贴着码率上限导致播中频繁缓冲。
 //
-// 原理（三引擎透明通吃：AVPlayer / mpv / FSPlayer）：
+// 原理（双引擎透明通吃：AVPlayer / mpv）：
 // 1. 改写远端 VOD `.m3u8` 的分片 URI 指向 `http://127.0.0.1:<port>/hls/<sid>/seg/<idx>.ts`；
 // 2. 收到 playlist 后按 `startAt` 定位起播分片，播放器请求分片 `N` 时后台 3 路并发预拉 `N+1..N+3`
 //    （共最多 4 并发），命中 32MB 全局 LRU 环缓后实现 0ms 本机回环返回；
@@ -621,7 +621,7 @@ final class HLSPrefetchProxy {
         upstreamSession.invalidateAndCancel()
     }
 
-    // MARK: - 对外接口（三引擎统一调用）
+    // MARK: - 对外接口（双引擎统一调用）
 
     /// 判断是否适合接入本地 HLS 并发预拉：仅远端 http(s) 的明确 `.m3u8` / `hls` 流；
     /// 跳过本机 127.0.0.1 / localhost、file:// 本地文件与非 HLS 格式。
@@ -709,7 +709,7 @@ final class HLSPrefetchProxy {
     // MARK: - 短剧首段分片预拉（2026-12-24）
 
     /// 预建会话并拉清单+首段分片进内存缓存，等播放时 prepare 接管复用。
-    /// 三引擎播放都经 PlaybackProxy.prepare 走本代理，故接管后 AV/mpv/FS
+    /// 双引擎播放都经 PlaybackProxy.prepare 走本代理，故接管后 AV/mpv
     /// 都能吃到预拉缓存。maxSegments 含首片；byteCap 为软上限（单片大小
     /// 拉完才知，超限后取消其余在途预拉）。返回是否已启动预拉。
     @discardableResult
@@ -1700,7 +1700,7 @@ final class HLSPrefetchProxy {
                 completionHandler(.performDefaultHandling, nil)
                 return
             }
-            // 与 mpv/FSPlayer 的 tls-verify=no 保持一致（仅对不含认证头的公开视频分片放行自签/过期证书）
+            // 与 mpv 的 tls-verify=no 保持一致（仅对不含认证头的公开视频分片放行自签/过期证书）
             completionHandler(.useCredential, URLCredential(trust: trust))
         }
 

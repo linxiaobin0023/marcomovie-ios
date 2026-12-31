@@ -635,7 +635,7 @@ struct SearchView: View {
                                             spacing: MMDesign.Space.grid),
                         count: horizontalSizeClass == .regular ? 5 : 3),
                               spacing: 20) {
-                        ForEach(visibleResults) { item in
+                        ForEach(Array(zip(MediaItemDedup.renderKeys(MediaItemDedup.unique(visibleResults)), MediaItemDedup.unique(visibleResults))), id: \.0) { _, item in
                             let isShort = ShortDramaIsolationPolicy
                                 .isShortDramaForm(item: item, source: source)
                             Button {

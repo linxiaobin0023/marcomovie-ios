@@ -250,7 +250,7 @@ struct ShortDramaView: View {
             if !ShortDramaPrefetchBench.isEnabled {
                 model.startIfNeeded()
             }
-            model.show()
+            model.show(.tab)
         }
         .task {
             if ShortDramaPrefetchBench.isEnabled {
@@ -361,15 +361,17 @@ struct ShortDramaView: View {
             immersiveHintTask?.cancel()
             showImmersiveHint = false
             exitImmersive()
-            model.hide()
+            model.hide(.tab)
         }
         .onChange(of: scenePhase) { phase in
             if phase == .active {
-                model.show()
+                // 只解除后台这一层：短剧 Tab 不在前台（如停在
+                // 剧集页）时不续播，防串音。
+                model.show(.scene)
                 refreshAutoHideTimer()
             } else {
                 cancelAutoHide()
-                model.hide()
+                model.hide(.scene)
             }
         }
         .onChange(of: model.player.wantsToPlay) { _ in
@@ -608,7 +610,7 @@ struct ShortDramaView: View {
                 }
             } else {
                 // 邻页只露海报与标题，拖拽时给方向感，不挂播放表面
-                // （单会话三引擎，邻页绝不抢表面/带宽）。
+                // （单会话双引擎，邻页绝不抢表面/带宽）。
                 VStack {
                     Spacer()
                     Text(item.item.title)
@@ -641,7 +643,7 @@ struct ShortDramaView: View {
 
     /// 播放表面按画幅装框：横屏片完整装进宽度（上下底衬），
     /// 竖屏片裁切可接受才铺满。表面尺寸即视频等比尺寸，
-    /// 三引擎在框内等比呈现，不裁关键画面。
+    /// 双引擎在框内等比呈现，不裁关键画面。
     private func playerSurface(geo: GeometryProxy) -> some View {
         let video = model.player.videoSize
         // 完整装框片放进顶栏与底部信息之间的可用区并偏上，
@@ -660,8 +662,6 @@ struct ShortDramaView: View {
                 ShortDramaAVSurface(player: model.player.session.avEngine.player)
             case .mpv:
                 MPVRenderView(engine: model.player.session.mpvEngine)
-            case .fsPlayer:
-                FSRenderView(engine: model.player.session.fsEngine)
             }
         }
         .frame(width: CGFloat(layout.width), height: CGFloat(layout.height))

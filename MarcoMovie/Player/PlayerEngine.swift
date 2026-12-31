@@ -146,7 +146,6 @@ enum AudioLifecyclePolicy {
 final class PlayerSession: ObservableObject {
     let avEngine = AVPlayerEngine()
     let mpvEngine = MPVPlayerEngine()
-    let fsEngine = FSPlayerEngine()
 
     /// 当前已加载的播放结果与引擎，用于小窗→全屏判断零重载接管。
     /// 会话是「当前在播什么、用什么引擎」的唯一真相：手动/自动切引擎
@@ -156,7 +155,36 @@ final class PlayerSession: ObservableObject {
     @Published var activeURL: String? {
         didSet { if activeURL != nil { Self.remoteTarget = self } }
     }
-    @Published var activeKind: PlayerEngineKind?
+    @Published var activeKind: PlayerEngineKind? {
+        didSet {
+            // 切引擎/切集后静音偏好跟随新引擎（不重应用会切
+            // 过去突然出声）。只在用户于主播放器明确设过静音
+            // 后才介入，短剧自有静音逻辑不受影响。
+            if mutePreferenceSet { applyMute() }
+        }
+    }
+
+    /// 主播放器静音偏好（小窗/竖屏/横屏共用同一会话状态，
+    /// 此前主播放器三处都没有静音钮，只有短剧有，用户横屏
+    /// 找不到静音）。AV/mpv 均原生静音，不压系统音量。
+    @Published private(set) var isMuted = false
+    private var mutePreferenceSet = false
+
+    func setMuted(_ muted: Bool) {
+        mutePreferenceSet = true
+        isMuted = muted
+        applyMute()
+    }
+
+    func toggleMuted() { setMuted(!isMuted) }
+
+    private func applyMute() {
+        avEngine.player.isMuted = isMuted
+        mpvEngine.setMuted(isMuted)
+        AppLogger.shared.log(
+            "PLAYER",
+            "mute applied kind=\(activeKind?.rawValue ?? "none") muted=\(isMuted) avMuted=\(avEngine.player.isMuted) mpvMuted=\(mpvEngine.isMuted)")
+    }
 
     /// 外部（音频中断/耳机拔出/锁屏键）改播放意图时回调上层
     /// 同步自己的意图镜像（如短剧 wantsPlay/userPaused），
@@ -251,14 +279,13 @@ final class PlayerSession: ObservableObject {
 
     /// 任一引擎有播放意图（含缓冲中意图在播）。
     var wantsAny: Bool {
-        avEngine.wantsToPlay || mpvEngine.wantsToPlay || fsEngine.wantsToPlay
+        avEngine.wantsToPlay || mpvEngine.wantsToPlay
     }
 
     var wantsActive: Bool {
         switch activeKind {
         case .avPlayer: return avEngine.wantsToPlay
         case .mpv: return mpvEngine.wantsToPlay
-        case .fsPlayer: return fsEngine.wantsToPlay
         case nil: return wantsAny
         }
     }
@@ -268,7 +295,6 @@ final class PlayerSession: ObservableObject {
             switch activeKind {
             case .avPlayer: avEngine.play()
             case .mpv: mpvEngine.play()
-            case .fsPlayer: fsEngine.play()
             case nil: return
             }
         } else {
@@ -281,7 +307,6 @@ final class PlayerSession: ObservableObject {
         switch activeKind {
         case .avPlayer: avEngine.seek(to: seconds)
         case .mpv: mpvEngine.seek(to: seconds)
-        case .fsPlayer: fsEngine.seek(to: seconds)
         case nil: break
         }
     }
@@ -296,14 +321,12 @@ final class PlayerSession: ObservableObject {
     func pauseAll() {
         avEngine.pause()
         mpvEngine.pause()
-        fsEngine.pause()
     }
 
     /// 彻底停止全部引擎拉流并清空会话记录（关闭小窗/离页/切集/超时用）。
     func stopAll() {
         avEngine.stop()
         mpvEngine.stop()
-        fsEngine.stop()
         activeURL = nil
         activeKind = nil
     }
@@ -313,13 +336,8 @@ final class PlayerSession: ObservableObject {
         switch kind {
         case .avPlayer:
             mpvEngine.stop()
-            fsEngine.stop()
         case .mpv:
             avEngine.stop()
-            fsEngine.stop()
-        case .fsPlayer:
-            avEngine.stop()
-            mpvEngine.stop()
         }
     }
 }
@@ -368,7 +386,7 @@ enum VideoDynamicRange: String, Equatable {
     }
 }
 
-/// 播放器真实流媒体画质信息（AVPlayer / mpv / FSPlayer 统一上报的单一真相源）。
+/// 播放器真实流媒体画质信息（AVPlayer / mpv 统一上报的单一真相源）。
 struct VideoStreamInfo: Equatable {
     var width: Int = 0
     var height: Int = 0
@@ -465,7 +483,7 @@ struct VideoStreamInfo: Equatable {
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
-    /// 三引擎共用的真实动态范围分类器。
+    /// 双引擎共用的真实动态范围分类器。
     static func classifyDynamicRange(
         transfer: String? = nil,
         primaries: String? = nil,

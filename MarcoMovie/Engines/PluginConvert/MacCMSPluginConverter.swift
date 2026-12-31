@@ -9,6 +9,9 @@ import CryptoKit
 /// - 插件 JS 只调用宿主 `host.fetch`，网络 origin 精确声明，不用通配；
 /// - 现有插件详情映射只有一条线路，多线路按「线路名 · 集名」平铺，
 ///   集号编码线路序号，播放时回查详情取最新直链。
+/// - version / updateURL / shortDrama 参数供 AI 制作脚本同口径生成
+///   分发包（scripts/make-source.py）与未来复用，App 内转换界面不
+///   暴露这些入口（制作源不放 App 端，2026-12-27 用户纠正）。
 struct MacCMSPluginConversion {
     let packageData: Data
     let preview: HGPluginPreview
@@ -48,7 +51,12 @@ enum MacCMSPluginConverter {
                         api: String,
                         headers: [String: String] = [:],
                         timeoutSeconds: Double = 12,
-                        fetcher: Fetcher? = nil) async throws -> MacCMSPluginConversion {
+                        fetcher: Fetcher? = nil,
+                        version: String = "1.0.0",
+                        updateURL: String? = nil,
+                        shortDrama: Bool = false) async throws -> MacCMSPluginConversion {
+        let version = try validatedVersion(version)
+        let updateURL = try validatedUpdateURL(updateURL)
         let candidates = try candidateAPIs(api: api)
         let (safeHeaders, droppedHeaders) = sanitizedHeaders(headers)
         let fetch = fetcher ?? { url in
@@ -60,8 +68,19 @@ enum MacCMSPluginConverter {
             do {
                 let probe = try await probe(api: candidate,
                                             timeoutSeconds: timeoutSeconds,
-                                            fetch: fetch)
+                                            fetch: fetch,
+                                            shortDrama: shortDrama)
                 var warnings = probe.warnings
+                var categories = probe.categories
+                if shortDrama {
+                    let filtered = filterShortDramaCategories(categories)
+                    categories = filtered.categories
+                    if filtered.matched {
+                        warnings.append("短剧模板：已只保留命中短剧关键词的 \(categories.count) 个分类。")
+                    } else {
+                        warnings.append("短剧模板：分类里没有命中短剧关键词，已保留全部 \(categories.count) 个分类，请确认该接口确为短剧内容。")
+                    }
+                }
                 if droppedHeaders {
                     warnings.append("原源的登录类请求头未写入插件包；若接口依赖登录状态，插件源可能无数据。")
                 }
@@ -70,13 +89,16 @@ enum MacCMSPluginConverter {
                 }
                 warnings.append("分类在转换时写入插件包；站点分类变化后可重新转换。")
                 let packageData = try generatePackage(
-                    name: displayName(name: name, api: candidate),
+                    name: displayName(name: name, api: candidate, shortDrama: shortDrama),
                     api: candidate,
                     headers: safeHeaders,
-                    categories: probe.categories,
+                    categories: categories,
                     mediaOrigins: probe.mediaOrigins,
                     categoryAction: probe.categoryAction,
-                    preferredLineNames: probe.preferredLineNames)
+                    preferredLineNames: probe.preferredLineNames,
+                    version: version,
+                    updateURL: updateURL,
+                    kind: shortDrama ? "short-drama" : "cms-json")
                 let preview = try HGPluginPackage.preview(packageData)
                 AppLogger.shared.log("CONVERT",
                     "接口转换探测通过 分类=\(probe.categories.count) 媒体域名=\(probe.mediaOrigins.count)")
@@ -128,17 +150,76 @@ enum MacCMSPluginConverter {
         return [url.absoluteString]
     }
 
-    static func pluginID(api: String) -> String {
-        let digest = SHA256.hash(data: Data(api.trimmingCharacters(
-            in: .whitespacesAndNewlines).utf8))
+    static func pluginID(api: String, kind: String = "cms-json") -> String {
+        // 默认 kind 保持旧种子（存量转换源 ID 不变）；短剧/自定义模板
+        // 用 kind 参与种子，与普通转换源并存不互相覆盖。
+        let seed = kind == "cms-json"
+            ? api.trimmingCharacters(in: .whitespacesAndNewlines)
+            : kind + "|" + api.trimmingCharacters(in: .whitespacesAndNewlines)
+        let digest = SHA256.hash(data: Data(seed.utf8))
         let hex = digest.map { String(format: "%02x", $0) }.joined()
         return "local.converted.\(hex.prefix(16))"
     }
 
-    static func displayName(name: String, api: String) -> String {
+    static func displayName(name: String, api: String, shortDrama: Bool = false) -> String {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let base = trimmed.isEmpty ? (URL(string: api)?.host ?? "转换源") : trimmed
-        return base.hasSuffix("（插件源）") ? base : "\(base)（插件源）"
+        var base = trimmed.isEmpty ? (URL(string: api)?.host ?? "转换源") : trimmed
+        if base.hasSuffix("（插件源）") { base = String(base.dropLast(5)) }
+        if shortDrama { base = ensureShortDramaName(base) }
+        return "\(base)（插件源）"
+    }
+
+    // MARK: - 版本 / 更新地址 / 短剧模板助手（脚本同口径，无 UI 入口）
+
+    /// 版本号校验：非空、长度与字符受限（进 manifest 与包文件名）。
+    static func validatedVersion(_ raw: String) throws -> String {
+        let version = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !version.isEmpty, version.count <= 32,
+              version.range(of: #"^[A-Za-z0-9][A-Za-z0-9._+\-]*$"#,
+                            options: .regularExpression) != nil else {
+            throw MacCMSConvertError.invalidAddress(
+                "版本号不合法：请用如 1.0.0 的形式（字母、数字、点、横线）")
+        }
+        return version
+    }
+
+    /// 更新地址校验：可空；给了必须 https 且无账号密码，
+    /// 与现有插件自动更新口径一致（http 明示拒绝，不静默降级）。
+    static func validatedUpdateURL(_ raw: String?) throws -> String? {
+        let text = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.isEmpty { return nil }
+        guard let url = URL(string: text), let host = url.host, !host.isEmpty,
+              url.user == nil, url.password == nil else {
+            throw MacCMSConvertError.invalidAddress("更新地址不合法，请输入完整的 https 地址")
+        }
+        guard url.scheme?.lowercased() == "https" else {
+            throw MacCMSConvertError.invalidAddress(
+                "更新地址必须是 https（http 已拒绝，自动更新只接受 https）")
+        }
+        return text
+    }
+
+    /// 短剧分类关键词（与短剧数据层强/中关键词同口径）。
+    static let shortDramaKeywords = ["微短剧", "短剧", "竖屏剧",
+                                     "竖屏", "漫剧", "动态漫", "短视频剧"]
+
+    static func isShortDramaCategory(_ name: String) -> Bool {
+        shortDramaKeywords.contains { name.contains($0) }
+    }
+
+    /// 短剧模板分类过滤：有命中只留命中；无命中保留全部并由调用方警告。
+    static func filterShortDramaCategories(_ categories: [MediaCategory])
+        -> (categories: [MediaCategory], matched: Bool) {
+        let kept = categories.filter { isShortDramaCategory($0.name) }
+        if kept.isEmpty { return (categories, false) }
+        return (kept, true)
+    }
+
+    /// 名称确保含「短剧」：已含不重复加。
+    static func ensureShortDramaName(_ name: String) -> String {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.contains("短剧") { return trimmed }
+        return trimmed.isEmpty ? "短剧" : "\(trimmed)短剧"
     }
 
     /// 只保留非登录类请求头进包；Cookie / Authorization / token 类一律不写。
@@ -184,7 +265,8 @@ enum MacCMSPluginConverter {
 
     private static func probe(api: String,
                               timeoutSeconds: Double,
-                              fetch: @escaping Fetcher) async throws -> ProbeResult {
+                              fetch: @escaping Fetcher,
+                              shortDrama: Bool = false) async throws -> ProbeResult {
         // 1) 首页：分类 + 列表结构。
         let homeData = try await fetchQuery(api: api, query: [("ac", "list")],
                                             stage: "首页", timeoutSeconds: timeoutSeconds,
@@ -209,10 +291,27 @@ enum MacCMSPluginConverter {
         var mediaOrigins = Set<String>()
         collectPosterOrigins(home.items, into: &mediaOrigins)
 
+        // 父分类（如「电影片/连续剧」）在常见站点按 t 查询返回空，
+        // 条目只挂子分类：探测与货架都只用子分类，父分类不进包，
+        // 否则前几个分类全空会误判接口不支持、货架上也是空架。
+        // 2026-12-27 真实接口实按复现（前 3 分类均为父分类）。
+        let (leafCategories, parentCount) = leafCategories(
+            categories: home.categories, homeRoot: homeRoot)
+        if parentCount > 0 {
+            warnings.append("已跳过 \(parentCount) 个父分类（条目挂在其子分类下，子分类已保留）。")
+        }
+
         // 2) 分类：先 ac=detail，空/解析失败再 ac=list（对齐现有 CMS 引擎）。
         var categoryAction: String?
         var categoryItems: [MediaItem] = []
-        for category in home.categories.prefix(3) {
+        // 短剧模板优先探测短剧分类，详情样本尽量落在短剧内容上。
+        let probeCategories = shortDrama
+            ? leafCategories.sorted {
+                isShortDramaCategory($0.name)
+                    && !isShortDramaCategory($1.name)
+              }
+            : leafCategories
+        for category in probeCategories.prefix(6) {
             for action in ["detail", "list"] {
                 let data: Data
                 do {
@@ -302,7 +401,7 @@ enum MacCMSPluginConverter {
             sortedOrigins = Array(sortedOrigins.prefix(maxMediaOrigins))
             warnings.append("探测到的媒体域名较多，插件包只声明前 \(maxMediaOrigins) 个精确域名。")
         }
-        var categories = home.categories
+        var categories = leafCategories
         if categories.count > maxChannels {
             categories = Array(categories.prefix(maxChannels))
             warnings.append("分类较多，插件包只写入前 \(maxChannels) 个分类。")
@@ -326,6 +425,34 @@ enum MacCMSPluginConverter {
                            categoryAction: categoryAction,
                            warnings: warnings,
                            preferredLineNames: preferredLineNames)
+    }
+
+    /// 子分类过滤：class/types 里 type_pid 指向的即父分类。
+    /// 无父子结构（全 pid=0 或缺字段）时原样保留；过滤后为空也原样保留。
+    static func leafCategories(categories: [MediaCategory],
+                               homeRoot: [String: Any])
+        -> (categories: [MediaCategory], parentCount: Int) {
+        let raw = (homeRoot["class"] as? [Any])
+            ?? (homeRoot["types"] as? [Any]) ?? []
+        var parentIds = Set<String>()
+        for element in raw {
+            guard let dict = element as? [String: Any] else { continue }
+            let pid: String?
+            if let number = dict["type_pid"] as? NSNumber {
+                pid = number.stringValue
+            } else if let string = dict["type_pid"] as? String {
+                pid = string.trimmingCharacters(in: .whitespaces)
+            } else {
+                pid = nil
+            }
+            if let pid, !pid.isEmpty, pid != "0" {
+                parentIds.insert(pid)
+            }
+        }
+        guard !parentIds.isEmpty else { return (categories, 0) }
+        let leaf = categories.filter { !parentIds.contains($0.id) }
+        guard !leaf.isEmpty else { return (categories, 0) }
+        return (leaf, categories.count - leaf.count)
     }
 
     private static func fetchQuery(api: String,
@@ -464,20 +591,24 @@ enum MacCMSPluginConverter {
                                 categories: [MediaCategory],
                                 mediaOrigins: [String],
                                 categoryAction: String,
-                                preferredLineNames: [String] = []) throws -> Data {
+                                preferredLineNames: [String] = [],
+                                version: String = "1.0.0",
+                                updateURL: String? = nil,
+                                kind: String = "cms-json") throws -> Data {
         guard let apiOrigin = origin(for: api) else {
             throw MacCMSConvertError.invalidAddress("接口地址无法解析域名")
         }
-        let manifest: [String: Any] = [
-            "id": pluginID(api: api),
+        var network: [String: Any] = [
+            "origins": [apiOrigin],
+            "mediaOrigins": mediaOrigins,
+        ]
+        var manifest: [String: Any] = [
+            "id": pluginID(api: api, kind: kind),
             "name": name,
-            "version": "1.0.0",
+            "version": version,
             "author": "本机转换",
             "description": "由本机接口转换生成，仅保存在本机；原源保留不变，可切换对比。",
-            "network": [
-                "origins": [apiOrigin],
-                "mediaOrigins": mediaOrigins,
-            ],
+            "network": network,
             "capabilities": [
                 "home": true,
                 "category": true,
@@ -489,10 +620,17 @@ enum MacCMSPluginConverter {
                 "channels": categories.map { ["id": $0.id, "label": $0.name] },
             ],
             "converted": [
-                "kind": "cms-json",
+                "kind": kind,
                 "categoryAction": categoryAction,
             ],
         ]
+        // 更新地址（https，已在入口校验）：写入 update.url 并把其
+        // origin 精确声明进 releaseOrigins，自动更新只认该域名。
+        if let updateURL, let releaseOrigin = origin(for: updateURL) {
+            network["releaseOrigins"] = [releaseOrigin]
+            manifest["network"] = network
+            manifest["update"] = ["url": updateURL]
+        }
         let package: [String: Any] = [
             "schemaVersion": 1,
             "manifest": manifest,

@@ -1385,12 +1385,12 @@ final class HGPluginRuntime {
     private var context: JSContext?
     private var initialized = false
 
-    init(id: String) throws {
+    init(id: String, directory: URL? = nil) throws {
         pluginId = id
-        let loaded = try HGPluginStore.load(id: id)
+        let loaded = try HGPluginStore.load(id: id, directory: directory)
         manifest = loaded.manifest
         code = loaded.code
-        storage = HGPluginStorage(id: id)
+        storage = HGPluginStorage(id: id, directory: directory)
         fetcher = HGHostFetch(manifest: loaded.manifest)
         queue = DispatchQueue(label: "app.marcomovie.hgplugin.\(id)")
     }

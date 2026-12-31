@@ -249,7 +249,11 @@ enum BackupManager {
         var cleared: [String] = []
         // performBatch：全部导入合并为一次落盘。
         store.performBatch {
-            for source in payload.sources where store.source(byId: source.id) == nil {
+            // 备份内若有存量重复 UUID 先迁移重分配，否则第二行
+            // 会被下面按 id 去重跳过、永远恢复不进来。
+            let payloadSources = SourceIdentityMigration.normalize(
+                sources: payload.sources, currentId: nil).sources
+            for source in payloadSources where store.source(byId: source.id) == nil {
                 store.addSource(source); addedSources += 1
             }
             // 订阅必须一并恢复，否则源的 subscriptionId 成孤儿、无法刷新/删除订阅。

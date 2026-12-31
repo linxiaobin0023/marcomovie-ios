@@ -16,12 +16,12 @@ import UIKit
 // ② PlayerView 以 PlayResult 为入参自管 load/选线，Feed 的
 //    PlayResult（含 ticket/直链）只存在 ShortDramaPlayerController
 //    私有内存里，透传出来既扩大凭据面又有重解析/重缓冲风险。
-// 本线共享同一 ShortDramaPlayerController（同一 PlayerSession 三引擎）：
+// 本线共享同一 ShortDramaPlayerController（同一 PlayerSession 双引擎）：
 // 进/退全屏不 load、不 seek、不 pause，进度与缓冲原样延续，强制硬解
 // 与详情竞速均不触碰。方向走现有 OrientationManager（mask 收窄 +
 // requestGeometryUpdate 系统旋转动画 + host 吞请求重试），不新造旋转栈。
 //
-// 表面移交（与详情小窗↔全屏同一纪律）：mpv/FS 渲染视图是引擎单例
+// 表面移交（与详情小窗↔全屏同一纪律）：mpv 渲染视图是引擎单例
 // UIView，同一时刻只能挂一处。Feed 侧在全屏呈现期间必须摘下自己的
 // 播放表面（黑底/海报底衬占位），全屏挂载单例，退出 dismiss 后
 // Feed 表面重挂。接线点见文件末尾注释与线 C 报告。
@@ -358,10 +358,9 @@ struct ShortDramaFullscreenView: View {
 
     private func enterFullscreen() {
         // 引擎画面比例钉回原始比例：全屏装框靠表面 frame 等比，
-        // mpv/FS 若残留铺满裁切模式会在框内继续裁关键画面。
+        // mpv 若残留铺满裁切模式会在框内继续裁关键画面。
         // Feed 表面同样按等比框呈现，退出后无需恢复。
         model.player.session.mpvEngine.setAspect(.fit)
-        model.player.session.fsEngine.setAspect(.fit)
         AppLogger.shared.log(
             "SHORT",
             "fullscreen enter episode=\((model.currentItem?.episodeIndex ?? 0) + 1) series=\(model.isSeriesMode) kind=\(model.player.kind.rawValue)")
@@ -444,7 +443,7 @@ struct ShortDramaFullscreenView: View {
     }
 
     /// 播放表面完整装框居中：表面尺寸即视频等比尺寸，
-    /// 三引擎在框内等比呈现（AV resizeAspect / mpv·FS 原始比例），
+    /// 双引擎在框内等比呈现（AV resizeAspect / mpv 原始比例），
     /// 不裁关键画面。表面必须常显（opacity=0 不出首帧，见 lessons）。
     private func playerSurface(geo: GeometryProxy) -> some View {
         let video = model.player.videoSize
@@ -467,8 +466,6 @@ struct ShortDramaFullscreenView: View {
                     player: model.player.session.avEngine.player)
             case .mpv:
                 MPVRenderView(engine: model.player.session.mpvEngine)
-            case .fsPlayer:
-                FSRenderView(engine: model.player.session.fsEngine)
             }
         }
         .frame(width: CGFloat(size.width), height: CGFloat(size.height))

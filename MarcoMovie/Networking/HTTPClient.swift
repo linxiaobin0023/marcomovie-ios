@@ -100,10 +100,10 @@ final class HTTPClient {
                     headers[String(describing: key)] = String(describing: value)
                 }
             }
-            AppLogger.shared.log("HTTP", "\(req.httpMethod ?? "GET") \(req.url?.absoluteString ?? "?") -> \(http?.statusCode ?? 0) \(data.count)B \(elapsed)ms")
+            AppLogger.shared.log("HTTP", "\(req.httpMethod ?? "GET") host=\(req.url?.host ?? "-") -> \(http?.statusCode ?? 0) \(data.count)B \(elapsed)ms")
             return (data, http?.statusCode ?? 0, headers)
         } catch {
-            AppLogger.shared.log("HTTP", "\(req.httpMethod ?? "GET") \(req.url?.absoluteString ?? "?") 失败: \(error.localizedDescription)")
+            AppLogger.shared.log("HTTP", "\(req.httpMethod ?? "GET") host=\(req.url?.host ?? "-") 失败: \(error.localizedDescription)")
             throw HTTPError.transport(error.localizedDescription)
         }
     }
@@ -139,16 +139,15 @@ final class HTTPClient {
 
     private func perform(_ request: URLRequest) async throws -> Data {
         let method = request.httpMethod ?? "GET"
-        let urlString = request.url?.absoluteString ?? "?"
         let start = Date()
         do {
             let (data, response) = try await session.data(for: request)
             let elapsed = Int(Date().timeIntervalSince(start) * 1000)
             guard let http = response as? HTTPURLResponse else {
-                AppLogger.shared.log("HTTP", "\(method) \(urlString) 非 HTTP 响应 \(elapsed)ms")
+                AppLogger.shared.log("HTTP", "\(method) host=\(request.url?.host ?? "-") 非 HTTP 响应 \(elapsed)ms")
                 return data
             }
-            AppLogger.shared.log("HTTP", "\(method) \(urlString) -> \(http.statusCode) \(data.count)B \(elapsed)ms")
+            AppLogger.shared.log("HTTP", "\(method) host=\(request.url?.host ?? "-") -> \(http.statusCode) \(data.count)B \(elapsed)ms")
             guard (200...299).contains(http.statusCode) else {
                 throw HTTPError.httpStatus(code: http.statusCode,
                                            body: String(data: data, encoding: .utf8))
@@ -157,7 +156,7 @@ final class HTTPClient {
         } catch let error as HTTPError {
             throw error
         } catch {
-            AppLogger.shared.log("HTTP", "\(method) \(urlString) 失败: \(error.localizedDescription)")
+            AppLogger.shared.log("HTTP", "\(method) host=\(request.url?.host ?? "-") 失败: \(error.localizedDescription)")
             throw HTTPError.transport(error.localizedDescription)
         }
     }

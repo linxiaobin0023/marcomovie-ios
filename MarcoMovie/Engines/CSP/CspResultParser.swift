@@ -108,15 +108,29 @@ enum CspResultParser {
         let headers = rawHeaders?.compactMapValues(stringValue) ?? [:]
         let danmaku = stringValue(root["danmaku"])
         let danmakuURL = (danmaku?.hasPrefix("http") == true) ? danmaku : nil
+        // 同目录外挂字幕（TVBox subt）：网盘线 spider 发现同名
+        // 字幕时回填，此前被丢弃致网盘字幕永远加载不了。
+        // proxy:// 形态与播放地址同改写回环代理。
+        var subtitleRoot = root
+        if let rawSubt = stringValue(root["subt"] ?? root["subtitle"]),
+           rawSubt.lowercased().hasPrefix("proxy://"),
+           let port = localProxyPort, (1...65535).contains(port) {
+            subtitleRoot["subt"] = rewriteProxyScheme(rawSubt, port: port)
+        }
+        let subtitleURL = SubtitleURLField.extract(
+            from: subtitleRoot, stringValue: stringValue)
         let needsParse = (root["parse"] as? NSNumber)?.intValue == 1 || stringValue(root["parse"]) == "1"
         let needsJx = (root["jx"] as? NSNumber)?.intValue == 1 || stringValue(root["jx"]) == "1"
         if needsParse || needsJx {
             throw PlaySniffNeeded(url: url, headers: headers,
-                                  danmakuURL: danmakuURL, jx: needsJx, flag: episode.flag)
+                                  danmakuURL: danmakuURL,
+                                  subtitleURL: subtitleURL,
+                                  jx: needsJx, flag: episode.flag)
         }
         let format = url.lowercased().contains(".m3u8") ? "m3u8"
             : (url.lowercased().contains(".mp4") ? "mp4" : nil)
-        return PlayResult(url: url, headers: headers, format: format, danmakuURL: danmakuURL)
+        return PlayResult(url: url, headers: headers, format: format,
+                          danmakuURL: danmakuURL, subtitleURL: subtitleURL)
     }
 
     private static func playbackURL(_ value: Any?, localProxyPort: Int? = nil) throws -> String {

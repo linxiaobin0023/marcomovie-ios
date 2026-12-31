@@ -48,6 +48,91 @@ enum CurrentSourcePolicy {
     }
 }
 
+/// 存量源身份迁移（纯逻辑）：旧订阅合并曾给同 siteKey 的两行
+/// 复用同一 UUID 并落盘（2026-12-27 真机花卷|4K 无法选中）。
+/// 上一批只修新导入合并、切换列表按 id 去重渲染——重复行被
+/// 直接藏掉、setCurrentSource(id:) 只能选到第一条、resolve
+/// 首条不就绪时 reconcile 还会把当前源切回首个就绪源，故
+/// 真机仍选不中。迁移在启动加载时把重复 UUID 重分配：
+/// - currentId 指向重复组时，组内首个启用+引擎就绪行保留
+///   原 UUID（用户点选的那行通常是就绪行；首行就绪时与旧
+///   resolve 展示一致），无就绪行退首个启用、再退首行；
+/// - preferredIndex（用户刚点选的确切行）优先保留原 UUID；
+/// - 其余重复行换新 UUID，行本身不删（同 siteKey 不同
+///   name/api 是不同变体，如花卷与花卷4K，都要能选）。
+/// currentId 数值不变、指向保留行；收藏/历史引用同理。
+enum SourceIdentityMigration {
+    struct Result {
+        var sources: [SourceConfig]
+        var currentId: UUID?
+        var reassignedCount: Int
+        var changed: Bool { reassignedCount > 0 }
+    }
+
+    static func normalize(sources: [SourceConfig],
+                          currentId: UUID?,
+                          preferredIndex: Int? = nil,
+                          makeUUID: () -> UUID = { UUID() }) -> Result {
+        var indicesById: [UUID: [Int]] = [:]
+        for (index, source) in sources.enumerated() {
+            indicesById[source.id, default: []].append(index)
+        }
+        guard indicesById.values.contains(where: { $0.count > 1 }) else {
+            return Result(sources: sources, currentId: currentId,
+                          reassignedCount: 0)
+        }
+        var result = sources
+        var usedIds = Set(sources.map(\.id))
+        var reassigned = 0
+        for (id, indices) in indicesById where indices.count > 1 {
+            let keeper: Int
+            if let preferredIndex, indices.contains(preferredIndex) {
+                keeper = preferredIndex
+            } else if currentId == id {
+                keeper = indices.first {
+                    sources[$0].enabled && sources[$0].isEngineReady
+                } ?? indices.first { sources[$0].enabled } ?? indices[0]
+            } else {
+                keeper = indices[0]
+            }
+            for index in indices where index != keeper {
+                var fresh = makeUUID()
+                while usedIds.contains(fresh) { fresh = makeUUID() }
+                usedIds.insert(fresh)
+                result[index].id = fresh
+                reassigned += 1
+            }
+        }
+        return Result(sources: result, currentId: currentId,
+                      reassignedCount: reassigned)
+    }
+
+    /// 两行是否为同一确切条目（点选行定位用，不看 order/enabled）。
+    static func isSameEntry(_ lhs: SourceConfig, _ rhs: SourceConfig) -> Bool {
+        lhs.id == rhs.id
+            && lhs.subscriptionId == rhs.subscriptionId
+            && lhs.siteKey == rhs.siteKey
+            && lhs.name == rhs.name
+            && lhs.api == rhs.api
+            && lhs.ext == rhs.ext
+            && lhs.kind == rhs.kind
+    }
+}
+
+/// 切换源列表候选（纯逻辑）：启用+就绪优先，次启用，次全部；
+/// 不按 id 去重藏行——身份唯一性由 SourceIdentityMigration
+/// 在加载/写入时保证，藏行正是上一批真机仍选不中的原因。
+enum SourceSwitcherPolicy {
+    static func candidates(sources: [SourceConfig], query: String) -> [SourceConfig] {
+        let ready = sources.filter { $0.enabled && $0.isEngineReady }
+        let enabled = sources.filter { $0.enabled }
+        let base = !ready.isEmpty ? ready : (!enabled.isEmpty ? enabled : sources)
+        let trimmed = query.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else { return base }
+        return base.filter { $0.name.localizedCaseInsensitiveContains(trimmed) }
+    }
+}
+
 final class AppStore: ObservableObject {
     static let shared = AppStore()
 
@@ -247,7 +332,15 @@ final class AppStore: ObservableObject {
                                                        debugDescription: "bad date \(text)"))
             }
             let file = try decoder.decode(StoreFile.self, from: data)
-            sources = file.sources.sorted { $0.order < $1.order }
+            // 存量重复 UUID 启动迁移（花卷|4K 选不中根因）：必须在
+            // reconcile 前完成，否则 resolve 只认首条、当前源被切回。
+            let migration = SourceIdentityMigration.normalize(
+                sources: file.sources.sorted { $0.order < $1.order },
+                currentId: file.currentSourceId)
+            sources = migration.sources
+            if migration.changed {
+                AppLogger.shared.log("STORE", "存量源重复 UUID 迁移：重分配 \(migration.reassignedCount) 个")
+            }
             subscriptions = file.subscriptions
             favorites = file.favorites
             history = file.history
@@ -265,10 +358,11 @@ final class AppStore: ObservableObject {
             }
             cloudAccounts = file.cloudAccounts
             liveSources = file.liveSources
-            currentSourceId = file.currentSourceId
+            currentSourceId = migration.currentId
             let beforeReconcile = currentSourceId
             reconcileCurrentSource()
-            let reconciledChanged = (beforeReconcile != currentSourceId) || migratedHWDec
+            let reconciledChanged = (beforeReconcile != currentSourceId)
+                || migratedHWDec || migration.changed
             AppLogger.shared.log("STORE", "已加载 store.json v\(file.version)：源 \(sources.count) / 收藏 \(favorites.count) / 历史 \(history.count)")
 
             // 仅对旧版本迁移或回落修正了失效源 ID 时才异步写盘；正常冷启动零磁盘写回。
@@ -457,6 +551,10 @@ final class AppStore: ObservableObject {
 
     func addSource(_ source: SourceConfig) {
         var newSource = source
+        // id 撞车（备份恢复/重复导入）换新 UUID，不制造重复身份。
+        if sources.contains(where: { $0.id == newSource.id }) {
+            newSource.id = UUID()
+        }
         if sources.contains(where: { $0.order == newSource.order }) {
             newSource.order = (sources.map { $0.order }.max() ?? -1) + 1
         }
@@ -488,8 +586,37 @@ final class AppStore: ObservableObject {
 
     func setCurrentSource(id: UUID) {
         guard sourceById[id] != nil else { return }
+        // 内存中若仍有重复 id（未经加载迁移的写入路径），先归一：
+        // 组内就绪行保留该 id，reconcile 不再切回无关的首个就绪源。
+        let migration = SourceIdentityMigration.normalize(
+            sources: sources, currentId: id)
+        if migration.changed {
+            sources = migration.sources
+            scheduleSave(immediate: true)
+        }
         currentSourceId = id
         reconcileCurrentSource()
+    }
+
+    /// 点选确切行设为当前源：重复 id 时以 siteKey+name/api
+    /// 定位被点行并让它保留原 id，其余重复行重分配——选哪行
+    /// 就是哪行，不被同 id 首行冒充（花卷|4K）。
+    func setCurrentSource(_ source: SourceConfig) {
+        guard let index = sources.firstIndex(where: {
+            SourceIdentityMigration.isSameEntry($0, source)
+        }) ?? sources.firstIndex(where: { $0.id == source.id }) else { return }
+        let migration = SourceIdentityMigration.normalize(
+            sources: sources, currentId: source.id, preferredIndex: index)
+        if migration.changed {
+            sources = migration.sources
+        }
+        currentSourceId = sources[index].id
+        reconcileCurrentSource()
+        if migration.changed {
+            // currentSourceId 数值未变时 didSet 不落盘，显式保存迁移结果。
+            scheduleSave(immediate: true)
+        }
+        AppLogger.shared.log("STORE", "当前源切换为 \(sources[index].name)")
     }
 
     func source(byId id: UUID) -> SourceConfig? {
@@ -514,9 +641,13 @@ final class AppStore: ObservableObject {
         } else {
             subscriptions.append(updatedRecord)
         }
-        sources = SubscriptionImporter.merge(existing: sources,
-                                             subscriptionId: record.id,
-                                             newSites: parsed.sites)
+        // 合并结果再过身份归一：其它订阅/手动源的存量重复 id
+        // 不被刷新带回，当前源指向组内就绪行不被 reconcile 切回。
+        sources = SourceIdentityMigration.normalize(
+            sources: SubscriptionImporter.merge(existing: sources,
+                                                subscriptionId: record.id,
+                                                newSites: parsed.sites),
+            currentId: currentSourceId).sources
         // 直播组按订阅整组替换；同名同址保留旧 id，频道表缓存不失效。
         let oldLives = liveSources.filter { $0.subscriptionId == record.id }
         let newLives = parsed.liveSources.map { live -> LiveSourceConfig in

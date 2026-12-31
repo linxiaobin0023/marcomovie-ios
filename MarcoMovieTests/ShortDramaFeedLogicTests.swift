@@ -588,6 +588,41 @@ final class ShortDramaFeedModelTests: XCTestCase {
     }
 }
 
+// MARK: - 可见性记账（切 Tab/退后台/浮层分别解除，防串音）
+
+final class ShortDramaVisibilityGateTests: XCTestCase {
+
+    /// 真机 bug 复现序：短剧在播 → 切到剧集 Tab → 退后台 →
+    /// 回前台。回前台只解除 scene，tab 仍隐藏，不得续播。
+    func testForegroundDoesNotResumeWhenTabHidden() {
+        var gate = ShortDramaVisibilityGate()
+        XCTAssertTrue(gate.hide(.tab))
+        XCTAssertFalse(gate.hide(.scene))
+        XCTAssertFalse(gate.show(.scene))
+        XCTAssertTrue(gate.isHidden)
+        XCTAssertTrue(gate.show(.tab))
+        XCTAssertFalse(gate.isHidden)
+    }
+
+    func testCoverAndSceneStackIndependently() {
+        var gate = ShortDramaVisibilityGate()
+        XCTAssertTrue(gate.hide(.cover))
+        XCTAssertFalse(gate.hide(.scene))
+        XCTAssertFalse(gate.show(.cover))
+        XCTAssertTrue(gate.isHidden)
+        XCTAssertTrue(gate.show(.scene))
+    }
+
+    func testRepeatedHideShowIdempotent() {
+        var gate = ShortDramaVisibilityGate()
+        XCTAssertTrue(gate.hide(.tab))
+        XCTAssertFalse(gate.hide(.tab))
+        XCTAssertTrue(gate.show(.tab))
+        XCTAssertFalse(gate.show(.tab))
+        XCTAssertFalse(gate.isHidden)
+    }
+}
+
 // MARK: - 剧集锁定状态机（推荐 → 锁定 → 切集 → 退出）
 
 final class ShortDramaSeriesLockMachineTests: XCTestCase {

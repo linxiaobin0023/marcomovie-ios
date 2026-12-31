@@ -9,6 +9,7 @@ struct SourceListView: View {
     @State private var isImporting = false
     @State private var isImportingPlugin = false
     @State private var isConvertingInterface = false
+    @State private var isBrowsingRepository = false
     @State private var convertingSource: SourceConfig? = nil
     @State private var refreshingIds: Set<UUID> = []
     @State private var errorMessage: String? = nil
@@ -105,6 +106,11 @@ struct SourceListView: View {
                         Label("转换接口为插件源", systemImage: "arrow.triangle.2.circlepath")
                     }
                     Button {
+                        isBrowsingRepository = true
+                    } label: {
+                        Label("源仓库", systemImage: "shippingbox")
+                    }
+                    Button {
                         isAdding = true
                     } label: {
                         Label("手动添加源", systemImage: "plus")
@@ -115,7 +121,7 @@ struct SourceListView: View {
                         .contentShape(Rectangle())
                 }
                 .accessibilityLabel("添加源")
-                .accessibilityHint("导入订阅、导入插件包、转换接口为插件源或手动添加源")
+                .accessibilityHint("导入订阅、导入插件包、转换接口为插件源、源仓库或手动添加源")
             }
         }
         .sheet(isPresented: $isAdding) {
@@ -150,6 +156,12 @@ struct SourceListView: View {
         }
         .sheet(item: $convertingSource) { source in
             InterfaceConvertView(source: source)
+                .environmentObject(store)
+                .presentationDetents([.large])
+                .presentationDragIndicator(.visible)
+        }
+        .sheet(isPresented: $isBrowsingRepository) {
+            SourceRepositoryView()
                 .environmentObject(store)
                 .presentationDetents([.large])
                 .presentationDragIndicator(.visible)
@@ -337,7 +349,7 @@ struct SourceListView: View {
                 } else if !source.isEngineReady {
                     noticeMessage = "「\(source.name)」引擎待接入，暂不可设为当前源。"
                 } else {
-                    store.setCurrentSource(id: source.id)
+                    store.setCurrentSource(source)
                 }
             } label: {
                 HStack(spacing: 12) {
@@ -382,7 +394,7 @@ struct SourceListView: View {
 
             Menu {
                 if !isCurrent && selectable {
-                    Button { store.setCurrentSource(id: source.id) } label: {
+                    Button { store.setCurrentSource(source) } label: {
                         Label("设为当前", systemImage: "checkmark.circle")
                     }
                 }
@@ -418,7 +430,7 @@ struct SourceListView: View {
         .contextMenu {
             if selectable && !isCurrent {
                 Button {
-                    store.setCurrentSource(id: source.id)
+                    store.setCurrentSource(source)
                 } label: {
                     Label("设为当前", systemImage: "checkmark.circle")
                 }
@@ -493,6 +505,33 @@ enum SourceDeletionPrompt {
 
 // MARK: - 订阅导入
 
+/// 订阅解析结果落店（订阅入口与插件入口自动识别共用）。
+enum SubscriptionApplyHelper {
+    @discardableResult
+    static func apply(parsed: ParsedSubscription, urlString: String,
+                      store: AppStore) -> String {
+        let existing = store.subscriptions.first { $0.url == urlString }
+        let host = URL(string: urlString)?.host ?? "订阅"
+        let record = SubscriptionRecord(
+            id: existing?.id ?? parsed.sites.first?.subscriptionId ?? UUID(),
+            url: urlString,
+            name: existing?.name ?? host,
+            spiderJar: parsed.spiderJar,
+            siteCount: parsed.sites.count,
+            updatedAt: Date(),
+            createdAt: existing?.createdAt ?? Date()
+        )
+        store.applySubscription(record, parsed: parsed)
+        CspEngine.prewarm(sources: parsed.sites)
+        let ready = parsed.sites.filter { $0.isEngineReady }.count
+        let pending = parsed.sites.count - ready
+        AppLogger.shared.log("SUB", "导入完成 host=\(host) sites=\(parsed.sites.count) ready=\(ready)")
+        return "共 \(parsed.sites.count) 个源，可用 \(ready) 个"
+            + (pending > 0 ? "，引擎待接入 \(pending) 个（Python/CSP 等）。" : "。")
+            + parsed.noticeSuffix
+    }
+}
+
 /// 粘贴订阅 URL 导入 TVBox/CatVod 风格配置；同 URL 已存在则刷新该订阅。
 struct SubscriptionImportView: View {
     var initialURL: String = ""
@@ -505,12 +544,14 @@ struct SubscriptionImportView: View {
     @State private var errorMessage: String? = nil
     @State private var resultMessage: String? = nil
     @State private var isScanning = false
+    @State private var pluginPreview: HGPluginPreview? = nil
+    @State private var pendingPluginData: Data? = nil
 
     var body: some View {
         NavigationStack {
             MMFormPage(bottomInset: MMDesign.Layout.sheetBottomInset) {
                 MMFormSection(title: "订阅地址",
-                              footer: "支持 TVBox / CatVod 风格 JSON 配置。CSP 源首次导入会在后台转换插件（约 1–3 分钟），其余源可直接使用。") {
+                              footer: "支持 TVBox / CatVod 风格 JSON 配置；插件包链接也会自动识别并转预览安装。CSP 源首次导入会在后台转换插件（约 1–3 分钟），其余源可直接使用。") {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("订阅链接")
                             .font(.footnote.weight(.semibold))
@@ -580,6 +621,9 @@ struct SubscriptionImportView: View {
             .sheet(isPresented: $isScanning) {
                 QRScannerView { text in urlText = text }
             }
+            .sheet(item: $pluginPreview) { preview in
+                PluginPreviewView(preview: preview) { installPlugin() }
+            }
             .alert("导入失败", isPresented: errorBinding) {
                 Button("好", role: .cancel) { errorMessage = nil }
             } message: {
@@ -593,35 +637,40 @@ struct SubscriptionImportView: View {
                 set: { if !$0 { errorMessage = nil } })
     }
 
+    private func installPlugin() {
+        guard let pendingPluginData else { return }
+        do {
+            try PluginInstallHelper.install(data: pendingPluginData, store: store)
+            pluginPreview = nil
+            resultMessage = "已识别为插件包并安装完成。"
+            onImported?()
+            dismiss()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
     private func importSubscription() async {
         let urlString = urlText.trimmingCharacters(in: .whitespacesAndNewlines)
         isWorking = true
         defer { isWorking = false }
-        // 同 URL 已导入则复用订阅 id（等价刷新，保留源 id）。
-        let existing = store.subscriptions.first { $0.url == urlString }
-        let subscriptionId = existing?.id ?? UUID()
         do {
-            let parsed = try await SubscriptionImporter.fetch(urlString: urlString,
-                                                              subscriptionId: subscriptionId)
-            let host = URL(string: urlString)?.host ?? "订阅"
-            let record = SubscriptionRecord(
-                id: subscriptionId,
-                url: urlString,
-                name: existing?.name ?? host,
-                spiderJar: parsed.spiderJar,
-                siteCount: parsed.sites.count,
-                updatedAt: Date(),
-                createdAt: existing?.createdAt ?? Date()
-            )
-            store.applySubscription(record, parsed: parsed)
-            // CSP jar 后台预转换（首次约 161 秒），进度在源管理页横幅展示。
-            CspEngine.prewarm(sources: parsed.sites)
-            let ready = parsed.sites.filter { $0.isEngineReady }.count
-            let pending = parsed.sites.count - ready
-            resultMessage = "导入成功：共 \(parsed.sites.count) 个源，可用 \(ready) 个"
-                + (pending > 0 ? "，引擎待接入 \(pending) 个（Python/CSP 等）。" : "。")
-                + parsed.noticeSuffix
-            AppLogger.shared.log("SUB", "导入完成 url host=\(host) sites=\(parsed.sites.count) ready=\(ready)")
+            // 单次下载后按内容识别：插件包转静态预览确认安装，
+            // 不重复请求（带 ticket 链接重复下载可能再次扣费/失效）。
+            let (data, url) = try await SubscriptionImporter.fetchPayload(urlString: urlString)
+            if ImportPayloadDetector.detect(data) == .pluginPackage {
+                pluginPreview = try HGPluginPackage.preview(data)
+                pendingPluginData = data
+                resultMessage = "已识别为插件包，请在预览中确认安装。"
+                return
+            }
+            let existing = store.subscriptions.first { $0.url == urlString }
+            let parsed = try SubscriptionParser.parse(
+                text: String(decoding: data, as: UTF8.self), baseURL: url,
+                subscriptionId: existing?.id ?? UUID())
+            resultMessage = "导入成功："
+                + SubscriptionApplyHelper.apply(
+                    parsed: parsed, urlString: urlString, store: store)
             onImported?()
         } catch {
             errorMessage = error.localizedDescription

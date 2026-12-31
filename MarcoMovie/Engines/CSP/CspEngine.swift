@@ -57,6 +57,8 @@ final class CspEngine: SourceEngine {
         categories: [MediaCategory], items: [MediaItem], itemSource: String?
     ) {
         let json = try await invoke(config: config, method: "homeContent", args: [true])
+        SourceFilterDefinitionStore.shared.record(
+            SourceFilterParser.parse(json: json), for: config)
         var result = try CspResultParser.parseHome(json: json)
         var itemSource: String? = result.items.isEmpty ? nil : "homeContent"
         if result.items.isEmpty {
@@ -96,11 +98,21 @@ final class CspEngine: SourceEngine {
         return (result.categories, result.items, itemSource)
     }
 
+    var supportsRemoteFilter: Bool { true }
+
     func category(config: SourceConfig, categoryId: String, page: Int) async throws -> [MediaItem] {
+        try await category(config: config, categoryId: categoryId,
+                           page: page, extend: [:])
+    }
+
+    func category(config: SourceConfig, categoryId: String, page: Int,
+                  extend: [String: String]) async throws -> [MediaItem] {
         // Spider.categoryContent(tid, pg, filter, extend)
         let json = try await invoke(
             config: config, method: "categoryContent",
-            args: [categoryId, String(page), false, [String: String]()])
+            args: [categoryId, String(page), !extend.isEmpty, extend])
+        SourceFilterDefinitionStore.shared.record(
+            SourceFilterParser.parse(json: json), for: config)
         return try CspResultParser.parseList(json: json)
     }
 
@@ -157,6 +169,7 @@ final class CspEngine: SourceEngine {
     func resolvePage(_ page: PlaySniffNeeded) async throws -> PlayResult {
         var result = try await WebViewEngine.sniff(url: page.url, headers: page.headers)
         if result.danmakuURL == nil { result.danmakuURL = page.danmakuURL }
+        if result.subtitleURL == nil { result.subtitleURL = page.subtitleURL }
         return result
     }
 

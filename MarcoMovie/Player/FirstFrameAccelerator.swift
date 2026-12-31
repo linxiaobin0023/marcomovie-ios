@@ -66,6 +66,7 @@ final class NetworkPathGate {
     static let shared = NetworkPathGate()
     private let lock = NSLock()
     private var expensiveOrConstrained = false
+    private var kind: CloudPathKind = .wifi
     private let monitor = NWPathMonitor()
     private let queue = DispatchQueue(label: "app.marcomovie.network-path", qos: .utility)
 
@@ -73,13 +74,25 @@ final class NetworkPathGate {
         monitor.pathUpdateHandler = { [weak self] path in
             guard let self else { return }
             let value = path.isExpensive || path.isConstrained
-            self.lock.withLock { self.expensiveOrConstrained = value }
+            // 低数据与蜂窝/热点分档（网盘连接数上限不同，
+            // 合并压 4 连接是真机恒 4MB/s 的嫌疑之一）。
+            let kind: CloudPathKind = path.isConstrained
+                ? .constrained
+                : (path.isExpensive ? .expensive : .wifi)
+            self.lock.withLock {
+                self.expensiveOrConstrained = value
+                self.kind = kind
+            }
         }
         monitor.start(queue: queue)
     }
 
     var isExpensiveOrConstrained: Bool {
         lock.withLock { expensiveOrConstrained }
+    }
+
+    var pathKind: CloudPathKind {
+        lock.withLock { kind }
     }
 }
 

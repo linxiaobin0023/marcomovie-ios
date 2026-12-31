@@ -88,7 +88,7 @@ final class DownloadManager: NSObject, ObservableObject {
         return dir
     }
 
-    /// 下载目录内安全文件 URL：支持多文件 BT 种子的相对子目录（如 `Movie/Movie.mkv`），
+    /// 下载目录内安全文件 URL：支持相对子目录（如 HLS 分片目录、旧 BT 文件），
     /// 逐段拒绝 `.` / `..` / 空段与绝对路径前缀，并校验标准化路径严格落在下载目录内。
     static func safeDownloadFileURL(fileName: String) -> URL? {
         let normalized = fileName
@@ -153,12 +153,14 @@ final class DownloadManager: NSObject, ObservableObject {
     // MARK: - 操作
 
     /// 新建下载（标题 + 直链 + 可选请求头）。m3u8 走分片下载（kind=hls），
-    /// 磁力走 BT，其余走后台 URLSession 单文件。
+    /// 其余走后台 URLSession 单文件。磁力/BT 已砍（2026-12-31），
+    /// 明确拒绝不入队，调用方以 MagnetLinkPolicy.unsupportedMessage 提示。
     @discardableResult
     func enqueue(title: String, url: String, headers: [String: String] = [:],
                  format: String? = nil) -> DownloadRecord? {
-        if TorrentMagnet.isMagnet(url) {
-            return TorrentManager.shared.enqueueMagnet(url, title: title)
+        if MagnetLinkPolicy.isMagnet(url) {
+            AppLogger.shared.log("DOWNLOAD", "磁力链接不支持，已拒绝入队")
+            return nil
         }
         guard URL(string: url) != nil else {
             AppLogger.shared.log("DOWNLOAD", "URL 无效: \(url)")
@@ -185,8 +187,28 @@ final class DownloadManager: NSObject, ObservableObject {
         return record
     }
 
+    /// 旧 BT 任务退役（砍 BT 后存量记录）：未完成的置失败并明示
+    /// 不支持，不卡在「下载中」；已完成且本地文件在的保留可播。
+    func retireLegacyTorrentRecords() {
+        for record in AppStore.shared.downloads
+        where record.isTorrent && record.state != "completed" {
+            update(record.id) {
+                $0.state = "failed"
+                $0.errorMessage = MagnetLinkPolicy.unsupportedMessage
+            }
+        }
+    }
+
     func start(_ record: DownloadRecord) {
-        if record.isTorrent { TorrentManager.shared.start(record); return }
+        if record.isTorrent {
+            if record.state != "completed" {
+                update(record.id) {
+                    $0.state = "failed"
+                    $0.errorMessage = MagnetLinkPolicy.unsupportedMessage
+                }
+            }
+            return
+        }
         if record.isHLS { startHLS(record); return }
         guard tasks[record.id] == nil else { return }
         var task: URLSessionDownloadTask
@@ -211,7 +233,7 @@ final class DownloadManager: NSObject, ObservableObject {
     }
 
     func pause(_ record: DownloadRecord) {
-        if record.isTorrent { TorrentManager.shared.pause(record); return }
+        if record.isTorrent { start(record); return }
         if record.isHLS {
             hlsTasks[record.id]?.cancel()
             hlsTasks[record.id] = nil
@@ -246,7 +268,7 @@ final class DownloadManager: NSObject, ObservableObject {
     }
 
     func cancel(_ record: DownloadRecord) {
-        if record.isTorrent { TorrentManager.shared.cancel(record); return }
+        if record.isTorrent { start(record); return }
         if record.isHLS {
             hlsTasks[record.id]?.cancel()
             hlsTasks[record.id] = nil
@@ -266,7 +288,7 @@ final class DownloadManager: NSObject, ObservableObject {
 
     /// 删除记录并清理本地文件与 resumeData。
     func delete(_ record: DownloadRecord) {
-        if record.isTorrent { TorrentManager.shared.delete(record); return }
+        // 旧 BT 记录走通用删除：删本地文件（若有）+ 删记录。
         hlsTasks[record.id]?.cancel()
         hlsTasks[record.id] = nil
         hlsGeneration[record.id, default: 0] += 1
@@ -286,7 +308,7 @@ final class DownloadManager: NSObject, ObservableObject {
     }
 
     func isActive(_ record: DownloadRecord) -> Bool {
-        if record.isTorrent { return TorrentManager.shared.isActive(record) }
+        if record.isTorrent { return false }
         return record.isHLS ? hlsTasks[record.id] != nil : tasks[record.id] != nil
     }
 

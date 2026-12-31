@@ -186,7 +186,7 @@ final class FirstFrameAcceleratorTests: XCTestCase {
         XCTAssertEqual(PlaybackSignals.firstFrameBudget(
             kind: .mpv, noProgress: true, downloadSpeed: 0), 7)
         XCTAssertEqual(PlaybackSignals.firstFrameBudget(
-            kind: .fsPlayer, noProgress: false, downloadSpeed: 0), 18)
+            kind: .mpv, noProgress: false, downloadSpeed: 0), 18)
         XCTAssertEqual(PlaybackSignals.firstFrameBudget(
             kind: .avPlayer, noProgress: true, downloadSpeed: 0), 8)
         // 有进展不误杀慢代理。

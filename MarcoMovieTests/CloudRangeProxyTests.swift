@@ -253,9 +253,18 @@ extension CloudRangeProxyTests {
         let wifi = CloudRangeProxy.effectivePolicy(
             CloudAccelPolicy.policy(for: .quark), expensiveOrConstrained: false)
         XCTAssertEqual(wifi.connections, 16)
+        // 布尔兼容形态按低数据档：起步 4，但 maxConnections
+        // 不再钉死（切回 WiFi 后自适应上探恢复，2026-12-27）。
         let cell = CloudRangeProxy.effectivePolicy(
             CloudAccelPolicy.policy(for: .quark), expensiveOrConstrained: true)
         XCTAssertEqual(cell.connections, 4)
-        XCTAssertEqual(cell.maxConnections, 4)
+        XCTAssertEqual(cell.maxConnections, 24)
+        // 蜂窝/热点档起步 8，低数据档起步 4。
+        XCTAssertEqual(CloudRangeProxy.effectivePolicy(
+            CloudAccelPolicy.policy(for: .quark),
+            pathKind: .expensive).connections, 8)
+        XCTAssertEqual(CloudRangeProxy.effectivePolicy(
+            CloudAccelPolicy.policy(for: .quark),
+            pathKind: .constrained).connections, 4)
     }
 }

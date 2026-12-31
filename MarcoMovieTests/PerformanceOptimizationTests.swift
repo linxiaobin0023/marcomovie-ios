@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 import Network
 import XCTest
 @testable import MarcoMovie
@@ -6,7 +7,7 @@ import XCTest
 /// Phase 1 & Phase 2 性能优化回归与基准验证测试：
 /// 覆盖 AppLogger、LocalCache/SourceHealthTracker、SecretVault 密文缓存、
 /// AppStore 批量合并与 O(1) 索引、SubscriptionParser jarMD5、JSEngine DOM 缓存、
-/// NativeMediaProxyServer 原生流转发、TorrentStreamServer 尾部 Range 与 Keep-Alive、
+/// NativeMediaProxyServer 原生流转发、
 /// NativeJvmRuntime 零二次序列化。
 final class PerformanceOptimizationTests: XCTestCase {
 
@@ -65,6 +66,96 @@ final class PerformanceOptimizationTests: XCTestCase {
         }
 
         LocalCache.shared.clearNamespace(ns)
+    }
+
+    // MARK: - 首页快照 SWR 静默刷新处置（2026-12-31）
+
+    func testHomeSnapshotRefreshPolicy() {
+        typealias Policy = HomeSnapshotRefreshPolicy
+        // 有快照上屏 + 空结果 -> 保留旧墙
+        XCTAssertEqual(Policy.decide(hasDisplayedSnapshot: true,
+                                     fetchedItemsEmpty: true,
+                                     contentUnchanged: false),
+                       .retainDisplayed)
+        // 有快照 + 内容未变 -> 只刷时间戳零重排
+        XCTAssertEqual(Policy.decide(hasDisplayedSnapshot: true,
+                                     fetchedItemsEmpty: false,
+                                     contentUnchanged: true),
+                       .refreshTimestampOnly)
+        // 有快照 + 内容变化 -> 替换
+        XCTAssertEqual(Policy.decide(hasDisplayedSnapshot: true,
+                                     fetchedItemsEmpty: false,
+                                     contentUnchanged: false),
+                       .apply)
+        // 无快照 -> 一律应用（含空结果走空态）
+        XCTAssertEqual(Policy.decide(hasDisplayedSnapshot: false,
+                                     fetchedItemsEmpty: true,
+                                     contentUnchanged: false),
+                       .apply)
+        let cats = [MediaCategory(id: "1", name: "电影")]
+        let items = [MediaItem(id: "a", title: "甲", posterURL: "https://x/a.jpg")]
+        XCTAssertTrue(Policy.contentUnchanged(
+            newCategories: cats, newItems: items,
+            displayedCategories: cats, displayedItems: items))
+        XCTAssertFalse(Policy.contentUnchanged(
+            newCategories: cats,
+            newItems: [MediaItem(id: "a", title: "甲", posterURL: "https://x/b.jpg",
+                                 remarks: "更新至2集")],
+            displayedCategories: cats, displayedItems: items))
+    }
+
+    // MARK: - 海报按显示尺寸降采样（2026-12-31 三档）
+
+    func testPosterDecodeDownsampledToDisplayTiers() throws {
+        // 1200x1800 原图（纯色非黑，避免黑边裁剪干扰尺寸断言）
+        let format = UIGraphicsImageRendererFormat()
+        format.opaque = true
+        format.scale = 1
+        let big = UIGraphicsImageRenderer(
+            size: CGSize(width: 1200, height: 1800), format: format).image { ctx in
+            UIColor.systemRed.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 1200, height: 1800))
+        }
+        let data = try XCTUnwrap(big.jpegData(compressionQuality: 0.9))
+        for (tier, bound) in [(240, 240), (480, 480), (960, 960)] {
+            let decoded = try XCTUnwrap(
+                PosterImageLoader.decodeDownsampled(data: data, maxPixel: tier))
+            let px = CGSize(width: decoded.size.width * decoded.scale,
+                            height: decoded.size.height * decoded.scale)
+            XCTAssertLessThanOrEqual(max(px.width, px.height),
+                                     CGFloat(bound) + 1,
+                                     "档位 \(tier) 长边超界: \(px)")
+            XCTAssertEqual(px.width / px.height, 2.0 / 3.0, accuracy: 0.02)
+        }
+        // 小图不放大
+        let small = UIGraphicsImageRenderer(
+            size: CGSize(width: 100, height: 150), format: format).image { ctx in
+            UIColor.systemGreen.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 100, height: 150))
+        }
+        let smallData = try XCTUnwrap(small.jpegData(compressionQuality: 0.9))
+        let decodedSmall = try XCTUnwrap(
+            PosterImageLoader.decodeDownsampled(data: smallData, maxPixel: 480))
+        XCTAssertLessThanOrEqual(
+            max(decodedSmall.size.width, decodedSmall.size.height), 151)
+    }
+
+    func testPosterSmallTierReusesLargerCachedTier() {
+        let url = URL(string: "https://example.com/tier-\(UUID().uuidString).jpg")!
+        defer { PosterImageCache.shared.removeAllForTests() }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let img = UIGraphicsImageRenderer(
+            size: CGSize(width: 320, height: 480), format: format).image { ctx in
+            UIColor.systemBlue.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 320, height: 480))
+        }
+        PosterImageCache.shared.removeAllForTests()
+        PosterImageCache.shared.store(img, for: url, maxPixel: 480)
+        // 小档请求直接复用已缓存大档；大档请求先拿小档预览
+        XCTAssertNotNil(PosterImageCache.shared.image(for: url, maxPixel: 240))
+        XCTAssertNil(PosterImageCache.shared.image(for: url, maxPixel: 960))
+        XCTAssertNotNil(PosterImageCache.shared.bestAvailableImage(for: url, maxPixel: 960))
     }
 
     func testSourceHealthTrackerScoringAndCapabilities() {
@@ -139,39 +230,6 @@ final class PerformanceOptimizationTests: XCTestCase {
         XCTAssertEqual(obj["method"] as? String, "detailContent")
         let args = try XCTUnwrap(obj["args"] as? [[String]])
         XCTAssertEqual(args, [["id-1", "带\"引号\"与中文"]])
-    }
-
-    // MARK: - TorrentManager & TorrentStreamServer 尾部 Range 与 Keep-Alive
-
-    func testTorrentStreamServerServesTailRangeForMoovAtom() async throws {
-        let tmpFile = FileManager.default.temporaryDirectory
-            .appendingPathComponent("bt-tail-\(UUID().uuidString).mp4")
-        let payload = Data((0..<256).map { UInt8($0) })
-        try payload.write(to: tmpFile)
-        defer { try? FileManager.default.removeItem(at: tmpFile) }
-
-        // 模拟仅首尾分片已下载（0..15 与 240..255 可用，中间 16..239 未下载）
-        let token = "tok-\(UUID().uuidString.prefix(8))"
-        let target = TorrentStreamServer.StreamTarget(
-            fileURL: tmpFile,
-            fileSize: Int64(payload.count),
-            contentType: "video/mp4",
-            isRangeAvailable: { start, endInclusive in
-                (start >= 0 && endInclusive <= 15) || (start >= 240 && endInclusive <= 255)
-            }
-        )
-        guard let streamURL = TorrentStreamServer.shared.register(token: token, target: target) else {
-            XCTFail("TorrentStreamServer 注册失败")
-            return
-        }
-        defer { TorrentStreamServer.shared.unregister(token: token) }
-
-        var req = URLRequest(url: streamURL)
-        req.setValue("bytes=240-255", forHTTPHeaderField: "Range")
-        let (data, resp) = try await URLSession.shared.data(for: req)
-        let http = try XCTUnwrap(resp as? HTTPURLResponse)
-        XCTAssertEqual(http.statusCode, 206)
-        XCTAssertEqual(data, Data(240...255))
     }
 
     // MARK: - NativeMediaProxyServer 端到端带头流式代理 + 206 Range 透传

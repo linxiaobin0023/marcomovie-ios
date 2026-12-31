@@ -2,7 +2,7 @@ import XCTest
 @testable import MarcoMovie
 
 /// 批次1删除确认（A05/UX-57/UX-36）：只测确认文案纯逻辑——
-/// 影响面计数、保留项、当前源/做种/大小明示；弹窗点按与取消零变化靠模拟器实按。
+/// 影响面计数、保留项、当前源/大小明示；弹窗点按与取消零变化靠模拟器实按。
 final class DeletionConfirmationTests: XCTestCase {
 
     // MARK: - 订阅 / 单源
@@ -41,7 +41,7 @@ final class DeletionConfirmationTests: XCTestCase {
 
     func testCompletedDownloadMessageShowsFileAndSize() {
         let message = DownloadDeletionPrompt.message(
-            title: "示例片", state: "completed", isTorrent: false,
+            title: "示例片", state: "completed",
             downloadedBytes: 1_000_000, totalBytes: 2_000_000, hasLocalFile: true)
         XCTAssertTrue(message.contains("本地文件"))
         XCTAssertTrue(message.contains("无法恢复"))
@@ -50,17 +50,18 @@ final class DeletionConfirmationTests: XCTestCase {
         XCTAssertTrue(message.contains("（"))
     }
 
-    func testCompletedTorrentMessageMentionsSeeding() {
+    func testCompletedMessageNoSeedingMention() {
+        // BT 已砍：删除文案不再提做种。
         let message = DownloadDeletionPrompt.message(
-            title: "示例片", state: "completed", isTorrent: true,
+            title: "示例片", state: "completed",
             downloadedBytes: nil, totalBytes: nil, hasLocalFile: true)
-        XCTAssertTrue(message.contains("停止做种"))
+        XCTAssertFalse(message.contains("做种"))
         XCTAssertFalse(message.contains("（"))
     }
 
     func testCompletedWithoutFileOnlyDeletesRecord() {
         let message = DownloadDeletionPrompt.message(
-            title: "示例片", state: "completed", isTorrent: false,
+            title: "示例片", state: "completed",
             downloadedBytes: nil, totalBytes: nil, hasLocalFile: false)
         XCTAssertTrue(message.contains("只删除这条下载记录"))
     }
@@ -68,20 +69,20 @@ final class DeletionConfirmationTests: XCTestCase {
     func testInProgressDownloadMessageStopsTask() {
         for state in ["downloading", "pending", "paused"] {
             let message = DownloadDeletionPrompt.message(
-                title: "示例片", state: state, isTorrent: false,
+                title: "示例片", state: state,
                 downloadedBytes: 500_000, totalBytes: 2_000_000, hasLocalFile: false)
             XCTAssertTrue(message.contains("停止任务"), state)
             XCTAssertTrue(message.contains("已下载"), state)
         }
         let noBytes = DownloadDeletionPrompt.message(
-            title: "示例片", state: "pending", isTorrent: false,
+            title: "示例片", state: "pending",
             downloadedBytes: nil, totalBytes: nil, hasLocalFile: false)
         XCTAssertFalse(noBytes.contains("已下载 "))
     }
 
     func testFailedDownloadMessage() {
         let message = DownloadDeletionPrompt.message(
-            title: "示例片", state: "failed", isTorrent: false,
+            title: "示例片", state: "failed",
             downloadedBytes: 100, totalBytes: nil, hasLocalFile: false)
         XCTAssertTrue(message.contains("失败的下载任务"))
     }

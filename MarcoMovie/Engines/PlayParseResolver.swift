@@ -87,6 +87,7 @@ enum PlayParseResolver {
     static func parseJSONResponse(data: Data,
                                   baseHeaders: [String: String],
                                   danmakuURL: String?,
+                                  subtitleURL: String? = nil,
                                   originalPageURL: String) -> PlayResult? {
         guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return nil
@@ -123,7 +124,10 @@ enum PlayParseResolver {
             ?? (urlStr.lowercased().contains(".m3u8") ? "m3u8"
                 : (urlStr.lowercased().contains(".mp4") ? "mp4" : nil))
         let dm = SubscriptionParser.stringValue(obj["danmaku"]) ?? danmakuURL
-        return PlayResult(url: urlStr, headers: headers, format: format, danmakuURL: dm)
+        let subt = SubtitleURLField.extract(
+            from: obj, stringValue: SubscriptionParser.stringValue) ?? subtitleURL
+        return PlayResult(url: urlStr, headers: headers, format: format,
+                          danmakuURL: dm, subtitleURL: subt)
     }
 
     /// 统一解析入口：根据 `page.jx` 与目标是否官站选择最优路径（JSON 解析 → Web 解析 / 直接 WebView 嗅探）。
@@ -165,6 +169,7 @@ enum PlayParseResolver {
                    !(isOfficialPlatformURL(result.url)
                      && !WebViewSniffLogic.isDirectMediaURL(result.url)) {
                     if result.danmakuURL == nil { result.danmakuURL = page.danmakuURL }
+                    if result.subtitleURL == nil { result.subtitleURL = page.subtitleURL }
                     if !host.isEmpty {
                         SourceHealthTracker.shared.recordPreferredParser(
                             host: host, parserURL: parser.url)
@@ -178,6 +183,7 @@ enum PlayParseResolver {
         do {
             var result = try await WebViewEngine.sniff(url: page.url, headers: page.headers)
             if result.danmakuURL == nil { result.danmakuURL = page.danmakuURL }
+            if result.subtitleURL == nil { result.subtitleURL = page.subtitleURL }
             return result
         } catch {
             // 4) 非官站直接嗅探失败且还有未尝试过的 JSON 解析器时兜底一轮。
@@ -224,6 +230,7 @@ enum PlayParseResolver {
                             // 随直链扩散），只认解析器响应自带头。
                             baseHeaders: [:],
                             danmakuURL: page.danmakuURL,
+                            subtitleURL: page.subtitleURL,
                             originalPageURL: page.url) {
                             return (parser, result)
                         }

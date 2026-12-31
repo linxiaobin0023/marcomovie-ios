@@ -14,9 +14,6 @@ struct MarcoMovieApp: App {
         if let v = AcceptanceMode.arg("-MMPreferMPV") {
             settings.preferMPVPlayer = (v == "1"); changed = true
         }
-        if let v = AcceptanceMode.arg("-MMPreferFS") {
-            settings.preferFSPlayer = (v == "1"); changed = true
-        }
         if let v = AcceptanceMode.arg("-MMAppearance") {
             settings.appearanceMode = v; changed = true
         }

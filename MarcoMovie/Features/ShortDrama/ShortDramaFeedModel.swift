@@ -2,9 +2,39 @@ import Combine
 import Foundation
 import SwiftUI
 
-// MARK: - 播放控制（复用三引擎，不新造播放器）
+/// Feed 不可见的原因。切 Tab、退后台、打开选片/信息浮层是
+/// 三个独立来源，必须分别记账：旧实现共用一个 isHidden，
+/// 在剧集页（短剧 Tab 已隐藏）退后台再回前台，scenePhase
+/// 的 show() 会把 Tab 隐藏也一并解除，短剧在剧集页串音
+/// 自动播放（2026-12-31 真机反馈）。只有全部原因解除才续播。
+enum ShortDramaHideReason: Hashable {
+    case tab
+    case scene
+    case cover
+}
 
-/// 短剧 Feed 的播放控制层：只持有现有 PlayerSession（三引擎 +
+struct ShortDramaVisibilityGate {
+    private(set) var reasons: Set<ShortDramaHideReason> = []
+    var isHidden: Bool { !reasons.isEmpty }
+
+    /// 返回是否由可见变为隐藏（首个原因）。
+    mutating func hide(_ reason: ShortDramaHideReason) -> Bool {
+        let wasHidden = isHidden
+        reasons.insert(reason)
+        return !wasHidden
+    }
+
+    /// 返回是否由隐藏变为可见（最后一个原因解除）。
+    mutating func show(_ reason: ShortDramaHideReason) -> Bool {
+        let wasHidden = isHidden
+        reasons.remove(reason)
+        return wasHidden && !isHidden
+    }
+}
+
+// MARK: - 播放控制（复用双引擎，不新造播放器）
+
+/// 短剧 Feed 的播放控制层：只持有现有 PlayerSession（双引擎 +
 /// 网盘多连接加速都走原有 load 路径，强制硬解设置不被触碰），
 /// 负责选引擎、失败兜底换引擎、静音与状态镜像。
 /// 详情页的自动播放/竞速/选集抽屉是另一条会话，互不干扰。
@@ -53,15 +83,11 @@ final class ShortDramaPlayerController: ObservableObject {
     /// （重试时收紧，见 ShortDramaFeedLogic 重试有界常量）。
     private var firstFrameWatchdogSeconds: Double = 12
     private var firstFrameDeadlineAt: Date?
-    /// 经系统音量静音（mpv/FS 无公开静音 API）时记下的原音量，
-    /// 取消静音/离页时恢复，绝不把用户手机留在静音状态。
-    private var volumeBeforeMute: Float?
 
     var timeline: PlaybackTimeline {
         switch kind {
         case .avPlayer: return session.avEngine.timeline
         case .mpv: return session.mpvEngine.timeline
-        case .fsPlayer: return session.fsEngine.timeline
         }
     }
 
@@ -70,8 +96,9 @@ final class ShortDramaPlayerController: ObservableObject {
     var wantsToPlay: Bool { wantsPlay }
 
     /// 加载并（按 autoplay）起播。选引擎走现有
-    /// PlayerEngineSelection.preferredKind（HLS→AV、mp4→FS、
-    /// 网盘非 HLS→mpv/FS 吃多连接加速、失败记忆跳过坏组合）。
+    /// PlayerEngineSelection.preferredKind（HLS→AV、mp4 按
+    /// 优先 MPV 设置选 AV/mpv、网盘非 HLS→mpv 吃多连接加速、
+    /// 失败记忆跳过坏组合）。
     func load(result: PlayResult, titleHint: String,
               resumeSeconds: Double, autoplay: Bool,
               firstFrameWatchdogSeconds: Double = 12,
@@ -106,8 +133,6 @@ final class ShortDramaPlayerController: ObservableObject {
             session.avEngine.load(result: result, startAt: startAt)
         case .mpv:
             session.mpvEngine.load(result: result, startAt: startAt)
-        case .fsPlayer:
-            session.fsEngine.load(result: result, startAt: startAt)
         }
         applyMute()
         if wantsPlay { play() } else { pause() }
@@ -125,8 +150,18 @@ final class ShortDramaPlayerController: ObservableObject {
         } ?? firstFrameWatchdogSeconds
         let waitSeconds = min(firstFrameWatchdogSeconds, remaining)
         firstFrameWatchdog = Task { [weak self] in
-            try? await Task.sleep(
-                nanoseconds: UInt64(waitSeconds * 1_000_000_000))
+            // 有加载速度不判超时：轮询累计连续无进展时长，
+            // 有速度/缓冲进展即清零（2026-12-27 用户要求）。
+            var continuousNoProgress = 0.0
+            while continuousNoProgress < waitSeconds {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                guard let self, !Task.isCancelled,
+                      gen == self.generation, armedKind == self.kind,
+                      self.wantsPlay, !self.hasFirstFrame else { return }
+                let speed = self.timeline.downloadSpeed
+                continuousNoProgress = speed > PlaybackSignals.progressSpeedThreshold
+                    ? 0 : continuousNoProgress + 0.5
+            }
             guard let self, !Task.isCancelled,
                   gen == self.generation, armedKind == self.kind,
                   self.wantsPlay, !self.hasFirstFrame else { return }
@@ -142,7 +177,6 @@ final class ShortDramaPlayerController: ObservableObject {
         switch kind {
         case .avPlayer: session.avEngine.play()
         case .mpv: session.mpvEngine.play()
-        case .fsPlayer: session.fsEngine.play()
         }
     }
 
@@ -151,7 +185,6 @@ final class ShortDramaPlayerController: ObservableObject {
         switch kind {
         case .avPlayer: session.avEngine.pause()
         case .mpv: session.mpvEngine.pause()
-        case .fsPlayer: session.fsEngine.pause()
         }
     }
 
@@ -159,7 +192,6 @@ final class ShortDramaPlayerController: ObservableObject {
         switch kind {
         case .avPlayer: session.avEngine.seek(to: seconds)
         case .mpv: session.mpvEngine.seek(to: seconds)
-        case .fsPlayer: session.fsEngine.seek(to: seconds)
         }
     }
 
@@ -170,7 +202,6 @@ final class ShortDramaPlayerController: ObservableObject {
         generation += 1
         currentResult = nil
         session.stopAll()
-        restoreSystemVolume()
         isPlaying = false
         isBuffering = false
         hasFirstFrame = false
@@ -184,44 +215,22 @@ final class ShortDramaPlayerController: ObservableObject {
         applyMute()
     }
 
-    /// 三引擎静音（2026-12-23 真机反馈按了没静音，根因修复）：
-    /// AV 原生 player.isMuted、mpv 原生 mute 属性；FS 运行时无
-    /// volume 符号，走系统音量（SystemVolume 已修 MPVolumeView
-    /// 挂 window，旧实现不在层级改滑杆不生效）。切条/切集
-    /// load 与切引擎 startEngine、play 都重调本方法，静音状态
-    /// 跨条目/引擎保持；取消静音恢复系统音量原值。
+    /// 双引擎静音（2026-12-23 真机反馈按了没静音，根因修复）：
+    /// AV 原生 player.isMuted、mpv 原生 mute 属性，均为引擎内
+    /// 静音、不动系统音量。切条/切集 load 与切引擎 startEngine、
+    /// play 都重调本方法，静音状态跨条目/引擎保持。
     private func applyMute() {
         session.avEngine.player.isMuted = isMuted
         session.mpvEngine.setMuted(isMuted)
-        if kind == .fsPlayer {
-            if isMuted {
-                if volumeBeforeMute == nil {
-                    volumeBeforeMute = SystemVolume.value
-                }
-                SystemVolume.set(0)
-            } else {
-                restoreSystemVolume()
-            }
-        } else {
-            restoreSystemVolume()
-        }
         AppLogger.shared.log(
             "SHORT",
-            "mute applied kind=\(kind.rawValue) muted=\(isMuted) avMuted=\(session.avEngine.player.isMuted) mpvMuted=\(session.mpvEngine.isMuted) sysVol=\(String(format: "%.2f", SystemVolume.value))")
+            "mute applied kind=\(kind.rawValue) muted=\(isMuted) avMuted=\(session.avEngine.player.isMuted) mpvMuted=\(session.mpvEngine.isMuted)")
     }
 
-    /// 切 Tab/离开 Feed 时恢复系统音量（静音偏好保留，回来续播时再压下）。
-    func suspendMute() { restoreSystemVolume() }
+    /// 切 Tab/离开 Feed：双引擎均为原生静音、不占系统音量，
+    /// 无需恢复；回来续播时 resumeMute 重申静音偏好。
+    func suspendMute() {}
     func resumeMute() { applyMute() }
-
-    private func restoreSystemVolume() {
-        guard let previous = volumeBeforeMute else { return }
-        volumeBeforeMute = nil
-        // 用户在静音期间自己调过音量（当前非 0）就不覆盖他的选择。
-        if SystemVolume.value == 0 {
-            SystemVolume.set(previous)
-        }
-    }
 
     // MARK: 引擎状态镜像
 
@@ -275,22 +284,11 @@ final class ShortDramaPlayerController: ObservableObject {
                 .store(in: &cancellables)
             engine.$videoSize.sink { [weak self] in self?.videoSize = $0 }
                 .store(in: &cancellables)
-        case .fsPlayer:
-            let engine = session.fsEngine
-            engine.$state.dropFirst().sink { handle(state: $0) }.store(in: &cancellables)
-            engine.$isPlaying.sink { [weak self] in self?.isPlaying = $0 }
-                .store(in: &cancellables)
-            engine.$isBuffering.sink { [weak self] in self?.isBuffering = $0 }
-                .store(in: &cancellables)
-            engine.$hasFirstFrame.sink { handle(firstFrame: $0) }
-                .store(in: &cancellables)
-            engine.$videoSize.sink { [weak self] in self?.videoSize = $0 }
-                .store(in: &cancellables)
         }
     }
 
-    /// 引擎失败先按现有规则兜底换一次引擎（AV 不支持的容器
-    /// mpv↔FS 互兜、绝不落 AV 黑屏），双失败才上报 Feed 层。
+    /// 引擎失败先按现有规则兜底换一次引擎（AV↔mpv 互兜），
+    /// 双失败才上报 Feed 层。
     private func handleEngineFailure(message: String) {
         guard let result = currentResult,
               handledFailureKind != kind else { return }
@@ -507,7 +505,8 @@ final class ShortDramaFeedModel: ObservableObject {
     private var userPaused = false
     private var lastNavigationWasManual = false
     private var wasPlayingBeforeHide = false
-    private var isHidden = false
+    private var visibilityGate = ShortDramaVisibilityGate()
+    private var isHidden: Bool { visibilityGate.isHidden }
     private var loadTask: Task<Void, Never>?
     private var resolveTask: Task<Void, Never>?
     private var prefetchTask: Task<Void, Never>?
@@ -1233,7 +1232,9 @@ final class ShortDramaFeedModel: ObservableObject {
     /// 位置，退出剧集后推荐流从这部剧继续刷。
     func enterSeriesFromPosterPick(_ picked: ShortDramaFeedItem,
                                    episodeIndex: Int? = nil) {
-        isHidden = false
+        // 只解除选片浮层这一层；Tab/后台隐藏仍在时不擅自起播，
+        // 后续 load 的 autoplay 按 isHidden 判定。
+        _ = visibilityGate.show(.cover)
         userPaused = false
         // 已加载过的剧（含被来源筛选挡在展示子集外的）用原条目，
         // 不重复插入同一部剧。
@@ -1888,28 +1889,30 @@ final class ShortDramaFeedModel: ObservableObject {
 
     // MARK: 切 Tab / 离开 Feed：暂停与续播
 
-    /// 离开 Feed（切 Tab/退后台/打开选片）：暂停、写进度、恢复系统音量。
-    func hide() {
-        // 切 Tab + 退后台 + 打开选片可能叠加触发，重复 hide 不得
-        // 把已记下的续播意图覆盖成 false。
-        guard !isHidden else { return }
-        AppLogger.shared.log("SHORT", "hide wants=\(player.wantsToPlay)")
-        isHidden = true
-        wasPlayingBeforeHide = player.wantsToPlay && !userPaused
-        lockMachine.resetDwell()
-        recordCurrentProgress()
+    /// 离开 Feed（切 Tab/退后台/打开选片）：暂停、写进度。
+    /// 原因分别记账，叠加触发不覆盖已记下的续播意图；
+    /// 任一原因存在都保持暂停（防已隐藏时被别路起播串音）。
+    func hide(_ reason: ShortDramaHideReason = .cover) {
+        let becameHidden = visibilityGate.hide(reason)
+        AppLogger.shared.log("SHORT", "hide reason=\(reason) became=\(becameHidden) wants=\(player.wantsToPlay)")
+        if becameHidden {
+            wasPlayingBeforeHide = player.wantsToPlay && !userPaused
+            lockMachine.resetDwell()
+            recordCurrentProgress()
+        }
         player.pause()
         player.suspendMute()
         prefetchTask?.cancel()
         prewarm?.cancel()
     }
 
-    /// 回到 Feed：离开前在播才续播，用户手动暂停过的不擅自起播。
-    func show() {
-        let wasHidden = isHidden
-        AppLogger.shared.log("SHORT", "show wasHidden=\(wasHidden) wasPlaying=\(wasPlayingBeforeHide)")
-        isHidden = false
-        guard wasHidden, feedState == .ready, itemError == nil else { return }
+    /// 回到 Feed：全部隐藏原因解除、离开前在播才续播，
+    /// 用户手动暂停过的不擅自起播。只解除本路原因——
+    /// 如回前台只解除 scene，短剧 Tab 不在前台仍不播。
+    func show(_ reason: ShortDramaHideReason = .cover) {
+        let becameVisible = visibilityGate.show(reason)
+        AppLogger.shared.log("SHORT", "show reason=\(reason) becameVisible=\(becameVisible) stillHidden=\(isHidden) wasPlaying=\(wasPlayingBeforeHide)")
+        guard becameVisible, feedState == .ready, itemError == nil else { return }
         if wasPlayingBeforeHide, !userPaused {
             player.resumeMute()
             player.play()

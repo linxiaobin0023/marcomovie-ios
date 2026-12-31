@@ -39,8 +39,16 @@ final class DrpyEngine: SourceEngine {
         try await inner.home(config: config)
     }
 
+    var supportsRemoteFilter: Bool { inner.supportsRemoteFilter }
+
     func category(config: SourceConfig, categoryId: String, page: Int) async throws -> [MediaItem] {
         try await inner.category(config: config, categoryId: categoryId, page: page)
+    }
+
+    func category(config: SourceConfig, categoryId: String, page: Int,
+                  extend: [String: String]) async throws -> [MediaItem] {
+        try await inner.category(config: config, categoryId: categoryId,
+                                 page: page, extend: extend)
     }
 
     func search(config: SourceConfig, keyword: String, page: Int) async throws -> [MediaItem] {

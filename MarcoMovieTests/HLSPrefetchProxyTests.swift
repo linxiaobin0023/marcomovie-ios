@@ -536,7 +536,7 @@ final class HLSPrefetchProxyTests: XCTestCase {
         }
     }
 
-    // MARK: - 4. 可选真流实测（MM_LIVE_HLS_PREFETCH=1）：FSPlayer + mpv 经本地并发预拉播 4K海外-官方C
+    // MARK: - 4. 可选真流实测（MM_LIVE_HLS_PREFETCH=1）：mpv + AVPlayer 经本地并发预拉播 4K海外-官方C
 
     @MainActor
     func testLive4KOverseasViaHLSPrefetchProxy() async throws {
@@ -573,37 +573,6 @@ final class HLSPrefetchProxyTests: XCTestCase {
         hostView.backgroundColor = .black
         keyWindow.addSubview(hostView)
         defer { hostView.removeFromSuperview() }
-
-        // 测试 FSPlayer 走 HLSPrefetchProxy 播放 4K海外-官方C（PNG 伪装 BYTERANGE 分片）
-        let fs = FSPlayerEngine()
-        fs.containerView.frame = hostView.bounds
-        hostView.addSubview(fs.containerView)
-        hostView.layoutIfNeeded()
-        fs.containerView.refreshSurfaceReady()
-        defer { fs.stop(); fs.containerView.removeFromSuperview() }
-
-        let t0 = CFAbsoluteTimeGetCurrent()
-        fs.load(result: resolved, startAt: 0)
-        fs.play()
-        var ttffMs = -1
-        while CFAbsoluteTimeGetCurrent() - t0 < 20.0 {
-            if fs.hasFirstFrame {
-                ttffMs = Int((CFAbsoluteTimeGetCurrent() - t0) * 1000)
-                break
-            }
-            if let err = fs.errorMessage {
-                XCTFail("FSPlayer 经 HLS 预拉代理播放失败: \(err)")
-                return
-            }
-            try? await Task.sleep(nanoseconds: 50_000_000)
-        }
-        XCTAssertGreaterThanOrEqual(ttffMs, 0, "FSPlayer 经 HLS 预拉代理应在 20s 内出首帧")
-        // 播放 6s 跨过多个分片，验证连续播放与缓存命中
-        try? await Task.sleep(nanoseconds: 6_000_000_000)
-        let fsPos = fs.currentTime
-        print("LIVE_HLS_PREFETCH_FS ttffMs=\(ttffMs) size=\(Int(fs.videoSize.width))x\(Int(fs.videoSize.height)) pos=\(String(format: "%.1f", fsPos))s")
-        XCTAssertGreaterThan(fsPos, 1.0, "FSPlayer 经 HLS 预拉代理应持续正常推进")
-        fs.stop()
 
         // 测试 mpv 走 HLSPrefetchProxy 播放同一条 4K海外-官方C
         let mpv = MPVPlayerEngine()

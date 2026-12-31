@@ -1,13 +1,11 @@
 import SwiftUI
 
-/// 下载页：HTTP 后台下载 + BT/磁力（libtorrent，边下边播）统一管理。
+/// 下载页：HTTP 直链后台下载 + m3u8 分片下载统一管理（磁力/BT 已砍，粘贴磁力明确提示不支持）。
 /// 入口在「我的-下载」（2026-12-23 由独立 Tab 迁入，腾位给短剧 Tab）；
 /// 列表/状态/操作与原 Tab 页完全一致，仅导航形态改为二级 push。
 struct DownloadsView: View {
     @EnvironmentObject private var store: AppStore
     @ObservedObject private var manager = DownloadManager.shared
-    @ObservedObject private var torrents = TorrentManager.shared
-    @State private var addKind = 0 // 0 直链 1 磁力
 
     @State private var showAddSheet = false
     @State private var newTitle = ""
@@ -33,7 +31,7 @@ struct DownloadsView: View {
                 ScrollView {
                     VStack(spacing: Theme.spacingL) {
                         EmptyStateView(title: "暂无下载",
-                                       message: "添加直链或磁力链接，或在详情页长按剧集下载。",
+                                       message: "添加 HTTP/m3u8 直链，或在详情页长按剧集下载。",
                                        systemImage: "arrow.down.circle",
                                        actionTitle: "添加下载") {
                             showAddSheet = true
@@ -79,7 +77,7 @@ struct DownloadsView: View {
                         .contentShape(Rectangle())
                 }
                 .accessibilityLabel("添加下载")
-                .accessibilityHint("添加直链或磁力下载")
+                .accessibilityHint("添加 HTTP 或 m3u8 直链下载")
             }
         }
         .onAppear {
@@ -137,29 +135,25 @@ struct DownloadsView: View {
     }
 
     private var canSubmitNewDownload: Bool {
-        let trimmed = trimmedNewURL
-        if addKind == 1 || TorrentMagnet.isMagnet(trimmed) {
-            return TorrentManager.isEngineAvailable && TorrentMagnet.parse(trimmed) != nil
-        }
-        return isValidDirectURL(trimmed)
+        // 磁力明确不支持：按钮禁用 + 下方红字明示，不静默。
+        if MagnetLinkPolicy.isMagnet(trimmedNewURL) { return false }
+        return isValidDirectURL(trimmedNewURL)
     }
 
     private var addSheet: some View {
         NavigationStack {
             MMFormPage(bottomInset: MMDesign.Layout.sheetBottomInset) {
-                MMSegmented(options: [(0, "直链"), (1, "磁力")], selection: $addKind)
-                    .accessibilityLabel("下载类型")
                 MMFormSection {
                     MMLabeledFieldRow(label: "标题（可空）",
                                             placeholder: "不填则使用文件名",
                                             text: $newTitle)
                     MMFormDivider()
-                    MMLabeledFieldRow(label: addKind == 1 ? "磁力链接" : "直链地址",
-                                            placeholder: addKind == 1 ? "magnet:?xt=urn:btih:…" : "https://…/video.mp4",
+                    MMLabeledFieldRow(label: "直链地址",
+                                            placeholder: "https://…/video.mp4 或 .m3u8",
                                             text: $newURL, keyboard: .URL)
                 }
-                if addKind == 1, !TorrentManager.isEngineAvailable {
-                    Text("BT 引擎未编入此构建，磁力下载不可用。")
+                if MagnetLinkPolicy.isMagnet(trimmedNewURL) {
+                    Text(MagnetLinkPolicy.unsupportedMessage)
                         .font(.footnote)
                         .foregroundColor(MMDesign.danger)
                         .fixedSize(horizontal: false, vertical: true)
@@ -172,7 +166,6 @@ struct DownloadsView: View {
                 }
             }
             .onChange(of: newURL) { _ in addError = nil }
-            .onChange(of: addKind) { _ in addError = nil }
             .navigationTitle("添加下载")
             .mmNavigationBar()
             .toolbar {
@@ -187,17 +180,9 @@ struct DownloadsView: View {
                         let cleanedURL = trimmedNewURL
                         let cleanedTitle = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
                         let created: DownloadRecord?
-                        if addKind == 1 || TorrentMagnet.isMagnet(cleanedURL) {
-                            guard TorrentManager.isEngineAvailable else {
-                                addError = "BT 引擎未编入此构建，磁力下载不可用。"
-                                return
-                            }
-                            created = torrents.enqueueMagnet(
-                                cleanedURL, title: cleanedTitle.isEmpty ? nil : cleanedTitle)
-                            if created == nil {
-                                addError = "磁力链接无效，请确认包含有效的 btih 哈希。"
-                                return
-                            }
+                        if MagnetLinkPolicy.isMagnet(cleanedURL) {
+                            addError = MagnetLinkPolicy.unsupportedMessage
+                            return
                         } else {
                             // m3u8 链接由 DownloadManager 路由到分片下载。
                             let urlName = URL(string: cleanedURL)?.lastPathComponent ?? ""
@@ -289,25 +274,6 @@ struct DownloadsView: View {
     private func actionButtons(_ record: DownloadRecord) -> some View {
         switch record.state {
         case "downloading", "pending":
-            if record.isTorrent {
-                let canStream = torrents.canStream(record)
-                Button {
-                    if let url = torrents.streamingURL(for: record) {
-                        presentation = LocalPresentation(
-                            title: record.title,
-                            result: PlayResult(url: url.absoluteString))
-                    } else {
-                        noticeMessage = "正在获取 BT 元数据，获取到视频文件后即可边下边播。"
-                    }
-                } label: {
-                    Image(systemName: "play.circle.fill")
-                        .font(.title3)
-                        .foregroundColor(canStream ? MMDesign.textPrimary : MMDesign.textTertiary)
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
-                }
-                .accessibilityLabel(canStream ? "边下边播 \(record.title)" : "等待 \(record.title) 的元数据")
-            }
             Button {
                 manager.pause(record)
             } label: {
@@ -318,6 +284,8 @@ struct DownloadsView: View {
             }
             .accessibilityLabel("暂停下载 \(record.title)")
         case "paused", "failed":
+            // 旧 BT 记录不再提供继续（已明示不支持，可删除）。
+            if !record.isTorrent {
             Button {
                 manager.resume(record)
             } label: {
@@ -327,6 +295,7 @@ struct DownloadsView: View {
                     .contentShape(Rectangle())
             }
             .accessibilityLabel("继续下载 \(record.title)")
+            }
         case "completed":
             if record.fileName != nil {
                 Button {
@@ -359,16 +328,13 @@ struct DownloadsView: View {
         if record.state == "downloading", let speed = manager.speeds[record.id], speed > 0 {
             parts.append("\(byteString(Int64(speed)))/s")
         }
-        if record.isTorrent, let live = torrents.liveInfo[record.id] {
-            if live.downloadRate > 0 {
-                parts.append("\(byteString(live.downloadRate))/s")
-            }
-            parts.append("Peers \(live.peers) · Seeds \(live.seeds)")
-        }
         return parts.joined(separator: " · ")
     }
 
     private func stateText(_ record: DownloadRecord) -> String {
+        if record.isTorrent, record.state != "completed" {
+            return "磁力/BT 不支持"
+        }
         switch record.state {
         case "pending": return "等待中"
         case "downloading": return "下载中"
@@ -443,8 +409,7 @@ struct DownloadsView: View {
             Text("• HTTP 直链后台下载，支持暂停/断点续传；开启设置里的后台保活后，下载中自动静音保活。")
             Text("• m3u8 分片下载：分片落盘合并为本地播放列表，支持暂停/续传；直播流与不支持的加密会明确报错。")
             Text("• 完成文件保存在 Documents/Downloads，可在本页直接播放。")
-            Text("• 磁力/BT 经 libtorrent 本地下载，支持边下边播（顺序下载+首尾片优先）；点播放按钮即播，缓冲不足时自动等待。")
-            Text("• BT 下载中同样自动静音保活（需设置开启）；做种在下载完成后继续，删除任务即停止。")
+            Text("• 磁力/BT 链接暂不支持，请换一条线路或使用 HTTP/m3u8 直链。")
         }
         .font(.caption)
         .foregroundColor(MMDesign.textSecondary)
@@ -454,7 +419,7 @@ struct DownloadsView: View {
 
 /// 「我的-下载」入口右侧值（角标）：活跃数优先，其次任务总数。
 /// 活跃口径与下载页/AppDelegate 一致：downloading + pending
-/// （含 HTTP/HLS/BT；paused/completed/failed 不算活跃，做种中为 completed 不计）。
+/// （含 HTTP/HLS；paused/completed/failed 不算活跃）。
 /// 纯函数供单测；VoiceOver 经 MMNavRow 的 accessibilityValue 读出。
 enum DownloadsEntrySummary {
     static func activeCount(records: [DownloadRecord]) -> Int {
@@ -473,12 +438,12 @@ enum DownloadsEntrySummary {
 /// 进行中明示停任务删已下载部分，取消时不执行任何删除。
 enum DownloadDeletionPrompt {
     static func message(for record: DownloadRecord) -> String {
-        message(title: record.title, state: record.state, isTorrent: record.isTorrent,
+        message(title: record.title, state: record.state,
                 downloadedBytes: record.downloadedBytes, totalBytes: record.totalBytes,
                 hasLocalFile: record.fileName != nil)
     }
 
-    static func message(title: String, state: String, isTorrent: Bool,
+    static func message(title: String, state: String,
                         downloadedBytes: Int64?, totalBytes: Int64?,
                         hasLocalFile: Bool) -> String {
         let size = sizeText(downloadedBytes: downloadedBytes, totalBytes: totalBytes)
@@ -490,7 +455,6 @@ enum DownloadDeletionPrompt {
             var text = "将删除「\(title)」和本地文件"
             if let size { text += "（\(size)）" }
             text += "。删除后无法恢复，需要重新下载。"
-            if isTorrent { text += "同时会停止做种。" }
             return text
         case "downloading", "pending", "paused":
             var text = "「\(title)」还没下载完。将停止任务并删除已下载的部分"

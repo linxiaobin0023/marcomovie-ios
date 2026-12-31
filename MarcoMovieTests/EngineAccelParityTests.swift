@@ -2,7 +2,7 @@ import Foundation
 import XCTest
 @testable import MarcoMovie
 
-/// 三引擎网盘加速一致性单测（合成数据，不触真实上游）：
+/// 双引擎（AVPlayer + mpv）网盘加速一致性单测（合成数据，不触真实上游）：
 /// 代理接线/切引擎会话、AV 不支持判定、速率口径、探针判定、吞吐计量。
 final class EngineAccelParityTests: XCTestCase {
 
@@ -173,9 +173,8 @@ final class EngineAccelParityTests: XCTestCase {
             else { return XCTFail("mkv 手动选 AV 应提示不支持") }
             XCTAssertEqual(suggested, .mpv)
         }
-        // 切到 mpv/FS 永不拦截。
+        // 切到 mpv 永不拦截。
         XCTAssertEqual(PlayerEngineSelection.manualSwitchDecision(to: .mpv, for: mkv), .allow)
-        XCTAssertEqual(PlayerEngineSelection.manualSwitchDecision(to: .fsPlayer, for: mkv), .allow)
         // mp4 手动选 AV 放行。
         let mp4 = PlayResult(url: "https://cdn.example.com/a.mp4", format: "mp4")
         XCTAssertEqual(PlayerEngineSelection.manualSwitchDecision(to: .avPlayer, for: mp4), .allow)
@@ -183,9 +182,9 @@ final class EngineAccelParityTests: XCTestCase {
 
     func testFallbackAvoidsAVForUnsupported() {
         let mkv = PlayResult(url: "https://cdn.example.com/a.mkv", format: "mkv")
-        if PlayerEngineSelection.isMPVAvailable, PlayerEngineSelection.isFSAvailable {
-            XCTAssertEqual(PlayerEngineSelection.fallbackKind(from: .mpv, for: mkv), .fsPlayer)
-            XCTAssertEqual(PlayerEngineSelection.fallbackKind(from: .fsPlayer, for: mkv), .mpv)
+        if PlayerEngineSelection.isMPVAvailable {
+            // 双引擎无第三兜底：mpv 失败停 mpv（上层报错/换线），绝不兜 AV 黑屏。
+            XCTAssertEqual(PlayerEngineSelection.fallbackKind(from: .mpv, for: mkv), .mpv)
             XCTAssertEqual(PlayerEngineSelection.fallbackKind(from: .avPlayer, for: mkv), .mpv)
         }
         // AV 可播片源保持原基线。
@@ -197,14 +196,14 @@ final class EngineAccelParityTests: XCTestCase {
 
     func testFallbackLeaseWithEpisodeTitleHintAvoidsAV() {
         // lease 未带 format：集名 .mkv/REMUX/TrueHD 是唯一线索，
-        // 小窗看门狗兜底传 titleHint 后 mpv 失败应落 FS 不落 AV。
+        // 小窗看门狗兜底传 titleHint 后 mpv 失败停 mpv 不落 AV。
         let lease = PlayResult(url: "http://127.0.0.1:19979/chunk?id=synthetic&thread=16")
         let hint = "[50.4GB]Movie.2160p.REMUX.HEVC.TrueHD.mkv"
-        if PlayerEngineSelection.isMPVAvailable, PlayerEngineSelection.isFSAvailable {
+        if PlayerEngineSelection.isMPVAvailable {
             XCTAssertEqual(PlayerEngineSelection.fallbackKind(
-                from: .mpv, for: lease, titleHint: hint), .fsPlayer)
+                from: .mpv, for: lease, titleHint: hint), .mpv)
             XCTAssertEqual(PlayerEngineSelection.fallbackKind(
-                from: .fsPlayer, for: lease, titleHint: hint), .mpv)
+                from: .avPlayer, for: lease, titleHint: hint), .mpv)
         }
     }
 
@@ -212,7 +211,7 @@ final class EngineAccelParityTests: XCTestCase {
         let mkv = PlayResult(url: "https://cdn.example.com/a.mkv", format: "mkv")
         if PlayerEngineSelection.isMPVAvailable {
             XCTAssertNotEqual(
-                PlayerEngineSelection.preferredKind(for: mkv, preferMPV: false, preferFS: false),
+                PlayerEngineSelection.preferredKind(for: mkv, preferMPV: false),
                 .avPlayer)
         }
     }

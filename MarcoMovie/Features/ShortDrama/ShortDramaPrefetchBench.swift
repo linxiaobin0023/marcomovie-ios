@@ -8,7 +8,7 @@ import Network
 // Cache-Control: no-store），同一入口 URL、同一真实 H.264/AAC
 // TS 分片（360x640/2s，下方 base64 内嵌，清单 6 条同片）。
 // 两组走短剧真实播放路径 ShortDramaPlayerController.load →
-// PlayerSession 三引擎（HLS 选 AV）→ PlaybackProxy →
+// PlayerSession 双引擎（HLS 选 AV）→ PlaybackProxy →
 // HLSPrefetchProxy，表面为 Feed 同一 playerSurface：
 // - 命中组：先 prewarm（Wi-Fi 档 maxSegments=3/cap=4MB），
 //   轮询 prewarmSnapshot 等 bytes>=3 片且 cachedSegments>=3

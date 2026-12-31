@@ -411,4 +411,63 @@ final class HGPluginEngineTests: XCTestCase {
             XCTAssertTrue(error.localizedDescription.contains("白名单"))
         }
     }
+
+    // MARK: 插件导入失败文案（403/402 正文 message + 脱敏）
+
+    func testPluginImportErrorShowsServerMessage() {
+        let body = Data(#"{"code":402,"message":"ticket 已过期，请重新获取"}"#.utf8)
+        XCTAssertEqual(PluginImportFetchPolicy.errorText(statusCode: 402, body: body),
+                       "HTTP 402：ticket 已过期，请重新获取")
+        let nested = Data(#"{"error":{"message":"forbidden"}}"#.utf8)
+        XCTAssertEqual(PluginImportFetchPolicy.errorText(statusCode: 403, body: nested),
+                       "HTTP 403：forbidden")
+    }
+
+    func testPluginImportErrorRedactsURLAndTicket() {
+        let body = Data(#"{"message":"bad ticket=v2.fakefakefakefakefakefakefakefake see https://hub.example.com/s/x.json?ticket=v2.fake"}"#.utf8)
+        let text = PluginImportFetchPolicy.errorText(statusCode: 403, body: body)
+        XCTAssertFalse(text.contains("hub.example.com"))
+        XCTAssertFalse(text.contains("fakefake"))
+        XCTAssertTrue(text.hasPrefix("HTTP 403："))
+    }
+
+    func testPluginImportErrorFallsBackToStatusOnly() {
+        XCTAssertEqual(PluginImportFetchPolicy.errorText(
+            statusCode: 500, body: Data("<html>oops</html>".utf8)), "HTTP 500")
+        XCTAssertEqual(PluginImportFetchPolicy.errorText(
+            statusCode: 404, body: Data()), "HTTP 404")
+        XCTAssertEqual(PluginImportFetchPolicy.errorText(
+            statusCode: 403, body: Data(#"{"code":1}"#.utf8)), "HTTP 403")
+    }
+
+    // MARK: 导入自动识别 + 积分文案
+
+    func testImportPayloadDetector() {
+        let plugin = Data(#"{"schemaVersion":1,"manifest":{"id":"com.example.x","name":"x"},"code":"x"}"#.utf8)
+        XCTAssertEqual(ImportPayloadDetector.detect(plugin), .pluginPackage)
+        let sub = Data(#"{"sites":[{"key":"a","name":"a","type":1,"api":"https://example.com"}]}"#.utf8)
+        XCTAssertEqual(ImportPayloadDetector.detect(sub), .subscription)
+        XCTAssertEqual(ImportPayloadDetector.detect(Data(#"[{"key":"a"}]"#.utf8)), .subscription)
+        XCTAssertEqual(ImportPayloadDetector.detect(Data([0x1f, 0x8b, 0x08])), .pluginPackage)
+        XCTAssertEqual(ImportPayloadDetector.detect(Data(#"{"foo":1}"#.utf8)), .unknown)
+        XCTAssertEqual(ImportPayloadDetector.detect(Data("not json".utf8)), .unknown)
+    }
+
+    func testPointsRequiredHumanText() {
+        let body = Data(#"{"error":"获取所选视频源需要先消耗 10 积分进行解锁（当前余额 730 积分）","code":"POINTS_REQUIRED","cost":10,"balance":730,"missingSlugs":["com.example.x"]}"#.utf8)
+        let text = PluginImportFetchPolicy.errorText(statusCode: 402, body: body)
+        XCTAssertEqual(text, "HTTP 402：需消耗 10 积分解锁，余额 730 积分。请先在源站解锁后再导入")
+        XCTAssertFalse(text.contains("missingSlugs"))
+        XCTAssertFalse(text.contains("{"))
+    }
+
+    func testSubscriptionParseErrorHasNoRawJSON() {
+        XCTAssertThrowsError(try SubscriptionParser.parse(
+            text: #"{"schemaVersion":1,"manifest":{"id":"com.example.x"}}"#,
+            baseURL: nil, subscriptionId: UUID())) { error in
+            let msg = error.localizedDescription
+            XCTAssertTrue(msg.contains("不是订阅配置"))
+            XCTAssertFalse(msg.contains("schemaVersion"))
+        }
+    }
 }

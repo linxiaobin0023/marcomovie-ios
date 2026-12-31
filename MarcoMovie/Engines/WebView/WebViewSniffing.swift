@@ -15,6 +15,9 @@ struct PlaySniffNeeded: Error, LocalizedError {
     var headers: [String: String]
     /// CSP / JS play 透传的弹幕地址（嗅探/解析后回填 PlayResult，本地 danmaku 透传不丢）。
     var danmakuURL: String? = nil
+    /// CSP / JS play 透传的同目录字幕地址（TVBox subt，
+    /// 嗅探/解析后回填 PlayResult 不丢）。
+    var subtitleURL: String? = nil
     /// jx=1 信号：官站链接优先交由订阅 parses 解析器处理。
     var jx: Bool = false
     /// 播放线路名（匹配 parses[].flags）。

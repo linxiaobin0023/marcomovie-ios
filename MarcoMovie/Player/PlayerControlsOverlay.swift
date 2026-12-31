@@ -13,8 +13,9 @@ import UIKit
 /// - 横滑：拖动进度（HUD 显示目标时间）
 /// - 左半屏竖滑：亮度；右半屏竖滑：音量
 /// - 长按：2 倍速（松开恢复）
-/// 控制层：顶栏（返回/标题/引擎/倍速）、底栏（播放/进度/时间/锁屏/全屏），
-/// 3 秒无操作自动隐藏；锁定后只留解锁按钮。
+/// 控制层：顶栏（返回/标题/引擎/倍速）、底栏（播放/进度/时间/全屏），
+/// 3 秒无操作自动隐藏；横屏锁定钮在左侧边中部（参考安卓，
+/// 内缩避开系统边缘手势区），锁定后只留侧边解锁按钮。
 struct PlayerControlsOverlay: View {
     let title: String
     let isPlaying: Bool
@@ -53,11 +54,14 @@ struct PlayerControlsOverlay: View {
     var onCast: (() -> Void)? = nil           // DLNA 投屏
     var onSearchDanmaku: (() -> Void)? = nil  // 在线弹幕搜索
     var onSearchSubtitle: (() -> Void)? = nil // 在线字幕搜索
+    /// 静音（会话级状态，小窗/竖屏/横屏同步；图标口径与短剧一致）。
+    var isMuted: Bool = false
+    var onToggleMute: (() -> Void)? = nil
     var hasError: Bool = false
     /// 外部选集抽屉打开时临时隐藏主控制层，避免顶/底栏露出在抽屉背后打架。
     var suppressChrome: Bool = false
     /// 当前解码状态文案（AVPlayer 无实测信号显示系统解码；
-    /// mpv/FSPlayer 以引擎真实回报为准，未回报显示检测中）。
+    /// mpv 以引擎真实回报为准，未回报显示检测中）。
     var decodeModeLabel: String = ""
     /// 真实解码流规格（分辨率/HDR/杜比视界/帧率/编码），全屏顶栏与更多面板共用。
     var streamInfo: VideoStreamInfo = VideoStreamInfo()
@@ -98,7 +102,7 @@ struct PlayerControlsOverlay: View {
 
     private static let rateOptions: [Float] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0]
 
-    /// AirPlay 仅系统 AVPlayer 支持；画中画支持 AVPlayer 与 FSPlayer（mpv 暂不支持）。
+    /// AirPlay 与画中画仅系统 AVPlayer 支持（mpv 暂不支持）。
     private var supportsAirPlay: Bool {
         engineName.lowercased() == "avplayer"
     }
@@ -138,19 +142,18 @@ struct PlayerControlsOverlay: View {
                 if suppressChrome {
                     EmptyView()
                 } else if locked {
-                    VStack {
-                        Spacer()
-                        HStack {
-                            lockButton
-                            Spacer()
-                        }
-                        .padding(.leading, 20)
-                        .padding(.bottom, 16)
-                    }
-                    .transition(.opacity)
+                    // 锁定后只留左侧边中部解锁钮（与锁定前同位，
+                    // 不跳位）；其余控制/手势全关。
+                    sideLockButton(isLandscape: geo.size.width > geo.size.height)
+                        .transition(.opacity)
                 } else if controlsVisible {
                     controls(isLandscape: geo.size.width > geo.size.height)
                         .transition(.opacity)
+                    // 横屏锁定钮：左侧边中部，不占底栏。
+                    if geo.size.width > geo.size.height {
+                        sideLockButton(isLandscape: true)
+                            .transition(.opacity)
+                    }
                     // 仅打开时挂载播放设置面板，避免关闭态常驻屏外参与每次 diff 与玻璃渲染。
                     if showMorePanel {
                         morePanel(isLandscape: geo.size.width > geo.size.height,
@@ -330,6 +333,20 @@ struct PlayerControlsOverlay: View {
                     .accessibilityLabel(wantsToPlay ? "暂停" : "播放")
                     .accessibilityHint(wantsToPlay ? "暂停播放" : "继续播放")
                     if hasNext { panelButton("forward.end.fill", "下一集", hint: "播放下一集") { onNext?(); poke() } }
+                    // 静音横竖屏同位常显（此前主播放器无静音钮，
+                    // 只有右半屏竖滑调音量，横屏用户找不到）。
+                    if onToggleMute != nil {
+                        panelButton(isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill",
+                                    isMuted ? "已静音" : "静音",
+                                    dimmed: isMuted,
+                                    hint: isMuted ? "恢复声音" : "静音播放",
+                                    isSelected: isMuted) {
+                            onToggleMute?()
+                            showHUD(icon: isMuted ? "speaker.wave.2.fill" : "speaker.slash.fill",
+                                    text: isMuted ? "已恢复声音" : "已静音")
+                            poke()
+                        }
+                    }
                     if isLandscape {
                         if onToggleDanmaku != nil {
                             panelButton(danmakuOn ? "text.bubble.fill" : "text.bubble", "弹幕",
@@ -341,13 +358,7 @@ struct PlayerControlsOverlay: View {
                             panelButton("captions.bubble", "字幕", hint: "打开音轨与字幕轨") { onOpenTracks?(); poke() }
                         }
                     }
-                    // 竖屏精简：锁定/设置收进右上角面板，避免底栏溢出屏幕。
-                    if isLandscape { panelButton(locked ? "lock.fill" : "lock.open.fill", "锁定", hint: "锁定后只保留解锁按钮", isSelected: locked) {
-                        locked.toggle()
-                        if !locked { poke() }
-                        showHUD(icon: locked ? "lock.fill" : "lock.open.fill",
-                                text: locked ? "已锁定" : "已解锁")
-                    } }
+                    // 锁定钮不在底栏：横屏左侧边中部（sideLockButton）。
                     Spacer(minLength: isLandscape ? 12 : 4)
                     // 右侧极简簇：选集 / 倍速 / 设置（视频同款）
                     if onOpenEpisodes != nil { panelButton("list.bullet", "选集", hint: "打开右侧选集与线路抽屉") { onOpenEpisodes?(); poke() } }
@@ -517,7 +528,7 @@ struct PlayerControlsOverlay: View {
                                 }
                                 .frame(minHeight: 44)
                             }
-                            if (engineName.lowercased() == "mpv" || engineName.lowercased() == "fsplayer"),
+                            if engineName.lowercased() == "mpv",
                                let onToggleMPVHardwareDecode {
                                 // 空标签=引擎尚未回报真实解码器，
                                 // 不按硬解偏好推测显示。
@@ -643,22 +654,38 @@ struct PlayerControlsOverlay: View {
         showHUD(icon: "gauge.with.dots.needle.33percent", text: "\(rateLabel(next)) 倍速")
     }
 
-    private var lockButton: some View {
-        Button {
-            locked.toggle()
-            if !locked { poke() }
-            showHUD(icon: locked ? "lock.fill" : "lock.open.fill",
-                    text: locked ? "已锁定" : "已解锁")
-        } label: {
-            Image(systemName: locked ? "lock.fill" : "lock.open.fill")
-                .font(.system(.subheadline, weight: .semibold))
-                .foregroundColor(.white)
-                .frame(width: 44, height: 44)
-                .mmPlayerGlass(radius: 22)
+    private func toggleLock() {
+        locked.toggle()
+        if !locked { poke() }
+        showHUD(icon: locked ? "lock.fill" : "lock.open.fill",
+                text: locked ? "已锁定" : "已解锁")
+    }
+
+    /// 侧边锁定/解锁钮（参考安卓）：左侧边垂直居中，内缩
+    /// 20pt 避开系统边缘返回手势区；锁定前后同位不跳。
+    /// 竖屏不挂（小窗/竖屏无锁定入口，与旧口径一致）——
+    /// 但已锁定状态下转竖屏仍须留解锁钮，故 locked 时不看方向。
+    private func sideLockButton(isLandscape: Bool) -> some View {
+        HStack {
+            if isLandscape || locked {
+                Button(action: toggleLock) {
+                    Image(systemName: locked ? "lock.fill" : "lock.open.fill")
+                        .font(.system(.subheadline, weight: .semibold))
+                        .foregroundColor(.white)
+                        .frame(width: 44, height: 44)
+                        .mmPlayerGlass(radius: 22)
+                        .contentShape(Circle())
+                }
+                .accessibilityLabel(locked ? "解锁" : "锁定")
+                .accessibilityHint(locked ? "恢复播放器控制"
+                                          : "锁定后只保留解锁按钮")
+                .accessibilityAddTraits(locked ? [.isButton, .isSelected]
+                                               : [.isButton])
+                .padding(.leading, 20)
+            }
+            Spacer()
         }
-        .accessibilityLabel(locked ? "解锁" : "锁定")
-        .accessibilityHint(locked ? "恢复播放器控制" : "锁定播放器控制")
-        .accessibilityAddTraits(locked ? [.isButton, .isSelected] : [.isButton])
+        .frame(maxHeight: .infinity, alignment: .center)
     }
 
     private func cancelHideTimer() {
@@ -732,6 +759,9 @@ struct PlayerControlsOverlay: View {
                     // 右半屏竖滑：音量
                     let newValue = min(max(start.volume - Float(dy / max(size.height, 1)), 0), 1)
                     SystemVolume.set(newValue)
+                    // 静音中手动调出音量 = 解除静音，图标与真实
+                    // 状态保持一致。
+                    if isMuted, newValue > 0 { onToggleMute?() }
                     showHUD(icon: newValue == 0 ? "speaker.slash.fill" : "speaker.wave.2.fill",
                             text: "音量 \(Int(newValue * 100))%", sticky: true)
                 }

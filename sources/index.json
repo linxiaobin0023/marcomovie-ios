@@ -1,0 +1,33 @@
+{
+  "name": "我的源仓库",
+  "schemaVersion": 1,
+  "sources": [
+    {
+      "id": "local.converted.7292e7a4c5d134a8",
+      "name": "FFZY影视（插件源）",
+      "version": "1.0.1",
+      "kind": "film",
+      "description": "由 AI 按影视模板制作：分类、搜索、详情直链播放。",
+      "packageUrl": "packages/local.converted.7292e7a4c5d134a8.json",
+      "updateUrl": "packages/local.converted.7292e7a4c5d134a8.json"
+    },
+    {
+      "id": "local.converted.808e9325a9b40dfa",
+      "name": "FFZY短剧（插件源）",
+      "version": "1.0.1",
+      "kind": "short-drama",
+      "description": "由 AI 按短剧模板制作：只保留短剧分类，接口直链播放。",
+      "packageUrl": "packages/local.converted.808e9325a9b40dfa.json",
+      "updateUrl": "packages/local.converted.808e9325a9b40dfa.json"
+    },
+    {
+      "id": "local.converted.d86021d825b4a77d",
+      "name": "魔都影视（插件源）",
+      "version": "1.0.0",
+      "kind": "film",
+      "description": "由 AI 按影视模板制作：分类、搜索、详情直链播放。",
+      "packageUrl": "packages/local.converted.d86021d825b4a77d.json",
+      "updateUrl": "packages/local.converted.d86021d825b4a77d.json"
+    }
+  ]
+}

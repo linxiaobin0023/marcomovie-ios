@@ -185,6 +185,33 @@ struct MediaCategory: Identifiable, Codable, Equatable {
 }
 
 /// 列表中的一个条目（影片 / 剧集等）。
+/// 海报列表去重（纯逻辑）：源站 vod_id 常重复/为空，ForEach
+/// 以 id 为身份时重复 id 会让 SwiftUI 复用错行——海报是 A
+/// 点进去变 B（2026-12-27 真机）。同 id+同标题视为同一条
+/// 只留首个；同 id 不同标题保留但渲染层须用复合身份。
+enum MediaItemDedup {
+    static func unique(_ items: [MediaItem]) -> [MediaItem] {
+        var seen = Set<String>()
+        return items.filter { item in
+            let key = item.id + "\u{1}" + item.title
+            if seen.contains(key) { return false }
+            seen.insert(key)
+            return true
+        }
+    }
+
+    /// 渲染身份：id+标题+出现序号，重复 id 不再撞车。
+    static func renderKeys(_ items: [MediaItem]) -> [String] {
+        var counts: [String: Int] = [:]
+        return items.map { item in
+            let base = item.id + "\u{1}" + item.title
+            let n = counts[base, default: 0]
+            counts[base] = n + 1
+            return base + "\u{1}\(n)"
+        }
+    }
+}
+
 struct MediaItem: Identifiable, Codable, Equatable {
     var id: String
     var title: String
@@ -290,15 +317,23 @@ struct PlayResult: Codable, Equatable {
     /// 源随播放返回的弹幕地址（danmaku.mjs 类源 playerContent 的 danmaku 字段），
     /// 播放器自动拉取渲染；无则 nil（走弹弹Play 在线搜索）。
     var danmakuURL: String?
+    /// 源随播放返回的同目录外挂字幕地址（TVBox `subt` 字段，
+    /// 网盘线 spider 发现同名 srt/ass/vtt 时回填）。此前解析层
+    /// 只透传 danmaku、subt 被丢弃，是「网盘中字幕加载不了」
+    /// 的源侧断点；播放器自动拉取解析喂 SubtitleOverlay
+    /// （双引擎共用渲染）。旧缓存无此字段解码为 nil。
+    var subtitleURL: String?
     /// 302 预解析前的原始播放入口 URL（保留 host 与 line 参数供失败记忆按线路隔离）。
     var sourceURL: String?
 
     init(url: String, headers: [String: String] = [:], format: String? = nil,
-         danmakuURL: String? = nil, sourceURL: String? = nil) {
+         danmakuURL: String? = nil, subtitleURL: String? = nil,
+         sourceURL: String? = nil) {
         self.url = url
         self.headers = headers
         self.format = format
         self.danmakuURL = danmakuURL
+        self.subtitleURL = subtitleURL
         self.sourceURL = sourceURL
     }
 }
@@ -407,11 +442,11 @@ struct DownloadRecord: Identifiable, Codable, Equatable {
     var fileName: String?
     /// 失败原因（state == "failed" 时展示）。
     var errorMessage: String?
-    /// 下载类型："http"（缺省，旧数据无此字段）/ "torrent"（BT/磁力）/ "hls"（m3u8 分片）。
+    /// 下载类型："http"（缺省）/ "hls"（m3u8 分片）；"torrent" 为已砍 BT 的存量旧记录，仅兼容解码。
     var kind: String?
-    /// BT infohash（kind == "torrent" 时，归一化小写 hex）。
+    /// 旧 BT infohash（存量记录兼容字段，不再写入）。
     var infoHash: String?
-    /// BT 选定的主视频文件在种子内的 index（边下边播目标）。
+    /// 旧 BT 主视频文件 index（存量记录兼容字段，不再写入）。
     var fileIndex: Int?
 
     var isTorrent: Bool { kind == "torrent" }
@@ -463,9 +498,7 @@ struct AppSettings: Codable, Equatable {
     var updateFeedURL: String = ""
     /// 优先使用 MPV 播放器（关闭则 MP4/HLS 优先系统 AVPlayer 硬解秒播，不兼容格式自动切 MPV）。
     var preferMPVPlayer: Bool = false
-    /// 优先使用 FSPlayer 播放器（实验验证分支：FFmpeg 8.1.2 + Metal 零拷贝 + VT 硬解 + 原生 PiP）。
-    var preferFSPlayer: Bool = false
-    /// mpv / FSPlayer 启用 VideoToolbox 硬件解码（默认开启；个别片源绿屏/花屏时可关闭回退软解）。
+    /// mpv 启用 VideoToolbox 硬件解码（默认开启；个别片源绿屏/花屏时可关闭回退软解）。
     var mpvHardwareDecode: Bool = true
     /// 首帧加速：双线竞速/双线预缓冲/连接预热（默认开）。
     var firstFrameRaceEnabled: Bool = true
@@ -538,13 +571,11 @@ struct AppSettings: Codable, Equatable {
     init(keepAliveEnabled: Bool = false,
          updateFeedURL: String = "",
          preferMPVPlayer: Bool = false,
-         preferFSPlayer: Bool = false,
          mpvHardwareDecode: Bool = true,
          hlsPrefetchEnabled: Bool = true) {
         self.keepAliveEnabled = keepAliveEnabled
         self.updateFeedURL = updateFeedURL
         self.preferMPVPlayer = preferMPVPlayer
-        self.preferFSPlayer = preferFSPlayer
         self.mpvHardwareDecode = mpvHardwareDecode
         self.hlsPrefetchEnabled = hlsPrefetchEnabled
     }
@@ -558,7 +589,6 @@ struct AppSettings: Codable, Equatable {
         lhs.keepAliveEnabled == rhs.keepAliveEnabled
             && lhs.updateFeedURL == rhs.updateFeedURL
             && lhs.preferMPVPlayer == rhs.preferMPVPlayer
-            && lhs.preferFSPlayer == rhs.preferFSPlayer
             && lhs.mpvHardwareDecode == rhs.mpvHardwareDecode
             && lhs.firstFrameRaceEnabled == rhs.firstFrameRaceEnabled
             && lhs.firstFrameRaceOnCellular == rhs.firstFrameRaceOnCellular
@@ -582,15 +612,16 @@ struct AppSettings: Codable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case keepAliveEnabled, updateFeedURL, preferMPVPlayer, preferFSPlayer, mpvHardwareDecode, firstFrameRaceEnabled, firstFrameRaceOnCellular, webdavURL, webdavUsername, webdavPassword, tmdbAPIKey, hasCompletedOnboarding, dandanplayAppId, dandanplayAppSecret, assrtToken, openSubtitlesApiKey, openSubtitlesUsername, openSubtitlesPassword, aiBaseURL, aiAPIKey, aiModel, appearanceMode, hlsPrefetchEnabled, cloudAccelEnabled
+        case keepAliveEnabled, updateFeedURL, preferMPVPlayer, mpvHardwareDecode, firstFrameRaceEnabled, firstFrameRaceOnCellular, webdavURL, webdavUsername, webdavPassword, tmdbAPIKey, hasCompletedOnboarding, dandanplayAppId, dandanplayAppSecret, assrtToken, openSubtitlesApiKey, openSubtitlesUsername, openSubtitlesPassword, aiBaseURL, aiAPIKey, aiModel, appearanceMode, hlsPrefetchEnabled, cloudAccelEnabled
     }
 
     init(from decoder: Decoder) throws {
+        // 存量兼容：旧版 JSON 含已砍的 preferFSPlayer 键，keyed
+        // container 自动忽略未知键，解码不崩且 encode 不再回写。
         let container = try decoder.container(keyedBy: CodingKeys.self)
         keepAliveEnabled = try container.decodeIfPresent(Bool.self, forKey: .keepAliveEnabled) ?? false
         updateFeedURL = try container.decodeIfPresent(String.self, forKey: .updateFeedURL) ?? ""
         preferMPVPlayer = try container.decodeIfPresent(Bool.self, forKey: .preferMPVPlayer) ?? false
-        preferFSPlayer = try container.decodeIfPresent(Bool.self, forKey: .preferFSPlayer) ?? false
         mpvHardwareDecode = try container.decodeIfPresent(Bool.self, forKey: .mpvHardwareDecode) ?? true
         firstFrameRaceEnabled = try container.decodeIfPresent(Bool.self, forKey: .firstFrameRaceEnabled) ?? true
         firstFrameRaceOnCellular = try container.decodeIfPresent(Bool.self, forKey: .firstFrameRaceOnCellular) ?? false
@@ -620,7 +651,6 @@ struct AppSettings: Codable, Equatable {
         try container.encode(keepAliveEnabled, forKey: .keepAliveEnabled)
         try container.encode(updateFeedURL, forKey: .updateFeedURL)
         try container.encode(preferMPVPlayer, forKey: .preferMPVPlayer)
-        try container.encode(preferFSPlayer, forKey: .preferFSPlayer)
         try container.encode(mpvHardwareDecode, forKey: .mpvHardwareDecode)
         try container.encode(firstFrameRaceEnabled, forKey: .firstFrameRaceEnabled)
         try container.encode(firstFrameRaceOnCellular, forKey: .firstFrameRaceOnCellular)

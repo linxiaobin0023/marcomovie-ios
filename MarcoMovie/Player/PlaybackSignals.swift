@@ -20,8 +20,8 @@ enum PlaybackSignals {
             // AV 只认本层 isReadyForDisplay；引擎 hasFirstFrame 是
             // item ready+playing 状态，层未挂载/被移交时画面仍黑。
             return layerReady
-        case .mpv, .fsPlayer:
-            // mpv / FSPlayer 的 hasFirstFrame 本身即首帧+表面挂载的合成信号。
+        case .mpv:
+            // mpv 的 hasFirstFrame 本身即首帧+表面挂载的合成信号。
             return engineFirstFrame
         }
     }
@@ -46,14 +46,25 @@ enum PlaybackSignals {
         case timeoutError
     }
 
+    /// 有加载速度（>10KB/s 字节进展）绝不判超时/切引擎（用户
+    /// 2026-12-27 明确要求）：大文件首帧前持续下载是健康状态，
+    /// 绝对时长预算会把 9.7GB 夸克原画在出画前误杀。计时只认
+    /// 连续无进展时长 continuousNoProgress（有进展即清零）；
+    /// 未传时退回旧 waited 口径兼容既有调用/测试。
+    static let progressSpeedThreshold: Double = 10 * 1024
+
     static func watchdogAction(waited: Double,
                                budget: Double,
                                allowAutoSwitch: Bool,
                                hasFirstFrame: Bool,
                                wantsToPlay: Bool,
-                               otherEngineKnownFailed: Bool = false) -> WatchdogAction {
+                               otherEngineKnownFailed: Bool = false,
+                               continuousNoProgress: Double? = nil,
+                               downloadSpeed: Double = 0) -> WatchdogAction {
         if hasFirstFrame || !wantsToPlay { return .wait }
-        guard waited >= budget else { return .wait }
+        if downloadSpeed > progressSpeedThreshold { return .wait }
+        let effectiveWaited = continuousNoProgress ?? waited
+        guard effectiveWaited >= budget else { return .wait }
         return (allowAutoSwitch && !otherEngineKnownFailed) ? .switchEngine : .timeoutError
     }
 
@@ -66,7 +77,7 @@ enum PlaybackSignals {
                                  noProgress: Bool,
                                  downloadSpeed: Double) -> Double {
         switch kind {
-        case .mpv, .fsPlayer:
+        case .mpv:
             return noProgress ? 7 : 18
         case .avPlayer:
             if downloadSpeed > 256 * 1024 { return 15 }
@@ -92,12 +103,6 @@ enum PlaybackSignals {
         case .mpv:
             return hasFirstFrame
                 || (hasPlaybackRestarted && duration > 0)
-        case .fsPlayer:
-            // FSPlayer 后台暂停加载（shouldAutoplay=false）时在 PREPARED 阶段暂停，
-            // 需等 duration 与分辨率同时就绪（确认已进入 PREPARED，避免被早到的 NATURAL_SIZE 误判）。
-            return hasFirstFrame
-                || (hasPlaybackRestarted && duration > 0)
-                || (duration > 0 && videoWidth > 0 && videoHeight > 0)
         }
     }
 

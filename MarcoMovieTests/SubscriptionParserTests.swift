@@ -127,16 +127,19 @@ final class SubscriptionParserTests: XCTestCase {
         )
     }
 
-    func testDuplicateSiteKeyKeepsFirst() throws {
+    func testDuplicateSiteKeyVariantsKeptExactDuplicateCollapsed() throws {
+        // 同 key 不同 name/api 是不同变体（花卷/花卷4K），都保留；
+        // 复合身份完全重复才折叠。
         let json = """
         { "sites": [
           { "key": "dup", "name": "第一个", "type": 1, "api": "https://example.com/1" },
-          { "key": "dup", "name": "第二个", "type": 1, "api": "https://example.com/2" }
+          { "key": "dup", "name": "第二个", "type": 1, "api": "https://example.com/2" },
+          { "key": "dup", "name": "第一个", "type": 1, "api": "https://example.com/1" }
         ] }
         """
         let parsed = try SubscriptionParser.parse(text: json, baseURL: base, subscriptionId: subscriptionId)
-        XCTAssertEqual(parsed.sites.count, 1)
-        XCTAssertEqual(parsed.sites[0].name, "第一个")
+        XCTAssertEqual(parsed.sites.map(\.name), ["第一个", "第二个"])
+        XCTAssertEqual(Set(parsed.sites.map(\.id)).count, 2)
     }
 
     // MARK: - 合并策略

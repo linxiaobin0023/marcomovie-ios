@@ -36,6 +36,51 @@ final class AdversarialFixTests: XCTestCase {
             otherEngineKnownFailed: true), .timeoutError)
     }
 
+    func testWatchdogNeverTimesOutWithDownloadSpeed() {
+        // 有加载速度：等再久也不切引擎/报错（9.7GB 夸克原画误杀回归）。
+        XCTAssertEqual(PlaybackSignals.watchdogAction(
+            waited: 120, budget: 7, allowAutoSwitch: true,
+            hasFirstFrame: false, wantsToPlay: true,
+            continuousNoProgress: 0, downloadSpeed: 2 * 1024 * 1024), .wait)
+        XCTAssertEqual(PlaybackSignals.watchdogAction(
+            waited: 120, budget: 7, allowAutoSwitch: false,
+            hasFirstFrame: false, wantsToPlay: true,
+            continuousNoProgress: 120, downloadSpeed: 2 * 1024 * 1024), .wait)
+        // 连续无进展满预算才动作；中途有进展清零后不动作。
+        XCTAssertEqual(PlaybackSignals.watchdogAction(
+            waited: 120, budget: 7, allowAutoSwitch: true,
+            hasFirstFrame: false, wantsToPlay: true,
+            continuousNoProgress: 7, downloadSpeed: 0), .switchEngine)
+        XCTAssertEqual(PlaybackSignals.watchdogAction(
+            waited: 120, budget: 7, allowAutoSwitch: true,
+            hasFirstFrame: false, wantsToPlay: true,
+            continuousNoProgress: 3, downloadSpeed: 0), .wait)
+    }
+
+    func testMediaItemDedupAndSourceMergeUniqueIds() {
+        let a = MediaItem(id: "1", title: "甲")
+        let dup = MediaItem(id: "1", title: "甲")
+        let sameIdOther = MediaItem(id: "1", title: "乙")
+        XCTAssertEqual(MediaItemDedup.unique([a, dup, sameIdOther]).count, 2)
+        XCTAssertEqual(Set(MediaItemDedup.renderKeys([a, sameIdOther])).count, 2)
+        // 同订阅 siteKey 相同但 name 不同是不同变体：都保留、
+        // UUID 不复用（上一批按 key 折叠致花卷4K 刷新后消失、
+        // 存量重复 id 又被切换列表藏行，真机仍选不中）。
+        let sub = UUID()
+        let old = SourceConfig(name: "花卷", kind: .cspJar, api: "csp_X",
+                               siteKey: "k1", subscriptionId: sub)
+        let n1 = SourceConfig(name: "花卷", kind: .cspJar, api: "csp_X",
+                              siteKey: "k1", subscriptionId: sub)
+        let n2 = SourceConfig(name: "花卷副本", kind: .cspJar, api: "csp_X",
+                              siteKey: "k1", subscriptionId: sub)
+        let merged = SubscriptionImporter.merge(existing: [old],
+                                                subscriptionId: sub,
+                                                newSites: [n1, n2])
+        XCTAssertEqual(merged.count, 2)
+        XCTAssertEqual(merged.first?.id, old.id)
+        XCTAssertEqual(Set(merged.map(\.id)).count, 2)
+    }
+
     // MARK: - 备份脱敏
 
     func testRedactorBareTokenExtDropped() {
@@ -193,7 +238,7 @@ final class AdversarialFixTests: XCTestCase {
         EngineFailureMemory.reloadFromDiskForTests()
         XCTAssertTrue(EngineFailureMemory.isKnownFailed(kind: .avPlayer, result: hevcLine))
         XCTAssertFalse(EngineFailureMemory.isKnownFailed(kind: .avPlayer, result: transientLine))
-        XCTAssertEqual(PlayerEngineSelection.preferredKind(for: hevcLine, preferMPV: false, preferFS: false), .mpv)
+        XCTAssertEqual(PlayerEngineSelection.preferredKind(for: hevcLine, preferMPV: false), .mpv)
 
         // 手动切回成功后彻底清除持久化失败记录。
         EngineFailureMemory.recordSuccess(kind: .avPlayer, result: hevcLine)
@@ -476,23 +521,17 @@ final class AdversarialFixTests: XCTestCase {
         XCTAssertFalse(dock.isHidden)
     }
 
-    // MARK: - 冷启动懒加载守卫：MPVRuntime / BTRuntime 按需 dlopen + existingEngine 零实例化
+    // MARK: - 冷启动懒加载守卫：MPVRuntime 按需 dlopen + existingEngine 零实例化
 
     func testLazyRuntimeDlopenAndExistingEngineGuard() {
         // 未主动请求前不应预实例化冷门引擎（如 .python）
         XCTAssertNil(EngineRegistry.shared.existingEngine(for: .python))
 
-        // 冷启动阶段不应提前 dlopen MPVRuntime / BTRuntime
+        // 冷启动阶段不应提前 dlopen MPVRuntime
         XCTAssertFalse(MPVPlayerEngine.isRuntimeLoaded, "冷启动阶段不应提前加载 MPVRuntime.framework")
         if let mpvResult = MPVPlayerEngine.runRuntimeSelfTest() {
             XCTAssertTrue(mpvResult.ok, "MPVRuntime.framework 按需 dlopen 自检失败: \(mpvResult.detail)")
             XCTAssertTrue(MPVPlayerEngine.isRuntimeLoaded)
-        }
-
-        XCTAssertFalse(TorrentManager.isRuntimeLoaded, "冷启动阶段不应提前加载 BTRuntime.framework")
-        if let btResult = TorrentManager.runRuntimeSelfTest() {
-            XCTAssertTrue(btResult.ok, "BTRuntime.framework 按需 dlopen 自检失败: \(btResult.detail)")
-            XCTAssertTrue(TorrentManager.isRuntimeLoaded)
         }
 
         XCTAssertFalse(NativeJvmRuntime.isRuntimeLoaded, "冷启动阶段不应提前加载 CSPRuntime.framework")
@@ -566,11 +605,14 @@ final class AdversarialFixTests: XCTestCase {
     }
 
     func testPosterCanonicalTierAndDiskThumbHit() {
-        XCTAssertEqual(PosterImageCache.canonicalMaxPixel(180), 480)
-        XCTAssertEqual(PosterImageCache.canonicalMaxPixel(240), 480)
+        // 三档化（2026-12-31）：小图行 240 / 海报卡 480 / 大图 960。
+        XCTAssertEqual(PosterImageCache.canonicalMaxPixel(180), 240)
+        XCTAssertEqual(PosterImageCache.canonicalMaxPixel(240), 240)
+        XCTAssertEqual(PosterImageCache.canonicalMaxPixel(300), 480)
         XCTAssertEqual(PosterImageCache.canonicalMaxPixel(420), 480)
         XCTAssertEqual(PosterImageCache.canonicalMaxPixel(480), 480)
         XCTAssertEqual(PosterImageCache.canonicalMaxPixel(960), 960)
+        XCTAssertEqual(PosterImageCache.canonicalMaxPixel(2000), 960)
 
         let opaqueURL = URL(string: "https://example.com/poster-phase3-\(UUID().uuidString).jpg")!
         let alphaURL = URL(string: "https://example.com/poster-alpha-\(UUID().uuidString).png")!

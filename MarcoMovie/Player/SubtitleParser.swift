@@ -15,6 +15,8 @@ enum SubtitleParser {
         let text = decode(data)
         let ext = (fileName as NSString).pathExtension.lowercased()
         switch ext {
+        case "smi", "sami":
+            return parseSMI(text)
         case "ass", "ssa":
             return parseASS(text)
         case "vtt":
@@ -34,11 +36,83 @@ enum SubtitleParser {
     }
 
     static func decode(_ data: Data) -> String {
+        // BOM 优先：Windows 字幕工具常存 UTF-16LE/BE 或 UTF-8 BOM，
+        // 此前 UTF-16 字节落 GB18030 解出乱码、时间轴全丢。
+        if data.count >= 2 {
+            if data[0] == 0xFF, data[1] == 0xFE,
+               let s = String(data: data, encoding: .utf16LittleEndian) {
+                return stripBOM(s)
+            }
+            if data[0] == 0xFE, data[1] == 0xFF,
+               let s = String(data: data, encoding: .utf16BigEndian) {
+                return stripBOM(s)
+            }
+        }
+        if data.count >= 3, data[0] == 0xEF, data[1] == 0xBB, data[2] == 0xBF,
+           let s = String(data: data, encoding: .utf8) {
+            return stripBOM(s)
+        }
+        // 无 BOM 的 UTF-16：ASCII 时间轴字节每隔一字节为 0。
+        if data.count >= 4, data.count % 2 == 0 {
+            let sample = min(data.count, 512)
+            var oddZeros = 0, evenZeros = 0
+            for i in 0..<sample where data[i] == 0 {
+                if i % 2 == 1 { oddZeros += 1 } else { evenZeros += 1 }
+            }
+            if oddZeros > sample / 8, evenZeros == 0,
+               let s = String(data: data, encoding: .utf16LittleEndian) {
+                return stripBOM(s)
+            }
+            if evenZeros > sample / 8, oddZeros == 0,
+               let s = String(data: data, encoding: .utf16BigEndian) {
+                return stripBOM(s)
+            }
+        }
         if let s = String(data: data, encoding: .utf8) { return s }
         let gb = CFStringConvertEncodingToNSStringEncoding(
             CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue))
         if let s = String(data: data, encoding: String.Encoding(rawValue: gb)) { return s }
         return String(data: data, encoding: .isoLatin1) ?? ""
+    }
+
+    private static func stripBOM(_ text: String) -> String {
+        text.hasPrefix("\u{FEFF}") ? String(text.dropFirst()) : text
+    }
+
+    // MARK: - SMI / SAMI
+
+    /// <SYNC Start=毫秒><P Class=...>文本；下一 SYNC 为结束，
+    /// 空文本/&nbsp; 为清屏点。Class 多语言时取首个非空轨。
+    static func parseSMI(_ raw: String) -> [SubtitleCue] {
+        let pattern = #"(?is)<sync\s+start\s*=\s*"?(\d+)"?[^>]*>(.*?)(?=<sync\s+start|\z)"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else {
+            return []
+        }
+        let range = NSRange(raw.startIndex..., in: raw)
+        var points: [(start: Double, text: String)] = []
+        for match in regex.matches(in: raw, range: range) {
+            guard let startRange = Range(match.range(at: 1), in: raw),
+                  let bodyRange = Range(match.range(at: 2), in: raw),
+                  let ms = Double(raw[startRange]) else { continue }
+            var body = String(raw[bodyRange])
+            body = body.replacingOccurrences(
+                of: #"(?is)<br\s*/?>"#, with: "\n",
+                options: .regularExpression)
+            body = stripTags(body)
+                .replacingOccurrences(of: "&nbsp;", with: " ")
+                .replacingOccurrences(of: "&amp;", with: "&")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            points.append((ms / 1000, body))
+        }
+        var cues: [SubtitleCue] = []
+        for (idx, point) in points.enumerated() where !point.text.isEmpty {
+            let end = idx + 1 < points.count
+                ? points[idx + 1].start : point.start + 4
+            guard end > point.start else { continue }
+            cues.append(SubtitleCue(start: point.start, end: end,
+                                    text: point.text))
+        }
+        return cues.sorted { $0.start < $1.start }
     }
 
     // MARK: - SRT / VTT

@@ -2,6 +2,92 @@ import UIKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// 导入拉取失败文案：非 2xx 时解析错误正文的 message 展示，
+/// 让用户看到源站拒绝原因（如 ticket 过期/需付费），而不是裸状态码。
+/// 正文只取短消息并脱敏：不回显完整 URL、ticket 与长 token，不进日志。
+enum PluginImportFetchPolicy {
+    static func errorText(statusCode: Int, body: Data) -> String {
+        if let points = pointsRequiredMessage(body) {
+            return "HTTP \(statusCode)：\(points)"
+        }
+        guard let message = serverMessage(body) else {
+            return "HTTP \(statusCode)"
+        }
+        return "HTTP \(statusCode)：\(message)"
+    }
+
+    /// 积分解锁类拒绝（402 POINTS_REQUIRED）：只报需消耗与余额，
+    /// 不回显服务器原始 JSON；解锁须用户在源站自行确认，不代扣。
+    static func pointsRequiredMessage(_ body: Data) -> String? {
+        let slice = body.prefix(64 * 1024)
+        guard let obj = try? JSONSerialization.jsonObject(with: Data(slice)) as? [String: Any],
+              (obj["code"] as? String) == "POINTS_REQUIRED" else { return nil }
+        let cost = (obj["cost"] as? NSNumber)?.intValue
+        let balance = (obj["balance"] as? NSNumber)?.intValue
+        switch (cost, balance) {
+        case let (cost?, balance?):
+            return "需消耗 \(cost) 积分解锁，余额 \(balance) 积分。请先在源站解锁后再导入"
+        case let (cost?, nil):
+            return "需消耗 \(cost) 积分解锁。请先在源站解锁后再导入"
+        default:
+            return "需消耗积分解锁。请先在源站解锁后再导入"
+        }
+    }
+
+    static func serverMessage(_ body: Data) -> String? {
+        // 只看前 64KB，避免大正文拖慢/塞爆弹窗。
+        let slice = body.prefix(64 * 1024)
+        if let obj = try? JSONSerialization.jsonObject(with: Data(slice)) {
+            if let raw = extractMessage(obj), let clean = sanitize(raw) {
+                return clean
+            }
+            return nil
+        }
+        guard let text = String(data: Data(slice), encoding: .utf8) else { return nil }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        // HTML 错误页不展示（标签噪声且可能含地址）。
+        guard !trimmed.isEmpty, !trimmed.hasPrefix("<") else { return nil }
+        return sanitize(trimmed)
+    }
+
+    private static func extractMessage(_ obj: Any, depth: Int = 0) -> String? {
+        guard depth < 3 else { return nil }
+        if let dict = obj as? [String: Any] {
+            for key in ["message", "msg", "error", "detail", "title", "reason"] {
+                if let value = dict[key] as? String,
+                   !value.trimmingCharacters(in: .whitespaces).isEmpty {
+                    return value
+                }
+                if let nested = dict[key], let found = extractMessage(nested, depth: depth + 1) {
+                    return found
+                }
+            }
+            if let data = dict["data"], let found = extractMessage(data, depth: depth + 1) {
+                return found
+            }
+        }
+        return nil
+    }
+
+    /// 脱敏：剥 URL、ticket/token 等键值与长串，压空白，封顶 120 字。
+    static func sanitize(_ raw: String) -> String? {
+        var text = raw
+        let patterns = [
+            #"https?://\S+"#,
+            #"(?i)\b(ticket|token|auth|key|secret|cookie)\s*[=:]\s*\S+"#,
+            #"\b[A-Za-z0-9_\-\.]{32,}\b"#,
+        ]
+        for pattern in patterns {
+            text = text.replacingOccurrences(
+                of: pattern, with: "…", options: .regularExpression)
+        }
+        text = text.components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }.joined(separator: " ")
+        guard !text.isEmpty, text != "…" else { return nil }
+        return String(text.prefix(120))
+    }
+}
+
 /// 插件包（兼容格式）导入：拉取 → 静态预览（不执行插件代码）→ 确认安装。
 /// 包本体只存本机，导入 URL（含可能的 ticket）不落盘、不进日志。
 struct PluginImportView: View {
@@ -15,6 +101,7 @@ struct PluginImportView: View {
     @State private var pendingData: Data?
     @State private var isScanning = false
     @State private var isPickingFile = false
+    @State private var noticeMessage: String?
 
     var body: some View {
         NavigationStack {
@@ -102,6 +189,13 @@ struct PluginImportView: View {
             } message: {
                 Text(errorMessage ?? "")
             }
+            .alert("导入完成", isPresented: Binding(
+                get: { noticeMessage != nil },
+                set: { if !$0 { noticeMessage = nil } })) {
+                Button("好") { noticeMessage = nil; dismiss() }
+            } message: {
+                Text(noticeMessage ?? "")
+            }
         }
     }
 
@@ -171,10 +265,27 @@ struct PluginImportView: View {
         do {
             var request = URLRequest(url: url)
             request.timeoutInterval = 30
+            // 与 App 统一请求口径对齐（okhttp UA），不伪装第三方本体；
+            // 默认 CFNetwork UA 易被源站按非生态客户端拒绝（403/402）。
+            request.setValue(HTTPClient.userAgent, forHTTPHeaderField: "User-Agent")
+            request.setValue("application/json", forHTTPHeaderField: "Accept")
             let (data, response) = try await URLSession.shared.data(for: request)
             if let http = response as? HTTPURLResponse,
                !(200...299).contains(http.statusCode) {
-                throw EngineError.network("HTTP \(http.statusCode)")
+                throw EngineError.network(
+                    PluginImportFetchPolicy.errorText(statusCode: http.statusCode, body: data))
+            }
+            // 入口选错自动识别：TVBox sites 配置转订阅导入，不让用户重贴。
+            if ImportPayloadDetector.detect(data) == .subscription {
+                let text = String(decoding: data, as: UTF8.self)
+                let existing = store.subscriptions.first { $0.url == text }
+                let parsed = try SubscriptionParser.parse(
+                    text: text, baseURL: url,
+                    subscriptionId: existing?.id ?? UUID())
+                noticeMessage = "已识别为订阅配置并导入："
+                    + SubscriptionApplyHelper.apply(
+                        parsed: parsed, urlString: text, store: store)
+                return
             }
             // 静态预览：只解析 manifest，不执行 code、不落盘。
             preview = try HGPluginPackage.preview(data)
@@ -187,19 +298,7 @@ struct PluginImportView: View {
     private func install() {
         guard let pendingData else { return }
         do {
-            let config = try HGPluginStore.install(pendingData)
-            if let existing = store.sources.first(where: {
-                $0.kind == .hgPlugin && $0.api == config.api
-            }) {
-                var updated = existing
-                updated.name = config.name
-                updated.enabled = true
-                store.updateSource(updated)
-                store.setCurrentSource(id: existing.id)
-            } else {
-                store.addSource(config)
-                store.setCurrentSource(id: config.id)
-            }
+            try PluginInstallHelper.install(data: pendingData, store: store)
             preview = nil
             dismiss()
         } catch {
@@ -209,7 +308,28 @@ struct PluginImportView: View {
 }
 
 /// 导入预览：能力与域名清单明示，用户确认后才安装。
-private struct PluginPreviewView: View {
+/// 插件包安装落店（导入页与订阅入口自动识别共用，避免两套逻辑漂移）。
+enum PluginInstallHelper {
+    /// setCurrent=false 供批量导入：逐个装不抢当前源，装完用户自选。
+    static func install(data: Data, store: AppStore,
+                        setCurrent: Bool = true) throws {
+        let config = try HGPluginStore.install(data)
+        if let existing = store.sources.first(where: {
+            $0.kind == .hgPlugin && $0.api == config.api
+        }) {
+            var updated = existing
+            updated.name = config.name
+            updated.enabled = true
+            store.updateSource(updated)
+            if setCurrent { store.setCurrentSource(id: existing.id) }
+        } else {
+            store.addSource(config)
+            if setCurrent { store.setCurrentSource(id: config.id) }
+        }
+    }
+}
+
+struct PluginPreviewView: View {
     let preview: HGPluginPreview
     let onInstall: () -> Void
     @Environment(\.dismiss) private var dismiss

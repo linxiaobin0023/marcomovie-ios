@@ -12,7 +12,7 @@
 
 ## 子系统页
 
-- `docs/subsystems/播放.md` — 三引擎、选线、首帧、强制硬解
+- `docs/subsystems/播放.md` — 双引擎（mpv+AV）、选线、首帧、强制硬解
 - `docs/subsystems/源引擎.md` — CMS/JS/drpy/Python/CSP/WebView/源插件
 - `docs/subsystems/网盘扫码.md` — 五家扫码、缺 cookie 弹窗
 - `docs/subsystems/存储凭据.md` — store、Keychain、凭据边界
@@ -24,6 +24,7 @@
 
 - **改行为必改对应子系统页**，同批提交；造成回归的教训追加 `docs/lessons.md`。
 - 完整功能 + 完整测试后才交付，不让用户测半成品；模拟器先行，IPA 后置。
+- 验收通过后先汇报验收证据并问用户要不要出 IPA，不要自动出包（2026-12-27 用户新规矩）。
 - Mac 构建/模拟器串行限并发，跑完 shutdown，不冻结用户机器。
 - 推送攒批；推送前先拉远端对账三方合并，禁止快照覆盖；发起推送立刻提醒批准卡。
 - 其他 agent（Codex/Gemini/Antigravity）产出先汇报解决了什么、未解决什么、是否值得采纳，并核实声称数字，再合并。

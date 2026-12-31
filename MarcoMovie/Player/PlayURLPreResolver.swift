@@ -217,6 +217,7 @@ enum PlayURLPreResolver {
                                                  incoming: PlayResult) -> PlayResult {
         var out = resolved
         if out.danmakuURL == nil { out.danmakuURL = incoming.danmakuURL }
+        if out.subtitleURL == nil { out.subtitleURL = incoming.subtitleURL }
         if out.sourceURL == nil { out.sourceURL = incoming.sourceURL ?? incoming.url }
         return out
     }
@@ -260,6 +261,7 @@ enum PlayURLPreResolver {
                         headers: currentHeaders,
                         format: detectedFormat,
                         danmakuURL: original.danmakuURL,
+                        subtitleURL: original.subtitleURL,
                         sourceURL: original.sourceURL ?? original.url
                     )
                 }
@@ -276,6 +278,7 @@ enum PlayURLPreResolver {
                         headers: currentHeaders,
                         format: newFormat,
                         danmakuURL: original.danmakuURL,
+                        subtitleURL: original.subtitleURL,
                         sourceURL: original.sourceURL ?? original.url
                     )
                 }
@@ -297,6 +300,7 @@ enum PlayURLPreResolver {
                 headers: currentHeaders,
                 format: detectedFormat,
                 danmakuURL: original.danmakuURL,
+                subtitleURL: original.subtitleURL,
                 sourceURL: original.sourceURL ?? original.url
             )
         }

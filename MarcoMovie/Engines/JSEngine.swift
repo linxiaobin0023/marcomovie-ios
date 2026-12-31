@@ -103,6 +103,9 @@ final class JSEngine: SourceEngine {
 
     func home(config: SourceConfig) async throws -> (categories: [MediaCategory], items: [MediaItem]) {
         let json = try await call(config: config, method: "home", args: [true])
+        // home(true) 的 filters 是源站筛选定义（安卓双通道远程侧）。
+        SourceFilterDefinitionStore.shared.record(
+            SourceFilterParser.parse(json: json), for: config)
         var result = try CmsParser.parseHome(data: Data(json.utf8))
         if result.items.isEmpty {
             // drpy2 / CatVodOpen 语义：home() 仅返回分类与筛选器，首页推荐条目在 homeVod()；
@@ -121,12 +124,24 @@ final class JSEngine: SourceEngine {
         return result
     }
 
+    var supportsRemoteFilter: Bool { true }
+
     func category(config: SourceConfig, categoryId: String, page: Int) async throws -> [MediaItem] {
+        try await category(config: config, categoryId: categoryId,
+                           page: page, extend: [:])
+    }
+
+    func category(config: SourceConfig, categoryId: String, page: Int,
+                  extend: [String: String]) async throws -> [MediaItem] {
         let pg = max(page, 1)
+        // spider category(tid, pg, filter, extend)：有筛选条件时
+        // filter=true 并把 extend 字典原样传给源站（安卓同口径）。
         let json = try await call(config: config, method: "category",
-                                  args: [categoryId, pg, false, [String: String]()])
+                                  args: [categoryId, pg, !extend.isEmpty, extend])
+        SourceFilterDefinitionStore.shared.record(
+            SourceFilterParser.parse(json: json), for: config)
         let items = try CmsParser.parseList(data: Data(json.utf8))
-        AppLogger.shared.log("JS", "category 源=\(config.name) tid=\(categoryId) pg=\(pg) 条目=\(items.count)")
+        AppLogger.shared.log("JS", "category 源=\(config.name) tid=\(categoryId) pg=\(pg) extend=\(extend.keys.sorted()) 条目=\(items.count)")
         return items
     }
 
@@ -215,6 +230,9 @@ final class JSEngine: SourceEngine {
         }
         let danmaku = SubscriptionParser.stringValue(dict["danmaku"])
         let danmakuURL = (danmaku?.hasPrefix("http://") == true || danmaku?.hasPrefix("https://") == true) ? danmaku : nil
+        // 同目录外挂字幕（TVBox subt），与 danmaku 同透传。
+        let subtitleURL = SubtitleURLField.extract(
+            from: dict, stringValue: SubscriptionParser.stringValue)
         let needsParse = (dict["parse"] as? NSNumber)?.intValue == 1
             || SubscriptionParser.stringValue(dict["parse"]) == "1"
         let needsJx = (dict["jx"] as? NSNumber)?.intValue == 1
@@ -222,7 +240,9 @@ final class JSEngine: SourceEngine {
         if (needsParse || needsJx), !WebViewSniffLogic.isDirectMediaURL(urlString) {
             let flag = SubscriptionParser.stringValue(dict["flag"]) ?? episode.flag
             throw PlaySniffNeeded(url: urlString, headers: headers,
-                                  danmakuURL: danmakuURL, jx: needsJx, flag: flag)
+                                  danmakuURL: danmakuURL,
+                                  subtitleURL: subtitleURL,
+                                  jx: needsJx, flag: flag)
         }
         let format = SubscriptionParser.stringValue(dict["format"])
         var result = try makePlayResult(url: urlString, headers: headers, config: config, episode: episode)
@@ -230,6 +250,9 @@ final class JSEngine: SourceEngine {
         // 弹幕版 JS 源（danmaku.mjs）在 play 返回里带 danmaku 地址，透传播放器。
         if let danmakuURL {
             result.danmakuURL = danmakuURL
+        }
+        if let subtitleURL {
+            result.subtitleURL = subtitleURL
         }
         return result
     }

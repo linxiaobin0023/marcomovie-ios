@@ -11,7 +11,7 @@ import CommonCrypto
 //   现有静音保活（keepAliveEnabled 时 DownloadManager 已有联动逻辑可复用）；
 //   进程被杀后凭 manifest.json + 已落盘分片续传，不丢进度。
 // - AES-128 分片下载后立即解密落盘，本地 playlist 不带 KEY，
-//   三引擎（AV/mpv/FS）均可直接播本地文件。
+//   双引擎（AV/mpv）均可直接播本地文件。
 
 /// 下载进度回调（completed 分片数 / total / 累计字节）。
 typealias HLSDownloadProgress = @Sendable (_ completed: Int, _ total: Int, _ bytes: Int64) -> Void

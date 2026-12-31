@@ -249,8 +249,26 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
     /// 下载速度（字节/秒）：网盘会话为代理上游流入（标注网盘
     /// 加速），旧实现 mpv 从不报速、浮层无速率可比。
     private(set) var downloadSpeed: Double {
-        get { timeline.downloadSpeed }
+        // 看门狗口径：网盘代理上游流入也算加载速度。首帧前
+        // 引擎 timeline 速率常为 0（mpv 无 cache 事件），只认
+        // timeline 会把多连接正在拉流的大文件误判无进展切引擎
+        // （2026-12-27 模拟器 2.5GB 夸克 7s 切 AV 实测）。
+        get {
+            let proxy = cloudProxyActive
+                ? (PlaybackProxy.cloudThroughput(sessionId: hlsProxySessionId) ?? 0) : 0
+            return max(timeline.downloadSpeed, proxy)
+        }
         set { timeline.updateDownloadSpeed(newValue) }
+    }
+
+    private func startLoadingSpeedTimer(generation: Int) {
+        loadingSpeedTimer?.invalidate()
+        loadingSpeedTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] timer in
+            guard let self, self.loadGeneration == generation, !self.hasFirstFrame else {
+                timer.invalidate(); return
+            }
+            self.refreshDownloadSpeed()
+        }
     }
 
     private func refreshDownloadSpeed() {
@@ -359,6 +377,8 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
     /// mpvQueue 记录最近一次写入 libmpv 的硬解偏好，便于在设置变更后下次 load 立即同步。
     private var appliedHardwareDecode: Bool?
     private var hlsProxySessionId: String?
+    /// 首帧前速率刷新定时器：mpv 无 time/cache 事件时浮层无速率。
+    private var loadingSpeedTimer: Timer?
     /// 当前是否网盘多连接会话（demuxer 缓冲放大吃满多连接吞吐）。
     private var cloudProxyActive = false
     /// 当前画面比例：handle 未初始化时 setAspect 先存下，
@@ -476,6 +496,7 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
             return
         }
         loadedURL = result.url
+        startLoadingSpeedTimer(generation: generation)
         isBuffering = true
         state = .loading
         let previousSessionId = hlsProxySessionId
@@ -519,6 +540,14 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
                                           cloudActive ? "32MiB" : "16MiB")
                 _ = api.setPropertyString(mpv, "demuxer-readahead-secs",
                                           cloudActive ? "10" : "5")
+                // 网盘大文件 moov 在尾部：64KB 只探到内嵌 png 封面轨
+                // （2026-12-27 实测），但 5MiB/2s 探测本身拖首帧
+                // （2026-12-31 .mov 等待 13s）；cover-art-auto 已关，
+                // 云盘档 1MiB/0.5s 够探真轨且不拖尾探。
+                _ = api.setPropertyString(mpv, "demuxer-lavf-probesize",
+                                          cloudActive ? "1048576" : "65536")
+                _ = api.setPropertyString(mpv, "demuxer-lavf-analyzeduration",
+                                          cloudActive ? "0.5" : "0.3")
                 let startSpec = clampedStart > 0 ? String(format: "+%.2f", clampedStart) : "none"
                 _ = api.setPropertyString(mpv, "start", startSpec)
                 // 显式 pause=!wantsToPlay，不继承上一文件的 pause 残留。
@@ -711,6 +740,16 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
                                               selected: (row["selected"] as? Bool) ?? false))
                 }
             }
+            // 有内封字幕轨时补「关闭字幕」项（sid=no），
+            // 否则选中后无法关、外挂字幕还会与内封双显。
+            if result.contains(where: { $0.kind == .subtitle }) {
+                let anySelected = result.contains {
+                    $0.kind == .subtitle && $0.selected
+                }
+                result.append(PlayerTrack(id: "sub-off", kind: .subtitle,
+                                          title: "关闭字幕",
+                                          selected: !anySelected))
+            }
             DispatchQueue.main.async {
                 guard self.loadGeneration == generation else { return }
                 self.tracks = result
@@ -718,8 +757,15 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
         }
     }
 
+    /// 外挂字幕加载后关内封轨，防双显（用户可在轨道页重选）。
+    func disableEmbeddedSubtitles() {
+        selectTrack(PlayerTrack(id: "sub-off", kind: .subtitle,
+                                title: "关闭字幕", selected: true))
+    }
+
     func selectTrack(_ track: PlayerTrack) {
-        let id = track.id.split(separator: "-").last.map(String.init) ?? "no"
+        let raw = track.id.split(separator: "-").last.map(String.init) ?? "no"
+        let id = raw == "off" ? "no" : raw
         mpvQueue.async { [weak self] in
             guard let self, let mpv = self.mpv, let api = self.api else { return }
             _ = api.setPropertyString(mpv, track.kind == .audio ? "aid" : "sid", id)
@@ -794,6 +840,11 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
             // 拖首帧；关 hr-seek 落邻近关键帧即播（与 seek 命令一致）。
             ("hr-seek", "no"),
             ("sub-auto", "no"),
+            // 内嵌封面图（png attached pic）会被 mpv 当视频轨选中，
+            // 解码失败整片 no audio or video data played（2026-12-27
+            // 夸克 4K mp4 实测）；关封面图自动显示只选真视频轨。
+            ("cover-art-auto", "no"),
+            ("audio-display", "no"),
         ]
         for (name, value) in options {
             let rc = runtime.setOptionString(handle, name, value)

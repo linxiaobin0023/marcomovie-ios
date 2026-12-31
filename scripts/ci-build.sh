@@ -162,39 +162,21 @@ fetch_csp() {
   echo "CSPFETCH ok host.jar=$(du -h build/host.jar 2>/dev/null | cut -f1)"
   return 0
 }
-fetch_bt() {
-  bash scripts/fetch-libtorrent.sh || return 1
-  test -d Vendor/LibTorrent.xcframework || return 1
-  echo "BTFETCH ok"
-  return 0
-}
-fetch_fs() {
-  bash scripts/fetch-fsplayer.sh || return 1
-  test -d Vendor/FSPlayer.xcframework/ios-arm64/FSPlayer.framework || return 1
-  echo "FSFETCH ok"
-  return 0
-}
 
-# fetch 并发上限：网络型（python/csp/fs）并行，编译型 bt 前台串行，
-# 避免 4 路同时编译/解包打满进程表。MM_SERIAL=1 时全串行。
-FETCH_STATUS=0; FETCH_CSP_STATUS=0; FETCH_BT_STATUS=0; FETCH_FS_STATUS=0
+# fetch 并发上限：网络型（python/csp）并行。MM_SERIAL=1 时全串行。
+FETCH_STATUS=0; FETCH_CSP_STATUS=0
 if [ "$MM_SERIAL" = "1" ]; then
   fetch_python > fetch-python.log 2>&1 || FETCH_STATUS=$?
   fetch_csp > fetch-csp.log 2>&1 || FETCH_CSP_STATUS=$?
-  fetch_bt > fetch-bt.log 2>&1 || FETCH_BT_STATUS=$?
-  fetch_fs > fetch-fs.log 2>&1 || FETCH_FS_STATUS=$?
 else
   fetch_python > fetch-python.log 2>&1 & FETCH_PID=$!
   fetch_csp > fetch-csp.log 2>&1 & FETCH_CSP_PID=$!
-  fetch_fs > fetch-fs.log 2>&1 & FETCH_FS_PID=$!
-  CHILD_PIDS="$FETCH_PID $FETCH_CSP_PID $FETCH_FS_PID"
-  fetch_bt > fetch-bt.log 2>&1 || FETCH_BT_STATUS=$?
+  CHILD_PIDS="$FETCH_PID $FETCH_CSP_PID"
   wait "$FETCH_PID" 2>/dev/null || FETCH_STATUS=$?
   wait "$FETCH_CSP_PID" 2>/dev/null || FETCH_CSP_STATUS=$?
-  wait "$FETCH_FS_PID" 2>/dev/null || FETCH_FS_STATUS=$?
   CHILD_PIDS=""
 fi
-echo "[STEP] fetch rc python=$FETCH_STATUS csp=$FETCH_CSP_STATUS bt=$FETCH_BT_STATUS fs=$FETCH_FS_STATUS"
+echo "[STEP] fetch rc python=$FETCH_STATUS csp=$FETCH_CSP_STATUS"
 
 # fetch 失败降级：剥离 project.yml 对应引擎块，其余功能照常构建。
 strip_engine_block() { # marker label logfile
@@ -216,10 +198,6 @@ PYEOF
 CSP_OK=1
 if [ "$FETCH_CSP_STATUS" -ne 0 ]; then CSP_OK=0; strip_engine_block "CSP JVM" CSP fetch-csp.log;
 else grep -E "CSPFETCH|HOSTJAR OK" fetch-csp.log 2>/dev/null || true; fi
-[ "$FETCH_BT_STATUS" -ne 0 ] && strip_engine_block "BT ENGINE" BT fetch-bt.log
-[ "$FETCH_BT_STATUS" -eq 0 ] && { grep -E "BTFETCH" fetch-bt.log 2>/dev/null || true; }
-[ "$FETCH_FS_STATUS" -ne 0 ] && strip_engine_block "FS ENGINE" FS fetch-fs.log
-[ "$FETCH_FS_STATUS" -eq 0 ] && { grep -E "FSFETCH" fetch-fs.log 2>/dev/null || true; }
 
 step "Generate Xcode project"
 run_critical xcodegen-generate "" xcodegen generate

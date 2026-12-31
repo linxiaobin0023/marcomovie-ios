@@ -88,10 +88,10 @@ enum SubscriptionParser {
 
         // 纯直播订阅（无 sites 只有 lives）同样可导入。
         guard let rawSites = root["sites"] as? [Any] ?? (liveSources.isEmpty ? nil : []) else {
-            throw EngineError.parse("订阅配置里没有 sites 数组（不是 TVBox/CatVod 风格配置？）响应摘要：\(snippet(text))")
+            throw EngineError.parse("这不是订阅配置（没有 sites 源列表）。如果是插件包链接，请用「导入插件包」入口")
         }
         var sites: [SourceConfig] = []
-        var seenKeys = Set<String>()
+        var seenIdentities = Set<String>()
         var skippedSiteCount = 0
         for (index, element) in rawSites.enumerated() {
             guard let dict = element as? [String: Any] else {
@@ -107,14 +107,16 @@ enum SubscriptionParser {
                 skippedSiteCount += 1
                 continue
             }
-            // 同 key 重复时保留第一个，避免刷新合并时互相覆盖。
-            if let key = site.siteKey {
-                if seenKeys.contains(key) {
-                    skippedSiteCount += 1
-                    continue
-                }
-                seenKeys.insert(key)
+            // 同 siteKey 但 name/api/ext 不同是不同变体（如花卷与
+            // 花卷4K），都保留并在合并时分开配 id；只有复合身份
+            // 完全重复才折叠首行。旧实现按 key 丢弃后行，刷新后
+            // 变体行直接消失（2026-12-27 花卷|4K）。
+            let identity = SubscriptionImporter.siteIdentity(site)
+            if seenIdentities.contains(identity) {
+                skippedSiteCount += 1
+                continue
             }
+            seenIdentities.insert(identity)
             sites.append(site)
         }
         if sites.isEmpty && liveSources.isEmpty {
@@ -277,7 +279,7 @@ enum SubscriptionParser {
         do {
             return try jsonRoot(repaired)
         } catch {
-            throw EngineError.parse("订阅配置不是合法 JSON（修复注释/尾逗号/单引号后仍失败）：\(error.localizedDescription)；响应摘要：\(snippet(text))")
+            throw EngineError.parse("订阅配置不是合法 JSON，无法解析。请确认链接指向订阅配置文件")
         }
     }
 
@@ -500,31 +502,77 @@ enum SubscriptionParser {
     }
 }
 
+// MARK: - 导入格式自动识别
+
+/// 两个导入入口共用：按下载内容识别格式，入口选错自动转对应流程，
+/// 不要求用户重贴链接（带 ticket 的链接重复下载可能再次扣费/失效）。
+enum ImportPayloadDetector {
+    enum Kind: Equatable {
+        case pluginPackage
+        case subscription
+        case unknown
+    }
+
+    static func detect(_ data: Data) -> Kind {
+        // gzip 包只可能是插件包（订阅配置为明文 JSON）。
+        if data.count >= 2, data[data.startIndex] == 0x1f,
+           data[data.index(after: data.startIndex)] == 0x8b {
+            return .pluginPackage
+        }
+        guard let obj = try? JSONSerialization.jsonObject(with: data) else {
+            return .unknown
+        }
+        if obj is [Any] { return .subscription }
+        guard let dict = obj as? [String: Any] else { return .unknown }
+        if dict["manifest"] is [String: Any], dict["schemaVersion"] is NSNumber {
+            return .pluginPackage
+        }
+        if dict["sites"] is [Any] || dict["lives"] is [Any] {
+            return .subscription
+        }
+        return .unknown
+    }
+}
+
 // MARK: - 订阅导入服务
 
 /// 抓取 + 解析订阅；合并策略为纯函数便于单测。
 enum SubscriptionImporter {
 
-    /// 下载订阅配置并解析。失败抛 EngineError（可读文案）。
-    static func fetch(urlString: String, subscriptionId: UUID) async throws -> ParsedSubscription {
+    /// 只下载不解析（导入入口自动识别用）：单次下载后按内容分流，
+    /// 避免带 ticket 链接被重复请求。非 2xx 错误正文人话化展示。
+    static func fetchPayload(urlString: String) async throws -> (data: Data, url: URL) {
         let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URL(string: trimmed),
               url.scheme == "http" || url.scheme == "https" else {
             throw EngineError.invalidConfig("订阅地址不是合法的 http(s) URL（\(SensitiveDataRedactor.displayHost(for: urlString))）")
         }
-        var text: String
+        var data: Data
         do {
-            text = try await HTTPClient.shared.getString(url: url)
+            data = try await HTTPClient.shared.getData(
+                url: url, headers: ["Accept": "application/json"])
+        } catch let HTTPError.httpStatus(code, body) {
+            throw EngineError.network("订阅下载失败："
+                + PluginImportFetchPolicy.errorText(
+                    statusCode: code, body: Data((body ?? "").utf8)))
         } catch {
             throw EngineError.network("订阅下载失败：\(error.localizedDescription)")
         }
         // 个别订阅入口返回 HTML 跳转页（meta refresh / JS 跳转）：跟随一次。
+        let text = String(decoding: data, as: UTF8.self)
         if let target = Self.htmlRedirectTarget(in: text, base: url) {
-            AppLogger.shared.log("SUB", "订阅返回 HTML 跳转页，跟随 -> \(target.absoluteString)")
-            if let followed = try? await HTTPClient.shared.getString(url: target) {
-                text = followed
+            AppLogger.shared.log("SUB", "订阅返回 HTML 跳转页，跟随 host=\(target.host ?? "-")")
+            if let followed = try? await HTTPClient.shared.getData(url: target) {
+                data = followed
             }
         }
+        return (data, url)
+    }
+
+    /// 下载订阅配置并解析。失败抛 EngineError（可读文案）。
+    static func fetch(urlString: String, subscriptionId: UUID) async throws -> ParsedSubscription {
+        let (data, url) = try await fetchPayload(urlString: urlString)
+        let text = String(decoding: data, as: UTF8.self)
         let parsed = try SubscriptionParser.parse(text: text, baseURL: url, subscriptionId: subscriptionId)
         AppLogger.shared.log("SUB", "订阅解析完成 host=\(url.host ?? "-") sites=\(parsed.sites.count) lives=\(parsed.livesCount) parses=\(parsed.parsesCount) skippedSites=\(parsed.skippedSiteCount) skippedParses=\(parsed.skippedParseCount) liveImported=\(parsed.liveSources.count) skippedLives=\(parsed.skippedLiveCount)")
         return parsed
@@ -558,31 +606,74 @@ enum SubscriptionImporter {
         return nil
     }
 
+    /// 站点复合身份：siteKey+name+api+ext。同 key 不同 name/api
+    /// 是不同变体（花卷/花卷4K），不能按 key 一刀切折叠。
+    static func siteIdentity(_ site: SourceConfig) -> String {
+        [site.siteKey ?? "", site.name, site.api, site.ext ?? ""]
+            .joined(separator: "\u{1}")
+    }
+
     /// 把新解析的站点合并进现有源列表：
-    /// - 同订阅内 siteKey 相同的源保留原 id 与 enabled 状态（收藏/历史/当前源不失效）；
+    /// - 与旧行复合身份相同（或唯一可辨认的改名/改址）保留原
+    ///   id 与 enabled 状态（收藏/历史/当前源不失效）；
+    /// - 同 siteKey 的不同变体各配各的 id，绝不复用同一 UUID
+    ///   （旧实现复用致 ForEach id 撞车、点选选到首行，2026-12-27
+    ///   真机花卷|4K；上一批按 key 折叠则变体行刷新后消失）；
     /// - 订阅里已消失的源移除；手动添加的源与其它订阅的源不受影响；
     /// - 新源按订阅内顺序排在现有源之后（order 重新编号保持相对序）。
     static func merge(existing: [SourceConfig],
                       subscriptionId: UUID,
                       newSites: [SourceConfig]) -> [SourceConfig] {
         let others = existing.filter { $0.subscriptionId != subscriptionId }
-        let oldByKey = Dictionary(
-            existing.filter { $0.subscriptionId == subscriptionId }
-                .compactMap { source in source.siteKey.map { ($0, source) } },
-            uniquingKeysWith: { first, _ in first }
-        )
+        var unmatchedOld = existing.filter { $0.subscriptionId == subscriptionId }
         var merged = others
+        var seenIdentities = Set<String>()
+        var seenIds = Set(others.map(\.id))
+        // 同 key 新行数：key 单独匹配只在新旧都唯一时才敢认，
+        // 多变体时认错行比换新 id 更糟（当前源/收藏串台）。
+        var newCountByKey: [String: Int] = [:]
         for site in newSites {
+            if let key = site.siteKey { newCountByKey[key, default: 0] += 1 }
+        }
+        for site in newSites {
+            let identity = siteIdentity(site)
+            if seenIdentities.contains(identity) { continue }
+            seenIdentities.insert(identity)
             var next = site
-            if let key = site.siteKey, let old = oldByKey[key] {
+            if let oldIndex = matchOldIndex(for: site,
+                                            in: unmatchedOld,
+                                            newCountByKey: newCountByKey) {
+                let old = unmatchedOld.remove(at: oldIndex)
                 next.id = old.id
                 next.enabled = old.enabled
             }
+            if seenIds.contains(next.id) { next.id = UUID() }
+            seenIds.insert(next.id)
             merged.append(next)
         }
         for index in merged.indices {
             merged[index].order = index
         }
         return merged
+    }
+
+    /// 旧行匹配分级：复合身份 > key+api > key+name > key 唯一。
+    /// 中间两级要求候选恰好一行，歧义时不认（新行换新 id）。
+    private static func matchOldIndex(for site: SourceConfig,
+                                      in old: [SourceConfig],
+                                      newCountByKey: [String: Int]) -> Int? {
+        guard let key = site.siteKey else { return nil }
+        if let index = old.firstIndex(where: { siteIdentity($0) == siteIdentity(site) }) {
+            return index
+        }
+        let sameKey = old.indices.filter { old[$0].siteKey == key }
+        let sameApi = sameKey.filter {
+            old[$0].api == site.api && old[$0].ext == site.ext
+        }
+        if sameApi.count == 1 { return sameApi[0] }
+        let sameName = sameKey.filter { old[$0].name == site.name }
+        if sameName.count == 1 { return sameName[0] }
+        if sameKey.count == 1, newCountByKey[key] == 1 { return sameKey[0] }
+        return nil
     }
 }

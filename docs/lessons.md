@@ -51,3 +51,11 @@
 - 2026-12-25 · 搜索第一次回车不搜修了两轮仍 2/2：根因不是英文预测条，而是模拟器/真机中文拼音键盘下英文词全程 marked text，旧策略把 zh 当组字语言不拦截硬件回车，第一次回车被 IME 提交组字串吞掉（临时诊断日志实证 pressesBegan 收到 keyCode 40、lang=zh-Hans、marked=true、shouldReturn 不发）→ 搜索框回车语义是搜当前实值，任何语言恒接管，unmarkText 提交的组字串与 IME 一致、选候选上屏不经回车；输入法相关修复必须先打诊断确认 primaryLanguage/marked 状态再定策略，凭截图猜候选条会修偏。
 - 2026-12-25/26 · Blind Press 非构建者实按三轮才收敛：截图+单测全绿仍漏短剧整批全灭无脱困（剧集模式连败不计数）、搜索完成态、线路芯片状态层弹相邻线等点按路径问题 → 可点按界面交付前必须换非构建者真实点按主路径+边缘，故障同法复按，修复触发条件要覆盖复按的真实场景形态（模式/集数/语言），不能只覆盖设计时假设的形态。
 - 2026-12-26 · 云端构建 run 51808158950 失败但代码未编译：GitHub macOS arm64 runner 容量紧张、job 未被 hosted runner 接走（Internal server error），Artifacts 为空、无 build-log → CI 失败先看 annotation 区分 runner 未分配与编译失败，前者不改代码、不归因代码；GitHub connector 无 Actions rerun/dispatch 能力，重跑只能浏览器登录点 Run workflow 或 push 触发，Mac 本地串行构建仍是可控出 IPA 路径。
+
+- 2026-12-27：看门狗绝对时长预算误杀大文件——有下载速度也到点切引擎/报错，用户真机 9.7GB 夸克原画加载超时。教训：超时只认连续无进展，有速度永不判超时；排查先 git 对账区分代码被覆盖与逻辑误杀。
+- 2026-12-27 · 花卷|4K 仍无法选中：上一批只修新导入合并、切换列表按 id 去重渲染，存量 store.json 重复 UUID 没迁移——第二行被藏、setCurrentSource(id:) 选到首行、首行不就绪时 reconcile 切回首个就绪源。教训：身份类 bug 必须修存量数据迁移+写入路径归一，渲染层藏行去重是把故障变成不可见；同 siteKey 不同 name/api 是变体不是重复，按 key 折叠会让变体刷新后消失。
+- 2026-12-27 · 首页 TabView 横向分页装海报网格翻车：页高=网格全高（数万 pt）+fixedSize 让 LazyVGrid 全量实例化（AX 树数百卡、describe 数秒）、上拉页脚塞在容器内随实例化 onAppear 自动翻到最后一页（15 页/600 条）、页高变化分页自行跳类、整页滚动位置被顶回。教训：懒网格/页脚哨兵只能挂在纵滚的懒容器直系层级，横向分页容器与全高网格互斥；横滑切分类用手势+转场，网格不离外层纵滚。
+- 2026-12-27 · 出包时机用户新规矩：验收通过后先汇报验收证据、问用户要不要出 IPA，不要自动出包——自动出包会把未确认版本推到用户面前、也浪费串行构建窗口。
+- 2026-12-27 · 首页横滑只有阈值跳类无跟手过渡被用户点名整改：手势 onEnded 切类+转场滑入不等于分页，手感上是「直接跳标签」；真分页须拖动中当前页随手指移动、相邻页同屏、松手吸附。解法不回 TabView 全高网格（全量实例化/页脚误触发/自行跳类），单网格留外层纵滚，分页器只做横向偏移+相邻页首屏只读预览（限量、无页脚哨兵、状态隔离、落定后懒预取邻页），松手先滑满一整页再切类归零。
+- 2026-12-31 · 砍 FSPlayer，播放收敛双引擎 AVPlayer + mpv：删 FSRuntime target/FSPlayer embed/`MM_FS_ENGINE`/fetch-fsplayer.sh 与 FSPlayerEngineTests，其余 FS 断言改双引擎口径并补 mpv+AV 路由/fallback 单测 → 路由口径：mpv 主力——mp4（接替原 FS 位置）/AV 不支持容器/网盘非 HLS 直走 mpv，HLS/mov/m4v 默认 AV、preferMPV 显式优先（HLS 仍 AV）；AV 可播片源 AV↔mpv 互兜，AV 不支持容器 mpv 失败不兜 AV 黑屏、停 mpv 报错/换线。体积：FSPlayer.framework arm64 约 21.5MB（未压缩）+ FSRuntime 桥接一并移除，IPA 预计回落 49M 量级（估算待实测）；代价：PiP 只剩 AVPlayer（HLS）、mp4 首帧改走 mpv 待同线实测。历史实测文档（含 FS 数据）保留不改，子系统页带日期 FS 条目按历史记录读。
+- 2026-12-31 · 短剧切后台回前台在剧集页串音自动播放：Feed 可见性共用单个 isHidden，切 Tab 隐藏后退后台 hide 被 guard 吞、回前台 scenePhase show 无条件解除全部隐藏并续播。教训：多来源可见性（Tab/场景/浮层）必须按原因分别记账，只解除本路原因，全部解除才续播；TabView 下层视图的 scenePhase 观察在非当前 Tab 仍活着。
