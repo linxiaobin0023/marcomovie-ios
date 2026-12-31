@@ -1577,19 +1577,6 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
     private(set) var isMuted = false
     func setMuted(_ muted: Bool) { isMuted = muted }
 
-    /// 表面摘除重挂：逼 moltenvk swapchain 按当前尺寸重建。
-    func reattachSurface() {
-        guard let superview = metalView.superview else { return }
-        let frame = superview.bounds
-        metalView.removeFromSuperview()
-        metalView.frame = frame
-        metalView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        superview.addSubview(metalView)
-        metalView.setNeedsLayout()
-        metalView.layoutIfNeeded()
-        AppLogger.shared.log("PLAYER", "mpv 表面重挂 frame=\(Int(frame.width))x\(Int(frame.height))")
-    }
-
     static var isRuntimeLoaded: Bool { false }
     static func runRuntimeSelfTest() -> (ok: Bool, loadMs: Double, detail: String)? { nil }
 
@@ -1597,6 +1584,7 @@ final class MPVPlayerEngine: ObservableObject, PlayerEngine {
     func setHardwareDecode(enabled: Bool) {}
     func refreshTracks() {}
     func selectTrack(_ track: PlayerTrack) {}
+    func disableEmbeddedSubtitles() {}
     func captureFrame(completion: @escaping (Data?) -> Void) { completion(nil) }
 }
 

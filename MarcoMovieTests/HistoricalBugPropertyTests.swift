@@ -218,7 +218,7 @@ final class HistoricalBugPropertyTests: XCTestCase {
 
         forAll(seed: 0x06_0004, iterations: 400) { rng, iter in
             let total = rng.nextInt64(in: 1...10_000_000)
-            let chunkBytes = rng.pick([Int64(512), 4096, 65_536, 2 * 1024 * 1024])
+            let chunkBytes: Int64 = rng.pick([512, 4096, 65_536, 2 * 1024 * 1024])
             let a = rng.nextInt64(in: 0...(total * 2))
             let b = rng.nextInt64(in: 0...(total * 2))
             if let parsed = ByteRangeSpec.parse(header: "bytes=\(a)-\(b)", totalSize: total) {
@@ -243,8 +243,10 @@ final class HistoricalBugPropertyTests: XCTestCase {
             }
             let merged = ByteRangeSpec.merge(specs)
             XCTAssertEqual(ByteRangeSpec.merge(merged), merged, "iter=\(iter) merge idempotence")
-            for idx in 1..<merged.count {
-                XCTAssertGreaterThan(merged[idx].start, merged[idx - 1].end + 1, "iter=\(iter) disjoint+non-adjacent")
+            if merged.count > 1 {
+                for idx in 1..<merged.count {
+                    XCTAssertGreaterThan(merged[idx].start, merged[idx - 1].end + 1, "iter=\(iter) disjoint+non-adjacent")
+                }
             }
         }
     }
@@ -838,8 +840,9 @@ final class HistoricalBugPropertyTests: XCTestCase {
             let tzHour = rng.nextInt(in: -12...14)
             let sign = tzHour < 0 ? "-" : "+"
             let absTz = abs(tzHour)
-            let xmlRaw = String(format: "%04d%02d%02d%02d%02d%02d %@%02d00",
-                                year, month, day, hour, minute, second, sign, absTz)
+            let xmlRaw = String(format: "%04d%02d%02d%02d%02d%02d ",
+                                year, month, day, hour, minute, second)
+                + sign + String(format: "%02d00", absTz)
             var comps = DateComponents()
             comps.year = year; comps.month = month; comps.day = day
             comps.hour = hour; comps.minute = minute; comps.second = second
