@@ -167,7 +167,7 @@ enum SensitiveDataRedactor {
             }
             if isHTTPURLPrefix(trimmed) {
                 let scrubbedURL = scrubURLString(trimmed)
-                if scrubbedURL != trimmed || layer > 0 { return scrubbedURL }
+                return scrubbedURL != trimmed ? scrubbedURL : value
             }
             let scrubbedKV = scrubKeyValueText(current)
             if scrubbedKV != current { return scrubbedKV }
@@ -273,6 +273,7 @@ enum SensitiveDataRedactor {
 
     /// 文本中的完整 http(s) URL 一律 host 化：scheme://host[:port]/…
     /// 路径与参数不入日志/展示（路径本身可含裸 token，参数可含私有 k=）。
+    /// 对已 host 化的 `scheme://host[:port]/…` 再次调用严格幂等（不因非 ASCII `…` 退化为 `https://…`）。
     static func hostifyURLs(in text: String) -> String {
         guard let regex = urlInTextRegex else { return text }
         let ns = text as NSString
@@ -290,7 +291,13 @@ enum SensitiveDataRedactor {
                 suffix = String(last) + suffix
                 core.removeLast()
             }
-            if let components = URLComponents(string: core),
+            // 已 host 化的 URL 以 `/…` 或 `…` 结尾；`…` 非 ASCII 会令 URLComponents 返回 nil，
+            // 先剥尾随 `…` 再解析，保证二次脱敏（如日志导出）不丢 host。
+            var parseTarget = core
+            while parseTarget.hasSuffix("…") {
+                parseTarget.removeLast()
+            }
+            if let components = URLComponents(string: parseTarget),
                let host = components.host, !host.isEmpty {
                 let scheme = components.scheme ?? "https"
                 let port = components.port.map { ":\($0)" } ?? ""

@@ -517,13 +517,17 @@ final class HistoricalBugPropertyTests: XCTestCase {
             XCTAssertFalse(scrubbedNested.contains(secret), "iter=\(iter) nested query URL leaked secret")
             XCTAssertFalse(scrubbedNested.contains(jwt), "iter=\(iter) query param leaked bare JWT")
 
-            // (d) 脱敏幂等性：scrub(scrub(x)) == scrub(x)
+            // (d) 脱敏幂等性：scrub(scrub(x)) == scrub(x)，且干净内嵌 URL 路径不被破坏、二次 hostify 不丢 host
             XCTAssertEqual(SensitiveDataRedactor.scrubURLString(scrubbedNested), scrubbedNested,
                            "iter=\(iter) scrubURLString must be idempotent")
+            let cleanNested = "https://outer.example.invalid/go?next=https://clean.example.invalid/watch/123"
+            XCTAssertEqual(SensitiveDataRedactor.scrubURLString(cleanNested), cleanNested,
+                           "iter=\(iter) clean nested URL must not be corrupted")
             let logLine = "GET \(upperURL) Authorization: Bearer \(secret)"
             let red1 = SensitiveDataRedactor.redactLogText(logLine)
             let red2 = SensitiveDataRedactor.redactLogText(red1)
             XCTAssertFalse(red1.contains(secret), "iter=\(iter) log leaked secret")
+            XCTAssertTrue(red2.contains("sub.example.invalid"), "iter=\(iter) second-pass redactLogText must keep host")
             XCTAssertEqual(red1, red2, "iter=\(iter) redactLogText must be idempotent")
         }
     }
@@ -532,14 +536,17 @@ final class HistoricalBugPropertyTests: XCTestCase {
 
     func testProperty_HGPluginVersionStrictWeakOrdering() {
         let corpus = [
-            "", "0", "0.0", "1", "1.0", "1.0.0", "v1.0", "V1.0.0",
+            "", "alpha", "0", "0.0", "1", "1.0", "1.0.0", "v1.0", "V1.0.0",
             "1.0.0+build.1", "1.0.0+zzz", "1.0.0-alpha", "1.0.0-alpha.2",
             "1.0.0-alpha.10", "1.0.0-beta", "1.0.0-", "1.0.0-a..b", "1.0.0!",
-            "1.0a", "1.0b", "1.0!", "1.2a", "1.2b", "01", "2", "10",
+            "1.0a", "1.0b", "1.0!", "1.2a", "1.2b", "2.0a", "01", "2", "10",
             "2026.01.02", "2025.12.31", "1.10.0", "1.9.9",
         ]
 
-        // 显式回归 INV-01 环路三元组：('1', '1.0.0-', '1.0.0-alpha')
+        // 显式回归：INV-01 环路三元组 + 跨核心自然后缀（2.0a > 1.0.0）
+        XCTAssertEqual(HGPluginVersion.compare("2.0a", "1.0.0"), .orderedDescending)
+        XCTAssertEqual(HGPluginVersion.compare("1.0.0-alpha", "1.0.0"), .orderedAscending)
+        XCTAssertEqual(HGPluginVersion.compare("1.0.0", "1.0.0a"), .orderedAscending)
         let ab = HGPluginVersion.compare("1", "1.0.0-")
         let bc = HGPluginVersion.compare("1.0.0-", "1.0.0-alpha")
         let ac = HGPluginVersion.compare("1", "1.0.0-alpha")

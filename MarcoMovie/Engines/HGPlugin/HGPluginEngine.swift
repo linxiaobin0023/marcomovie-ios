@@ -246,14 +246,34 @@ enum HGPluginVersion {
         return .orderedSame
     }
 
+    private struct BigDigit: Comparable {
+        let stripped: String // 已剥前导零，空串代表 0
+
+        init(_ raw: Substring) {
+            self.stripped = String(raw.drop(while: { $0 == "0" }))
+        }
+
+        init(_ raw: String) {
+            self.stripped = String(raw.drop(while: { $0 == "0" }))
+        }
+
+        var isZero: Bool { stripped.isEmpty }
+
+        static func < (lhs: BigDigit, rhs: BigDigit) -> Bool {
+            if lhs.stripped.count != rhs.stripped.count {
+                return lhs.stripped.count < rhs.stripped.count
+            }
+            return lhs.stripped < rhs.stripped
+        }
+    }
+
     private enum Token: Comparable {
-        case number(String) // 已剥前导零的纯数字串（空串代表 0）
-        case text(String)   // 小写非数字串
+        case number(BigDigit)
+        case text(String) // 小写非数字串
 
         static func < (lhs: Token, rhs: Token) -> Bool {
             switch (lhs, rhs) {
             case let (.number(a), .number(b)):
-                if a.count != b.count { return a.count < b.count }
                 return a < b
             case (.number, .text):
                 return true
@@ -265,10 +285,16 @@ enum HGPluginVersion {
         }
     }
 
+    /// 统一规范全序键：
+    /// 1) `.empty` < `.textOnly`（无前导数字核心）< `.numeric(core, stage, tail)`
+    /// 2) `core` 剥除尾随 0（`1.0 == 1.0.0`），使用 `BigDigit` 永不溢出 `Int.max`；
+    /// 3) `stage`: 0 = SemVer 预发布（`-alpha.2`），1 = 正式版（空或 `+build`），
+    ///    2 = 非 SemVer 后缀（如 `2.0a`、`1.2b`、`1.0.0-`）；
+    ///    同核心下 `1.0.0-alpha < 1.0.0 < 1.0.0a`，跨核心下 `2.0a > 1.0.0`。
     private enum VersionKey: Comparable {
         case empty
-        case natural([Token])
-        case semantic(core: [Int], isRelease: Bool, prerelease: [Token])
+        case textOnly([Token])
+        case numeric(core: [BigDigit], stage: Int, tail: [Token])
 
         static func < (lhs: VersionKey, rhs: VersionKey) -> Bool {
             switch (lhs, rhs) {
@@ -278,16 +304,16 @@ enum HGPluginVersion {
                 return true
             case (_, .empty):
                 return false
-            case let (.natural(a), .natural(b)):
+            case let (.textOnly(a), .textOnly(b)):
                 return compareTokenArrays(a, b)
-            case (.natural, .semantic):
+            case (.textOnly, .numeric):
                 return true
-            case (.semantic, .natural):
+            case (.numeric, .textOnly):
                 return false
-            case let (.semantic(ac, ar, ap), .semantic(bc, br, bp)):
+            case let (.numeric(ac, asg, at), .numeric(bc, bsg, bt)):
                 if ac != bc { return ac.lexicographicallyPrecedes(bc) }
-                if ar != br { return !ar && br } // 预发布 < 正式版
-                return compareTokenArrays(ap, bp)
+                if asg != bsg { return asg < bsg }
+                return compareTokenArrays(at, bt)
             }
         }
 
@@ -302,21 +328,56 @@ enum HGPluginVersion {
     private static func canonicalKey(_ raw: String) -> VersionKey {
         let text = normalize(raw)
         guard !text.isEmpty else { return .empty }
-        if var sem = parseSemantic(text) {
-            while sem.core.count > 1, sem.core.last == 0 {
-                sem.core.removeLast()
+
+        // 扫描前导点分数字核心：digits ('.' digits)*
+        var core: [BigDigit] = []
+        var idx = text.startIndex
+        let end = text.endIndex
+        while idx < end {
+            let numStart = idx
+            while idx < end, text[idx].isASCII, text[idx].isNumber {
+                idx = text.index(after: idx)
             }
-            let preTokens: [Token] = sem.prerelease.map { part in
-                if !part.isEmpty, part.allSatisfy(\.isASCII), part.allSatisfy(\.isNumber) {
-                    return .number(stripLeadingZeros(part))
+            guard idx > numStart else { break }
+            core.append(BigDigit(text[numStart..<idx]))
+            // 仅当 `.` 后面紧跟 ASCII 数字时继续归入数字核心，否则把 `.` 留给后缀
+            if idx < end, text[idx] == "." {
+                let afterDot = text.index(after: idx)
+                if afterDot < end, text[afterDot].isASCII, text[afterDot].isNumber {
+                    idx = afterDot
+                    continue
                 }
-                return .text(part.lowercased())
             }
-            return .semantic(core: sem.core,
-                             isRelease: preTokens.isEmpty,
-                             prerelease: preTokens)
+            break
         }
-        return .natural(naturalTokens(text))
+        guard !core.isEmpty else {
+            return .textOnly(naturalTokens(text))
+        }
+        while core.count > 1, core.last?.isZero == true {
+            core.removeLast()
+        }
+
+        let remainder = text[idx..<end]
+        if remainder.isEmpty || remainder.first == "+" {
+            // 正式版（+build 元数据不参与先后）
+            return .numeric(core: core, stage: 1, tail: [])
+        }
+        if remainder.first == "-" {
+            let afterDash = remainder.dropFirst()
+            let withoutBuild = afterDash.split(separator: "+", maxSplits: 1,
+                                               omittingEmptySubsequences: false).first ?? afterDash
+            let parts = withoutBuild.split(separator: ".", omittingEmptySubsequences: false)
+            if !parts.isEmpty, !parts.contains(where: \.isEmpty) {
+                let preTokens: [Token] = parts.map { part in
+                    if part.allSatisfy({ $0.isASCII && $0.isNumber }) {
+                        return .number(BigDigit(part))
+                    }
+                    return .text(part.lowercased())
+                }
+                return .numeric(core: core, stage: 0, tail: preTokens)
+            }
+        }
+        return .numeric(core: core, stage: 2, tail: naturalTokens(String(remainder)))
     }
 
     private static func normalize(_ raw: String) -> String {
@@ -328,27 +389,6 @@ enum HGPluginVersion {
         return text
     }
 
-    private static func parseSemantic(_ text: String)
-        -> (core: [Int], prerelease: [String])? {
-        let withoutBuild = text.split(separator: "+", maxSplits: 1,
-                                      omittingEmptySubsequences: false)
-            .first.map(String.init) ?? text
-        let pieces = withoutBuild.split(separator: "-", maxSplits: 1,
-                                        omittingEmptySubsequences: false)
-        guard let coreText = pieces.first, !coreText.isEmpty else { return nil }
-        let segments = coreText.split(separator: ".", omittingEmptySubsequences: false)
-        guard !segments.isEmpty,
-              segments.allSatisfy({ !$0.isEmpty && $0.allSatisfy(\.isASCII) && $0.allSatisfy(\.isNumber) })
-        else { return nil }
-        let core = segments.compactMap { Int($0) }
-        guard core.count == segments.count else { return nil }
-        let prerelease = pieces.count > 1
-            ? pieces[1].split(separator: ".", omittingEmptySubsequences: false).map(String.init)
-            : []
-        if pieces.count > 1, prerelease.contains(where: \.isEmpty) { return nil }
-        return (core, prerelease)
-    }
-
     private static func naturalTokens(_ text: String) -> [Token] {
         var result: [Token] = []
         var current = ""
@@ -356,20 +396,16 @@ enum HGPluginVersion {
         for character in text {
             let isNumber = character.isASCII && character.isNumber
             if let existing = currentIsNumber, existing != isNumber {
-                result.append(existing ? .number(stripLeadingZeros(current)) : .text(current.lowercased()))
+                result.append(existing ? .number(BigDigit(current)) : .text(current.lowercased()))
                 current = ""
             }
             current.append(character)
             currentIsNumber = isNumber
         }
         if let currentIsNumber, !current.isEmpty {
-            result.append(currentIsNumber ? .number(stripLeadingZeros(current)) : .text(current.lowercased()))
+            result.append(currentIsNumber ? .number(BigDigit(current)) : .text(current.lowercased()))
         }
         return result
-    }
-
-    private static func stripLeadingZeros(_ digits: String) -> String {
-        String(digits.drop(while: { $0 == "0" }))
     }
 }
 
