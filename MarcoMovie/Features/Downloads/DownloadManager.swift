@@ -91,6 +91,9 @@ final class DownloadManager: NSObject, ObservableObject {
     /// 下载目录内安全文件 URL：支持相对子目录（如 HLS 分片目录、旧 BT 文件），
     /// 逐段拒绝 `.` / `..` / 空段与绝对路径前缀，并校验标准化路径严格落在下载目录内。
     static func safeDownloadFileURL(fileName: String) -> URL? {
+        guard !fileName.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) else {
+            return nil
+        }
         let normalized = fileName
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "\\", with: "/")

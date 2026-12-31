@@ -245,32 +245,32 @@ enum SourceIndexParser {
         guard isAllowedDistributionURL(url) else {
             throw SourceIndexError.invalidIndexURL("仅允许公网 https 地址")
         }
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = timeout
-        configuration.timeoutIntervalForResource = max(timeout * 2, 60)
-        configuration.httpCookieAcceptPolicy = .never
-        configuration.httpShouldSetCookies = false
-
         var request = URLRequest(url: url)
         request.timeoutInterval = timeout
         request.setValue(HTTPClient.userAgent, forHTTPHeaderField: "User-Agent")
         for (key, value) in headers {
             request.setValue(value, forHTTPHeaderField: key)
         }
-
-        let delegate = BoundedHTTPSDownloadDelegate(maxBytes: maxBytes)
-        let session = URLSession(configuration: configuration,
-                                 delegate: delegate, delegateQueue: nil)
-        let task = session.dataTask(with: request)
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                if delegate.attach(continuation: continuation,
-                                   task: task, session: session) {
-                    task.resume()
+        do {
+            return try await BoundedHTTPDownloader.download(
+                request: request,
+                maxBytes: maxBytes,
+                requestTimeout: timeout,
+                resourceTimeout: max(timeout * 2, 60)
+            ) { response, newRequest in
+                guard let targetURL = newRequest.url,
+                      SourceIndexParser.isAllowedDistributionURL(targetURL) else {
+                    return nil
                 }
+                if let prevURL = response.url {
+                    return CloudRedirectPolicy.sanitizedRedirectRequest(newRequest, from: prevURL)
+                }
+                return newRequest
             }
-        } onCancel: {
-            delegate.cancel()
+        } catch BoundedHTTPDownloadError.redirectRejected {
+            throw SourceIndexError.network("重定向地址不安全（仅允许公网 https）")
+        } catch BoundedHTTPDownloadError.sizeLimitExceeded {
+            throw SourceIndexError.network("响应体积超过安全上限，已中止下载")
         }
     }
 
@@ -303,127 +303,5 @@ enum SourceIndexParser {
             throw SourceIndexError.network("索引文件过大，已拒绝加载")
         }
         return (try parse(data: data, indexURL: indexURL), indexURL)
-    }
-}
-
-private final class BoundedHTTPSDownloadDelegate: NSObject, URLSessionDataDelegate {
-    private let maxBytes: Int
-    private let lock = NSLock()
-    private var continuation: CheckedContinuation<(data: Data, statusCode: Int), Error>?
-    private var task: URLSessionDataTask?
-    private weak var session: URLSession?
-    private var cancelled = false
-    private var buffer = Data()
-    private var statusCode = 0
-    private var rejectedRedirect = false
-    private var exceededLimit = false
-
-    init(maxBytes: Int) {
-        self.maxBytes = max(maxBytes, 1)
-    }
-
-    func attach(continuation: CheckedContinuation<(data: Data, statusCode: Int), Error>,
-                task: URLSessionDataTask,
-                session: URLSession) -> Bool {
-        lock.lock()
-        self.task = task
-        self.session = session
-        if cancelled {
-            lock.unlock()
-            session.invalidateAndCancel()
-            continuation.resume(throwing: CancellationError())
-            return false
-        }
-        self.continuation = continuation
-        lock.unlock()
-        return true
-    }
-
-    func cancel() {
-        lock.lock()
-        cancelled = true
-        let activeTask = task
-        lock.unlock()
-        activeTask?.cancel()
-    }
-
-    func urlSession(_ session: URLSession, task: URLSessionTask,
-                    willPerformHTTPRedirection response: HTTPURLResponse,
-                    newRequest request: URLRequest,
-                    completionHandler: @escaping (URLRequest?) -> Void) {
-        guard let targetURL = request.url,
-              SourceIndexParser.isAllowedDistributionURL(targetURL) else {
-            lock.lock()
-            rejectedRedirect = true
-            lock.unlock()
-            completionHandler(nil)
-            task.cancel()
-            return
-        }
-        var forwarded = request
-        let oldHost = (response.url?.host ?? "").lowercased()
-        let newHost = (targetURL.host ?? "").lowercased()
-        if !oldHost.isEmpty && oldHost != newHost {
-            forwarded.setValue(nil, forHTTPHeaderField: "Cookie")
-            forwarded.setValue(nil, forHTTPHeaderField: "Authorization")
-        }
-        completionHandler(forwarded)
-    }
-
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
-                    didReceive response: URLResponse,
-                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
-        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-        if response.expectedContentLength > Int64(maxBytes) {
-            lock.lock()
-            statusCode = code
-            exceededLimit = true
-            lock.unlock()
-            completionHandler(.cancel)
-            return
-        }
-        lock.lock()
-        statusCode = code
-        lock.unlock()
-        completionHandler(.allow)
-    }
-
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
-                    didReceive data: Data) {
-        var shouldCancel = false
-        lock.lock()
-        if buffer.count + data.count > maxBytes {
-            exceededLimit = true
-            shouldCancel = true
-        } else {
-            buffer.append(data)
-        }
-        lock.unlock()
-        if shouldCancel {
-            dataTask.cancel()
-        }
-    }
-
-    func urlSession(_ session: URLSession, task: URLSessionTask,
-                    didCompleteWithError error: Error?) {
-        session.finishTasksAndInvalidate()
-        lock.lock()
-        let cont = continuation
-        continuation = nil
-        let isRejected = rejectedRedirect
-        let isExceeded = exceededLimit
-        let data = buffer
-        let code = statusCode
-        lock.unlock()
-        guard let cont else { return }
-        if isRejected {
-            cont.resume(throwing: SourceIndexError.network("重定向地址不安全（仅允许公网 https）"))
-        } else if isExceeded {
-            cont.resume(throwing: SourceIndexError.network("响应体积超过安全上限，已中止下载"))
-        } else if let error {
-            cont.resume(throwing: error)
-        } else {
-            cont.resume(returning: (data: data, statusCode: code))
-        }
     }
 }

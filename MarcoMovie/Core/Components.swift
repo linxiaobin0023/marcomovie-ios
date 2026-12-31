@@ -1078,19 +1078,6 @@ enum PosterColorExtractor {
         return c
     }()
 
-    static func cachedColor(for cacheKey: String) -> Color? {
-        cache.object(forKey: cacheKey as NSString).map(Color.init)
-    }
-
-    static func dominantColor(for image: UIImage, cacheKey: String) -> Color? {
-        if let cached = cache.object(forKey: cacheKey as NSString) {
-            return Color(cached)
-        }
-        guard let color = extract(image) else { return nil }
-        cache.setObject(color, forKey: cacheKey as NSString)
-        return Color(color)
-    }
-
     /// 后台线程提取主色，避免在主线程阻塞渲染。
     static func dominantColorAsync(for image: UIImage, cacheKey: String) async -> Color? {
         if let cached = cache.object(forKey: cacheKey as NSString) {

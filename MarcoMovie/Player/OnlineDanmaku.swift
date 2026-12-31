@@ -137,12 +137,17 @@ enum DanDanPlayService {
         return hits.first
     }
 
+    private static let episodeRegexes: [NSRegularExpression] = [
+        #"第\s*(\d+)\s*[集话期]"#,
+        #"(?i)ep(?:isode)?\.?\s*(\d+)"#,
+        #"^(\d+)$"#,
+    ].compactMap { try? NSRegularExpression(pattern: $0) }
+
     /// 从集名提取集数：「第7集」「EP07」「07」「第 12 话」等。
     static func episodeNumber(from title: String) -> Int? {
-        let patterns = [#"第\s*(\d+)\s*[集话期]"#, #"(?i)ep(?:isode)?\.?\s*(\d+)"#, #"^(\d+)$"#]
-        for pattern in patterns {
-            if let regex = try? NSRegularExpression(pattern: pattern),
-               let match = regex.firstMatch(in: title, range: NSRange(title.startIndex..., in: title)),
+        let rangeAll = NSRange(title.startIndex..., in: title)
+        for regex in episodeRegexes {
+            if let match = regex.firstMatch(in: title, range: rangeAll),
                let range = Range(match.range(at: 1), in: title),
                let number = Int(title[range]) {
                 return number

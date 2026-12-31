@@ -625,25 +625,59 @@ enum SubscriptionImporter {
                       subscriptionId: UUID,
                       newSites: [SourceConfig]) -> [SourceConfig] {
         let others = existing.filter { $0.subscriptionId != subscriptionId }
-        var unmatchedOld = existing.filter { $0.subscriptionId == subscriptionId }
-        var merged = others
+        let oldSub = existing.filter { $0.subscriptionId == subscriptionId }
+        var dedupNew: [SourceConfig] = []
+        dedupNew.reserveCapacity(newSites.count)
         var seenIdentities = Set<String>()
-        var seenIds = Set(others.map(\.id))
-        // 同 key 新行数：key 单独匹配只在新旧都唯一时才敢认，
-        // 多变体时认错行比换新 id 更糟（当前源/收藏串台）。
-        var newCountByKey: [String: Int] = [:]
         for site in newSites {
-            if let key = site.siteKey { newCountByKey[key, default: 0] += 1 }
+            if seenIdentities.insert(siteIdentity(site)).inserted {
+                dedupNew.append(site)
+            }
         }
-        for site in newSites {
-            let identity = siteIdentity(site)
-            if seenIdentities.contains(identity) { continue }
-            seenIdentities.insert(identity)
+
+        // 四轮分级匹配（O(N) 字典索引）：精确复合身份 > 唯一 (key,api,ext) >
+        // 唯一 (key,name) > 唯一 key。分轮保证排在前面的模糊项绝不抢走
+        // 后面精确匹配项的原 UUID（收藏/历史/当前源不串台）。
+        var matchedOld = Array<Int?>(repeating: nil, count: dedupNew.count)
+        var usedOld = Set<Int>()
+
+        // Pass 1: 精确复合身份
+        var oldByIdentity: [String: [Int]] = [:]
+        for (i, old) in oldSub.enumerated() {
+            oldByIdentity[siteIdentity(old), default: []].append(i)
+        }
+        for (j, site) in dedupNew.enumerated() {
+            let ident = siteIdentity(site)
+            if let bucket = oldByIdentity[ident],
+               let oi = bucket.first(where: { !usedOld.contains($0) }) {
+                matchedOld[j] = oi
+                usedOld.insert(oi)
+            }
+        }
+
+        // Pass 2: 唯一 key + api + ext
+        matchUniqueRemaining(oldSub: oldSub, dedupNew: dedupNew,
+                             matchedOld: &matchedOld, usedOld: &usedOld) { site -> KeyAPIExt? in
+            guard let key = site.siteKey else { return nil }
+            return KeyAPIExt(key: key, api: site.api, ext: site.ext ?? "")
+        }
+        // Pass 3: 唯一 key + name
+        matchUniqueRemaining(oldSub: oldSub, dedupNew: dedupNew,
+                             matchedOld: &matchedOld, usedOld: &usedOld) { site -> KeyName? in
+            guard let key = site.siteKey else { return nil }
+            return KeyName(key: key, name: site.name)
+        }
+        // Pass 4: 唯一 key（新旧剩余均唯一）
+        matchUniqueRemaining(oldSub: oldSub, dedupNew: dedupNew,
+                             matchedOld: &matchedOld, usedOld: &usedOld) { $0.siteKey }
+
+        var merged = others
+        merged.reserveCapacity(others.count + dedupNew.count)
+        var seenIds = Set(others.map(\.id))
+        for (j, site) in dedupNew.enumerated() {
             var next = site
-            if let oldIndex = matchOldIndex(for: site,
-                                            in: unmatchedOld,
-                                            newCountByKey: newCountByKey) {
-                let old = unmatchedOld.remove(at: oldIndex)
+            if let oi = matchedOld[j] {
+                let old = oldSub[oi]
                 next.id = old.id
                 next.enabled = old.enabled
             }
@@ -657,23 +691,29 @@ enum SubscriptionImporter {
         return merged
     }
 
-    /// 旧行匹配分级：复合身份 > key+api > key+name > key 唯一。
-    /// 中间两级要求候选恰好一行，歧义时不认（新行换新 id）。
-    private static func matchOldIndex(for site: SourceConfig,
-                                      in old: [SourceConfig],
-                                      newCountByKey: [String: Int]) -> Int? {
-        guard let key = site.siteKey else { return nil }
-        if let index = old.firstIndex(where: { siteIdentity($0) == siteIdentity(site) }) {
-            return index
+    private struct KeyAPIExt: Hashable { let key: String; let api: String; let ext: String }
+    private struct KeyName: Hashable { let key: String; let name: String }
+
+    private static func matchUniqueRemaining<K: Hashable>(
+        oldSub: [SourceConfig],
+        dedupNew: [SourceConfig],
+        matchedOld: inout [Int?],
+        usedOld: inout Set<Int>,
+        keyOf: (SourceConfig) -> K?
+    ) {
+        var oldBuckets: [K: [Int]] = [:]
+        var newBuckets: [K: [Int]] = [:]
+        for (i, old) in oldSub.enumerated() where !usedOld.contains(i) {
+            if let k = keyOf(old) { oldBuckets[k, default: []].append(i) }
         }
-        let sameKey = old.indices.filter { old[$0].siteKey == key }
-        let sameApi = sameKey.filter {
-            old[$0].api == site.api && old[$0].ext == site.ext
+        for (j, site) in dedupNew.enumerated() where matchedOld[j] == nil {
+            if let k = keyOf(site) { newBuckets[k, default: []].append(j) }
         }
-        if sameApi.count == 1 { return sameApi[0] }
-        let sameName = sameKey.filter { old[$0].name == site.name }
-        if sameName.count == 1 { return sameName[0] }
-        if sameKey.count == 1, newCountByKey[key] == 1 { return sameKey[0] }
-        return nil
+        for (k, newIndices) in newBuckets where newIndices.count == 1 {
+            if let oldIndices = oldBuckets[k], oldIndices.count == 1 {
+                matchedOld[newIndices[0]] = oldIndices[0]
+                usedOld.insert(oldIndices[0])
+            }
+        }
     }
 }

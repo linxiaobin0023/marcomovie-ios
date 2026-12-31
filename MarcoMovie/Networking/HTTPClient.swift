@@ -174,3 +174,158 @@ final class HTTPClient {
             .joined(separator: "&")
     }
 }
+
+/// 共享有界临时会话流式下载器（供源分发索引/源包与外挂字幕共用）：
+/// - 独立 ephemeral 会话，不读不写共享 Cookie 罐；
+/// - 流式累计字节数，超 maxBytes 立即取消任务防大文件先 OOM；
+/// - 每跳 30x 重定向由调用方 redirectHandler 决定放行/脱敏或拒绝。
+enum BoundedHTTPDownloadError: Error {
+    case redirectRejected
+    case sizeLimitExceeded
+}
+
+enum BoundedHTTPDownloader {
+    static func download(
+        request: URLRequest,
+        maxBytes: Int,
+        requestTimeout: TimeInterval,
+        resourceTimeout: TimeInterval,
+        redirectHandler: @escaping (_ response: HTTPURLResponse, _ newRequest: URLRequest) -> URLRequest?
+    ) async throws -> (data: Data, statusCode: Int) {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = requestTimeout
+        configuration.timeoutIntervalForResource = resourceTimeout
+        configuration.httpCookieAcceptPolicy = .never
+        configuration.httpShouldSetCookies = false
+
+        let delegate = Delegate(maxBytes: maxBytes, redirectHandler: redirectHandler)
+        let session = URLSession(configuration: configuration,
+                                 delegate: delegate, delegateQueue: nil)
+        let task = session.dataTask(with: request)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                if delegate.attach(continuation: continuation,
+                                   task: task, session: session) {
+                    task.resume()
+                }
+            }
+        } onCancel: {
+            delegate.cancel()
+        }
+    }
+
+    private final class Delegate: NSObject, URLSessionDataDelegate {
+        private let maxBytes: Int
+        private let redirectHandler: (HTTPURLResponse, URLRequest) -> URLRequest?
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<(data: Data, statusCode: Int), Error>?
+        private var task: URLSessionDataTask?
+        private var cancelled = false
+        private var buffer = Data()
+        private var statusCode = 0
+        private var rejectedRedirect = false
+        private var exceededLimit = false
+
+        init(maxBytes: Int,
+             redirectHandler: @escaping (HTTPURLResponse, URLRequest) -> URLRequest?) {
+            self.maxBytes = max(maxBytes, 1)
+            self.redirectHandler = redirectHandler
+        }
+
+        func attach(continuation: CheckedContinuation<(data: Data, statusCode: Int), Error>,
+                    task: URLSessionDataTask,
+                    session: URLSession) -> Bool {
+            lock.lock()
+            self.task = task
+            if cancelled {
+                lock.unlock()
+                session.invalidateAndCancel()
+                continuation.resume(throwing: CancellationError())
+                return false
+            }
+            self.continuation = continuation
+            lock.unlock()
+            return true
+        }
+
+        func cancel() {
+            lock.lock()
+            cancelled = true
+            let activeTask = task
+            lock.unlock()
+            activeTask?.cancel()
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask,
+                        willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest,
+                        completionHandler: @escaping (URLRequest?) -> Void) {
+            guard let forwarded = redirectHandler(response, request) else {
+                lock.lock()
+                rejectedRedirect = true
+                lock.unlock()
+                completionHandler(nil)
+                task.cancel()
+                return
+            }
+            completionHandler(forwarded)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                        didReceive response: URLResponse,
+                        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+            if response.expectedContentLength > Int64(maxBytes) {
+                lock.lock()
+                statusCode = code
+                exceededLimit = true
+                lock.unlock()
+                completionHandler(.cancel)
+                return
+            }
+            lock.lock()
+            statusCode = code
+            lock.unlock()
+            completionHandler(.allow)
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                        didReceive data: Data) {
+            var shouldCancel = false
+            lock.lock()
+            if buffer.count + data.count > maxBytes {
+                exceededLimit = true
+                shouldCancel = true
+            } else {
+                buffer.append(data)
+            }
+            lock.unlock()
+            if shouldCancel {
+                dataTask.cancel()
+            }
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask,
+                        didCompleteWithError error: Error?) {
+            session.finishTasksAndInvalidate()
+            lock.lock()
+            let cont = continuation
+            continuation = nil
+            let isRejected = rejectedRedirect
+            let isExceeded = exceededLimit
+            let data = buffer
+            let code = statusCode
+            lock.unlock()
+            guard let cont else { return }
+            if isRejected {
+                cont.resume(throwing: BoundedHTTPDownloadError.redirectRejected)
+            } else if isExceeded {
+                cont.resume(throwing: BoundedHTTPDownloadError.sizeLimitExceeded)
+            } else if let error {
+                cont.resume(throwing: error)
+            } else {
+                cont.resume(returning: (data: data, statusCode: code))
+            }
+        }
+    }
+}

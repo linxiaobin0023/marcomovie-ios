@@ -112,34 +112,36 @@ enum CloudSubtitleMatcher {
         })
     }
 
+    private static let seasonEpisodeRegex = try? NSRegularExpression(
+        pattern: #"s(\d{1,2})[\s._-]*e(\d{1,3})"#)
+    private static let bareEpisodeRegex = try? NSRegularExpression(
+        pattern: #"(?:^|[\s._\-\[])e(?:p)?(\d{1,3})(?:[\s._\-\]]|$)"#)
+    private static let cnEpisodeRegex = try? NSRegularExpression(
+        pattern: #"第\s*(\d{1,3})\s*[集话話]"#)
+
     /// 集号 token：S01E02 → "s1e2"；E02/EP02/第2集 → "e2"。
     /// 季集形态与纯集形态不互认（S01E02 ≠ E02，避免跨季串集；
     /// 双方同为纯集号时才比）。
     static func episodeToken(in stem: String) -> String? {
         let lower = stem.lowercased()
-        if let match = firstMatch(#"s(\d{1,2})[\s._-]*e(\d{1,3})"#,
-                                  in: lower), match.count == 3,
+        if let match = firstMatch(seasonEpisodeRegex, in: lower), match.count == 3,
            let season = Int(match[1]), let episode = Int(match[2]) {
             return "s\(season)e\(episode)"
         }
-        if let match = firstMatch(#"(?:^|[\s._\-\[])e(?:p)?(\d{1,3})(?:[\s._\-\]]|$)"#,
-                                  in: lower), match.count == 2,
+        if let match = firstMatch(bareEpisodeRegex, in: lower), match.count == 2,
            let episode = Int(match[1]) {
             return "e\(episode)"
         }
-        if let match = firstMatch(#"第\s*(\d{1,3})\s*[集话話]"#,
-                                  in: lower), match.count == 2,
+        if let match = firstMatch(cnEpisodeRegex, in: lower), match.count == 2,
            let episode = Int(match[1]) {
             return "e\(episode)"
         }
         return nil
     }
 
-    private static func firstMatch(_ pattern: String,
+    private static func firstMatch(_ regex: NSRegularExpression?,
                                    in text: String) -> [String]? {
-        guard let regex = try? NSRegularExpression(pattern: pattern) else {
-            return nil
-        }
+        guard let regex else { return nil }
         let range = NSRange(text.startIndex..., in: text)
         guard let match = regex.firstMatch(in: text, range: range) else {
             return nil
@@ -215,25 +217,27 @@ enum CloudSubtitleMatcher {
 enum ExternalSubtitleLoader {
     static let maxBytes = 16 * 1024 * 1024
 
-    /// 请求头策略（纯逻辑）：与播放直链同 host 或回环代理时
+    /// 请求头策略（纯逻辑）：与播放直链同源（scheme+host+有效端口一致）或回环代理时
     /// 全量透传（网盘字幕直链同样需要 __puus/Cookie）；
-    /// 跨 host 剥离 Cookie/Authorization 防凭据外泄，
+    /// 跨源（含 https→http 降级）剥离 Cookie/Authorization 防凭据外泄，
     /// UA/Referer 保留保下载语义。
     static func headers(forSubtitleURL subtitleURL: URL,
                         playURL: URL?,
                         playHeaders: [String: String]) -> [String: String] {
         let subHost = (subtitleURL.host ?? "").lowercased()
-        let playHost = (playURL?.host ?? "").lowercased()
         let loopback = ["127.0.0.1", "localhost", "::1"].contains(subHost)
-        if loopback || (!subHost.isEmpty && subHost == playHost) {
+        if loopback {
+            return playHeaders
+        }
+        if let playURL, !CloudRedirectPolicy.isCrossOrigin(from: playURL, to: subtitleURL) {
             return playHeaders
         }
         return playHeaders.filter {
-            !["cookie", "authorization"].contains($0.key.lowercased())
+            !CloudRedirectPolicy.sensitiveHeaders.contains($0.key.lowercased())
         }
     }
 
-    /// 跨 host 重定向请求头剥离（纯逻辑，供 delegate 与单测共用）。
+    /// 跨源重定向请求头剥离（含 https→http 降级，纯逻辑，供 delegate 与单测共用）。
     static func sanitizedRedirectRequest(_ request: URLRequest,
                                          from previousURL: URL?) -> URLRequest? {
         guard let targetURL = request.url,
@@ -241,14 +245,8 @@ enum ExternalSubtitleLoader {
               scheme == "http" || scheme == "https" else {
             return nil
         }
-        var forwarded = request
-        let oldHost = (previousURL?.host ?? "").lowercased()
-        let newHost = (targetURL.host ?? "").lowercased()
-        if !oldHost.isEmpty && oldHost != newHost {
-            forwarded.setValue(nil, forHTTPHeaderField: "Cookie")
-            forwarded.setValue(nil, forHTTPHeaderField: "Authorization")
-        }
-        return forwarded
+        guard let previousURL else { return request }
+        return CloudRedirectPolicy.sanitizedRedirectRequest(request, from: previousURL)
     }
 
     /// 拉取并解析；zip 打包自动解包取字幕条目。
@@ -261,32 +259,20 @@ enum ExternalSubtitleLoader {
               scheme == "http" || scheme == "https" else {
             return []
         }
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = 20
-        configuration.timeoutIntervalForResource = 30
-        configuration.httpCookieAcceptPolicy = .never
-        configuration.httpShouldSetCookies = false
-
         var request = URLRequest(url: url)
         request.timeoutInterval = 20
         for (key, value) in headers {
             request.setValue(value, forHTTPHeaderField: key)
         }
-
-        let delegate = BoundedSubtitleDownloadDelegate(maxBytes: maxBytes)
-        let session = URLSession(configuration: configuration,
-                                 delegate: delegate, delegateQueue: nil)
-        let task = session.dataTask(with: request)
-        guard let (data, statusCode) = try? await withTaskCancellationHandler(operation: {
-            try await withCheckedThrowingContinuation { continuation in
-                if delegate.attach(continuation: continuation,
-                                   task: task, session: session) {
-                    task.resume()
-                }
+        guard let (data, statusCode) = try? await BoundedHTTPDownloader.download(
+            request: request,
+            maxBytes: maxBytes,
+            requestTimeout: 20,
+            resourceTimeout: 30,
+            redirectHandler: { response, newRequest in
+                Self.sanitizedRedirectRequest(newRequest, from: response.url)
             }
-        }, onCancel: {
-            delegate.cancel()
-        }),
+        ),
               (200...299).contains(statusCode),
               !data.isEmpty, data.count <= maxBytes else {
             return []
@@ -305,112 +291,6 @@ enum ExternalSubtitleLoader {
                                         fileName: extracted.fileName)
         }
         return SubtitleParser.parse(data: data, fileName: fileName)
-    }
-}
-
-private final class BoundedSubtitleDownloadDelegate: NSObject, URLSessionDataDelegate {
-    private let maxBytes: Int
-    private let lock = NSLock()
-    private var continuation: CheckedContinuation<(Data, Int), Error>?
-    private var task: URLSessionDataTask?
-    private var cancelled = false
-    private var buffer = Data()
-    private var statusCode = 0
-    private var exceededLimit = false
-
-    init(maxBytes: Int) {
-        self.maxBytes = max(maxBytes, 1)
-    }
-
-    func attach(continuation: CheckedContinuation<(Data, Int), Error>,
-                task: URLSessionDataTask,
-                session: URLSession) -> Bool {
-        lock.lock()
-        self.task = task
-        if cancelled {
-            lock.unlock()
-            session.invalidateAndCancel()
-            continuation.resume(throwing: CancellationError())
-            return false
-        }
-        self.continuation = continuation
-        lock.unlock()
-        return true
-    }
-
-    func cancel() {
-        lock.lock()
-        cancelled = true
-        let activeTask = task
-        lock.unlock()
-        activeTask?.cancel()
-    }
-
-    func urlSession(_ session: URLSession, task: URLSessionTask,
-                    willPerformHTTPRedirection response: HTTPURLResponse,
-                    newRequest request: URLRequest,
-                    completionHandler: @escaping (URLRequest?) -> Void) {
-        guard let sanitized = ExternalSubtitleLoader.sanitizedRedirectRequest(
-            request, from: response.url) else {
-            completionHandler(nil)
-            task.cancel()
-            return
-        }
-        completionHandler(sanitized)
-    }
-
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
-                    didReceive response: URLResponse,
-                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
-        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-        if response.expectedContentLength > Int64(maxBytes) {
-            lock.lock()
-            statusCode = code
-            exceededLimit = true
-            lock.unlock()
-            completionHandler(.cancel)
-            return
-        }
-        lock.lock()
-        statusCode = code
-        lock.unlock()
-        completionHandler(.allow)
-    }
-
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
-                    didReceive data: Data) {
-        var shouldCancel = false
-        lock.lock()
-        if buffer.count + data.count > maxBytes {
-            exceededLimit = true
-            shouldCancel = true
-        } else {
-            buffer.append(data)
-        }
-        lock.unlock()
-        if shouldCancel {
-            dataTask.cancel()
-        }
-    }
-
-    func urlSession(_ session: URLSession, task: URLSessionTask,
-                    didCompleteWithError error: Error?) {
-        session.finishTasksAndInvalidate()
-        lock.lock()
-        let cont = continuation
-        continuation = nil
-        let isExceeded = exceededLimit
-        let data = buffer
-        let code = statusCode
-        lock.unlock()
-        guard let cont else { return }
-        if isExceeded {
-            cont.resume(throwing: URLError(.dataLengthExceedsMaximum))
-        } else if let error {
-            cont.resume(throwing: error)
-        } else {
-            cont.resume(returning: (data, code))
-        }
     }
 }
 

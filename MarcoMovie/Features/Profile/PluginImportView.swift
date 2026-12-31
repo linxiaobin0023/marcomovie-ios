@@ -69,17 +69,20 @@ enum PluginImportFetchPolicy {
         return nil
     }
 
+    private static let sanitizeRegexes: [NSRegularExpression] = [
+        #"https?://\S+"#,
+        #"(?i)\b(ticket|token|auth|key|secret|cookie)\s*[=:]\s*\S+"#,
+        #"\b[A-Za-z0-9_\-\.]{32,}\b"#,
+    ].compactMap { try? NSRegularExpression(pattern: $0) }
+
     /// 脱敏：剥 URL、ticket/token 等键值与长串，压空白，封顶 120 字。
     static func sanitize(_ raw: String) -> String? {
         var text = raw
-        let patterns = [
-            #"https?://\S+"#,
-            #"(?i)\b(ticket|token|auth|key|secret|cookie)\s*[=:]\s*\S+"#,
-            #"\b[A-Za-z0-9_\-\.]{32,}\b"#,
-        ]
-        for pattern in patterns {
-            text = text.replacingOccurrences(
-                of: pattern, with: "…", options: .regularExpression)
+        for regex in sanitizeRegexes {
+            let ns = text as NSString
+            text = regex.stringByReplacingMatches(
+                in: text, range: NSRange(location: 0, length: ns.length),
+                withTemplate: "…")
         }
         text = text.components(separatedBy: .whitespacesAndNewlines)
             .filter { !$0.isEmpty }.joined(separator: " ")

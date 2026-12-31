@@ -82,23 +82,29 @@ enum SubtitleParser {
 
     // MARK: - SMI / SAMI
 
+    private static let smiSyncRegex = try? NSRegularExpression(
+        pattern: #"(?is)<sync\s+start\s*=\s*"?(\d+)"?[^>]*>(.*?)(?=<sync\s+start|\z)"#)
+    private static let smiBreakRegex = try? NSRegularExpression(
+        pattern: #"(?is)<br\s*/?>"#)
+
     /// <SYNC Start=毫秒><P Class=...>文本；下一 SYNC 为结束，
     /// 空文本/&nbsp; 为清屏点。Class 多语言时取首个非空轨。
     static func parseSMI(_ raw: String) -> [SubtitleCue] {
-        let pattern = #"(?is)<sync\s+start\s*=\s*"?(\d+)"?[^>]*>(.*?)(?=<sync\s+start|\z)"#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else {
-            return []
-        }
+        guard let regex = smiSyncRegex else { return [] }
         let range = NSRange(raw.startIndex..., in: raw)
         var points: [(start: Double, text: String)] = []
         for match in regex.matches(in: raw, range: range) {
             guard let startRange = Range(match.range(at: 1), in: raw),
                   let bodyRange = Range(match.range(at: 2), in: raw),
-                  let ms = Double(raw[startRange]) else { continue }
+                  let ms = Double(raw[startRange]),
+                  ms.isFinite, ms >= 0 else { continue }
             var body = String(raw[bodyRange])
-            body = body.replacingOccurrences(
-                of: #"(?is)<br\s*/?>"#, with: "\n",
-                options: .regularExpression)
+            if let breakRegex = smiBreakRegex {
+                let ns = body as NSString
+                body = breakRegex.stringByReplacingMatches(
+                    in: body, range: NSRange(location: 0, length: ns.length),
+                    withTemplate: "\n")
+            }
             body = stripTags(body)
                 .replacingOccurrences(of: "&nbsp;", with: " ")
                 .replacingOccurrences(of: "&amp;", with: "&")
@@ -106,10 +112,11 @@ enum SubtitleParser {
             points.append((ms / 1000, body))
         }
         var cues: [SubtitleCue] = []
+        cues.reserveCapacity(points.count)
         for (idx, point) in points.enumerated() where !point.text.isEmpty {
             let end = idx + 1 < points.count
                 ? points[idx + 1].start : point.start + 4
-            guard end > point.start else { continue }
+            guard end.isFinite, end > point.start else { continue }
             cues.append(SubtitleCue(start: point.start, end: end,
                                     text: point.text))
         }
@@ -132,7 +139,8 @@ enum SubtitleParser {
             guard parts.count == 2,
                   let start = parseTimestamp(parts[0]),
                   let end = parseTimestamp(parts[1].trimmingCharacters(in: .whitespaces)
-                      .components(separatedBy: " ").first ?? parts[1])
+                      .components(separatedBy: " ").first ?? parts[1]),
+                  end >= start
             else { continue }
             let bodyLines = Array(lines[(timeIndex + 1)...])
             guard !bodyLines.isEmpty else { continue }
@@ -144,22 +152,29 @@ enum SubtitleParser {
         return cues.sorted { $0.start < $1.start }
     }
 
-    /// "00:01:02,500" / "01:02.500" / "00:01:02.500" → 秒
+    /// "00:01:02,500" / "01:02.500" / "00:01:02.500" → 秒（拒绝 NaN/Inf/负值）。
     static func parseTimestamp(_ raw: String) -> Double? {
         let s = raw.trimmingCharacters(in: .whitespaces)
             .replacingOccurrences(of: ",", with: ".")
         let parts = s.split(separator: ":").map(String.init)
+        let seconds: Double
         switch parts.count {
         case 3:
             guard let h = Double(parts[0]), let m = Double(parts[1]),
-                  let sec = Double(parts[2]) else { return nil }
-            return h * 3600 + m * 60 + sec
+                  let sec = Double(parts[2]),
+                  h.isFinite, m.isFinite, sec.isFinite,
+                  h >= 0, m >= 0, sec >= 0 else { return nil }
+            seconds = h * 3600 + m * 60 + sec
         case 2:
-            guard let m = Double(parts[0]), let sec = Double(parts[1]) else { return nil }
-            return m * 60 + sec
+            guard let m = Double(parts[0]), let sec = Double(parts[1]),
+                  m.isFinite, sec.isFinite,
+                  m >= 0, sec >= 0 else { return nil }
+            seconds = m * 60 + sec
         default:
-            return Double(s)
+            guard let sec = Double(s), sec.isFinite, sec >= 0 else { return nil }
+            seconds = sec
         }
+        return seconds.isFinite ? seconds : nil
     }
 
     // MARK: - ASS / SSA
@@ -194,7 +209,8 @@ enum SubtitleParser {
                   let endIdx = format.firstIndex(of: "end"),
                   let textIdx = format.firstIndex(of: "text"),
                   let start = parseTimestamp(fields[startIdx]),
-                  let end = parseTimestamp(fields[endIdx])
+                  let end = parseTimestamp(fields[endIdx]),
+                  end >= start
             else { continue }
             let body = cleanASSText(fields[textIdx])
             if !body.isEmpty {
@@ -215,42 +231,84 @@ enum SubtitleParser {
         return fields
     }
 
-    /// 去 ASS 特效标签 {\...}，\N/\n 换行，\h 空格。
+    /// 去 ASS 特效标签 {\...}，\N/\n 换行，\h 空格（单遍 O(N) 扫描）。
     static func cleanASSText(_ raw: String) -> String {
-        var s = raw
-        while let open = s.range(of: "{\\"),
-              let close = s.range(of: "}", range: open.lowerBound..<s.endIndex) {
-            s.removeSubrange(open.lowerBound..<close.upperBound)
+        var out = String()
+        out.reserveCapacity(raw.count)
+        var i = raw.startIndex
+        let end = raw.endIndex
+        while i < end {
+            if raw[i] == "{" {
+                let next = raw.index(after: i)
+                if next < end, raw[next] == "\\",
+                   let close = raw[next..<end].firstIndex(of: "}") {
+                    i = raw.index(after: close)
+                    continue
+                }
+            }
+            if raw[i] == "\\" {
+                let next = raw.index(after: i)
+                if next < end {
+                    let ch = raw[next]
+                    if ch == "N" || ch == "n" {
+                        out.append("\n")
+                        i = raw.index(after: next)
+                        continue
+                    } else if ch == "h" {
+                        out.append(" ")
+                        i = raw.index(after: next)
+                        continue
+                    }
+                }
+            }
+            out.append(raw[i])
+            i = raw.index(after: i)
         }
-        s = s.replacingOccurrences(of: "\\N", with: "\n")
-            .replacingOccurrences(of: "\\n", with: "\n")
-            .replacingOccurrences(of: "\\h", with: " ")
-        return stripTags(s).trimmingCharacters(in: .whitespacesAndNewlines)
+        return stripTags(out).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// 去 HTML 标签（<i>、<font ...>、VTT 的 <c.xxx> 与时间戳标签）。
+    /// 去 HTML 标签（<i>、<font ...>、VTT 的 <c.xxx> 与时间戳标签），单遍 O(N) 扫描。
     static func stripTags(_ raw: String) -> String {
-        var s = raw
-        while let open = s.firstIndex(of: "<"),
-              let close = s[open...].firstIndex(of: ">") {
-            s.removeSubrange(open...close)
+        guard raw.contains("<") else {
+            return raw.trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        return s.trimmingCharacters(in: .whitespacesAndNewlines)
+        var out = String()
+        out.reserveCapacity(raw.count)
+        var i = raw.startIndex
+        let end = raw.endIndex
+        while i < end {
+            if raw[i] == "<", let close = raw[i..<end].firstIndex(of: ">") {
+                i = raw.index(after: close)
+                continue
+            }
+            out.append(raw[i])
+            i = raw.index(after: i)
+        }
+        return out.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// 二分查找当前时间应显示的字幕（cues 已按 start 排序）。
+    /// 二分定位不晚于 time 的最末起始字幕，再向前扫描兼容重叠时间轴
+    /// （较长字幕尚未结束时被较短字幕叠加，较短字幕结束后仍须恢复显示较长字幕）。
     static func cue(at time: Double, in cues: [SubtitleCue]) -> SubtitleCue? {
-        var lo = 0, hi = cues.count - 1, candidate: SubtitleCue?
+        guard time.isFinite, !cues.isEmpty else { return nil }
+        var lo = 0, hi = cues.count - 1, upper = -1
         while lo <= hi {
             let mid = (lo + hi) / 2
             if cues[mid].start <= time {
-                candidate = cues[mid]
+                upper = mid
                 lo = mid + 1
             } else {
                 hi = mid - 1
             }
         }
-        guard let candidate = candidate, time <= candidate.end else { return nil }
-        return candidate
+        guard upper >= 0 else { return nil }
+        var idx = upper
+        while idx >= 0 {
+            if time <= cues[idx].end {
+                return cues[idx]
+            }
+            idx -= 1
+        }
+        return nil
     }
 }

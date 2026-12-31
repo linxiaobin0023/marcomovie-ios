@@ -234,12 +234,20 @@ struct CloudAdaptiveConnections: Equatable {
 struct ByteRangeSpec: Equatable {
     var start: Int64
     var end: Int64 // inclusive
-    var length: Int64 { max(end - start + 1, 0) }
+    var length: Int64 {
+        guard end >= start else { return 0 }
+        let (diff, subOverflow) = end.subtractingReportingOverflow(start)
+        if subOverflow { return Int64.max }
+        let (len, addOverflow) = diff.addingReportingOverflow(1)
+        return addOverflow ? Int64.max : len
+    }
 
     /// 解析 Range 头：bytes=a-b / bytes=a- / bytes=-b。
-    /// totalSize 未知（nil）时 a- 与 -b 无法定界，返回 nil 交调用方先探测总长。
+    /// totalSize 未知（nil）时 a- 与 -b 无法定界，返回 nil 交调用方先探测总长；
+    /// totalSize 已知且 <= 0（空文件）时任何字节区间均不可满足，返回 nil。
     static func parse(header: String?, totalSize: Int64?) -> ByteRangeSpec? {
         guard let header else { return nil }
+        if let total = totalSize, total <= 0 { return nil }
         let trimmed = header.trimmingCharacters(in: .whitespaces).lowercased()
         guard trimmed.hasPrefix("bytes=") else { return nil }
         let spec = trimmed.dropFirst("bytes=".count)
@@ -252,7 +260,8 @@ struct ByteRangeSpec: Equatable {
         if a.isEmpty {
             // 后缀段：最后 b 字节
             guard let suffix = Int64(b), suffix > 0, let total = totalSize, total > 0 else { return nil }
-            return ByteRangeSpec(start: max(total - suffix, 0), end: total - 1)
+            let start: Int64 = suffix >= total ? 0 : (total - suffix)
+            return ByteRangeSpec(start: start, end: total - 1)
         }
         guard let start = Int64(a), start >= 0 else { return nil }
         if b.isEmpty {
@@ -260,7 +269,7 @@ struct ByteRangeSpec: Equatable {
             return ByteRangeSpec(start: start, end: total - 1)
         }
         guard let end = Int64(b), end >= start else { return nil }
-        if let total = totalSize, total > 0 {
+        if let total = totalSize {
             guard start < total else { return nil }
             return ByteRangeSpec(start: start, end: min(end, total - 1))
         }
@@ -273,12 +282,14 @@ struct ByteRangeSpec: Equatable {
         "bytes \(start)-\(end)/\(totalSize)"
     }
 
-    /// 合并相邻/重叠区间（分片规划与缓存命中计算用）。
+    /// 合并相邻/重叠区间（分片规划与缓存命中计算用，溢出安全）。
     static func merge(_ ranges: [ByteRangeSpec]) -> [ByteRangeSpec] {
-        let sorted = ranges.filter { $0.length > 0 }.sorted { $0.start < $1.start }
+        let sorted = ranges.filter { $0.end >= $0.start }.sorted { $0.start < $1.start }
         var out: [ByteRangeSpec] = []
+        out.reserveCapacity(sorted.count)
         for r in sorted {
-            if var last = out.last, r.start <= last.end + 1 {
+            if var last = out.last,
+               r.start <= last.end || (last.end < Int64.max && r.start <= last.end + 1) {
                 last.end = max(last.end, r.end)
                 out[out.count - 1] = last
             } else {
@@ -413,14 +424,17 @@ enum CloudChunkPlanner {
 
     static func chunkIndex(forOffset offset: Int64, chunkBytes: Int64) -> Int {
         guard chunkBytes > 0, offset > 0 else { return 0 }
-        return Int(offset / chunkBytes)
+        let quotient = offset / chunkBytes
+        return quotient > Int64(Int.max) ? Int.max : Int(quotient)
     }
 
     static func chunkRange(index: Int, chunkBytes: Int64, totalSize: Int64) -> ByteRangeSpec? {
         guard chunkBytes > 0, totalSize > 0, index >= 0 else { return nil }
-        let start = Int64(index) * chunkBytes
-        guard start < totalSize else { return nil }
-        return ByteRangeSpec(start: start, end: min(start + chunkBytes, totalSize) - 1)
+        let (start, mulOverflow) = Int64(index).multipliedReportingOverflow(by: chunkBytes)
+        guard !mulOverflow, start >= 0, start < totalSize else { return nil }
+        let (endPlusOne, addOverflow) = start.addingReportingOverflow(chunkBytes)
+        let boundedEndExclusive = addOverflow ? totalSize : min(endPlusOne, totalSize)
+        return ByteRangeSpec(start: start, end: boundedEndExclusive - 1)
     }
 
     /// 规划一次预取：从播放点所在片开始，向前覆盖 windowBytes，
@@ -434,8 +448,11 @@ enum CloudChunkPlanner {
                      inFlight: Set<Int>,
                      limit: Int) -> [Chunk] {
         guard totalSize > 0, chunkBytes > 0, limit > 0 else { return [] }
-        let first = chunkIndex(forOffset: max(playheadOffset, 0), chunkBytes: chunkBytes)
-        let windowEnd = min(max(playheadOffset, 0) + max(windowBytes, chunkBytes), totalSize)
+        let safePlayhead = max(playheadOffset, 0)
+        let first = chunkIndex(forOffset: safePlayhead, chunkBytes: chunkBytes)
+        let span = max(windowBytes, chunkBytes)
+        let (sum, addOverflow) = safePlayhead.addingReportingOverflow(span)
+        let windowEnd = addOverflow ? totalSize : min(sum, totalSize)
         var out: [Chunk] = []
         var idx = first
         while out.count < limit {
@@ -444,6 +461,7 @@ enum CloudChunkPlanner {
             if !cached.contains(idx), !inFlight.contains(idx) {
                 out.append(Chunk(index: idx, range: range))
             }
+            if idx == Int.max { break }
             idx += 1
         }
         return out
@@ -451,18 +469,31 @@ enum CloudChunkPlanner {
 
     /// 请求区间覆盖的分片下标（升序）。
     static func chunksCovering(_ range: ByteRangeSpec, chunkBytes: Int64) -> [Int] {
-        guard chunkBytes > 0, range.length > 0 else { return [] }
+        guard chunkBytes > 0, range.start >= 0, range.end >= range.start else { return [] }
         let first = chunkIndex(forOffset: range.start, chunkBytes: chunkBytes)
         let last = chunkIndex(forOffset: range.end, chunkBytes: chunkBytes)
         return Array(first...last)
     }
 }
 
-/// 分片内存 LRU 缓存（字节上限，线程安全）。
+/// 分片内存 LRU 缓存（字节上限，线程安全，双向链表严格 O(1) get/put/淘汰）。
 final class CloudChunkCache {
+    private final class Node {
+        let key: Int
+        var data: Data
+        weak var prev: Node?
+        var next: Node?
+
+        init(key: Int, data: Data) {
+            self.key = key
+            self.data = data
+        }
+    }
+
     private let lock = NSLock()
-    private var store: [Int: Data] = [:]
-    private var order: [Int] = [] // 最近使用在末尾
+    private var nodes: [Int: Node] = [:]
+    private var head: Node? // 最久未使用（淘汰端）
+    private var tail: Node? // 最近使用
     private var totalBytes = 0
     let maxBytes: Int
 
@@ -470,40 +501,46 @@ final class CloudChunkCache {
         self.maxBytes = max(maxBytes, 0)
     }
 
+    deinit {
+        unlinkAllLocked()
+    }
+
     func get(_ index: Int) -> Data? {
         lock.withLock {
-            guard let data = store[index] else { return nil }
-            order.removeAll { $0 == index }
-            order.append(index)
-            return data
+            guard let node = nodes[index] else { return nil }
+            moveToTailLocked(node)
+            return node.data
         }
     }
 
     func put(_ index: Int, data: Data) {
         guard maxBytes > 0, data.count <= maxBytes else { return }
         lock.withLock {
-            if let old = store[index] {
-                totalBytes -= old.count
-                order.removeAll { $0 == index }
+            if let existing = nodes[index] {
+                totalBytes -= existing.data.count
+                existing.data = data
+                totalBytes += data.count
+                moveToTailLocked(existing)
+            } else {
+                let node = Node(key: index, data: data)
+                nodes[index] = node
+                appendToTailLocked(node)
+                totalBytes += data.count
             }
-            store[index] = data
-            order.append(index)
-            totalBytes += data.count
-            while totalBytes > maxBytes, let victim = order.first {
-                order.removeFirst()
-                if let evicted = store.removeValue(forKey: victim) {
-                    totalBytes -= evicted.count
-                }
+            while totalBytes > maxBytes, let victim = head {
+                removeNodeLocked(victim)
+                nodes.removeValue(forKey: victim.key)
+                totalBytes -= victim.data.count
             }
         }
     }
 
     func contains(_ index: Int) -> Bool {
-        lock.withLock { store[index] != nil }
+        lock.withLock { nodes[index] != nil }
     }
 
     var cachedIndices: Set<Int> {
-        lock.withLock { Set(store.keys) }
+        lock.withLock { Set(nodes.keys) }
     }
 
     var currentBytes: Int {
@@ -512,10 +549,56 @@ final class CloudChunkCache {
 
     func purgeAll() {
         lock.withLock {
-            store.removeAll()
-            order.removeAll()
+            unlinkAllLocked()
+            nodes.removeAll()
             totalBytes = 0
         }
+    }
+
+    private func appendToTailLocked(_ node: Node) {
+        node.prev = tail
+        node.next = nil
+        if let tail {
+            tail.next = node
+        } else {
+            head = node
+        }
+        tail = node
+    }
+
+    private func removeNodeLocked(_ node: Node) {
+        let prev = node.prev
+        let next = node.next
+        if let prev {
+            prev.next = next
+        } else {
+            head = next
+        }
+        if let next {
+            next.prev = prev
+        } else {
+            tail = prev
+        }
+        node.prev = nil
+        node.next = nil
+    }
+
+    private func moveToTailLocked(_ node: Node) {
+        guard tail !== node else { return }
+        removeNodeLocked(node)
+        appendToTailLocked(node)
+    }
+
+    private func unlinkAllLocked() {
+        var cur = head
+        while let node = cur {
+            let next = node.next
+            node.prev = nil
+            node.next = nil
+            cur = next
+        }
+        head = nil
+        tail = nil
     }
 }
 

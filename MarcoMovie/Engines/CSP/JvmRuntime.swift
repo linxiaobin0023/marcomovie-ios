@@ -51,23 +51,3 @@ extension JvmRuntime {
     func proxyPort() -> Int? { nil }
     func syncCloudCookies(_ payloadJSON: String) {}
 }
-
-/// JVM 未接入时的占位实现：所有能力明确抛 notImplemented 并带阶段信息，
-/// 让 CspEngine 在接线前行为可诊断（而非崩溃或假成功）。
-final class UnavailableJvmRuntime: JvmRuntime {
-    var isStarted: Bool { false }
-
-    private func fail(_ stage: String) throws -> Never {
-        throw EngineError.notImplemented(
-            kind: .cspJar,
-            integrationPath: "OpenJDK Zero JVM 未接入（卡在 \(stage)）；"
-                + "路线：Gluon ios-tools XCFramework PoC → 自建 openjdk/mobile，见 Engines/CSP/DESIGN.md")
-    }
-
-    func start(javaHome: URL, hostJar: URL, workDir: URL) throws { try fail("JVM 点火") }
-    func convertDex(jarFile: URL, dexEntries: [String], outputJar: URL) throws { try fail("dex 转换") }
-    func createSpider(convertedJar: URL, className: String, ext: String?) throws -> String { try fail("Spider 实例化") }
-    func invokeSpider(handle: String, method: String, argsJSON: String) throws -> String { try fail("Spider 调用") }
-    func destroySpider(handle: String) {}
-    func missingClassReport() -> [String] { [] }
-}

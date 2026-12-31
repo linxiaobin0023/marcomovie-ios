@@ -214,13 +214,6 @@ enum MMDesign {
         UINavigationBar.appearance().compactAppearance = appearance
         UINavigationBar.appearance().compactScrollEdgeAppearance = appearance
     }
-
-    /// 柔和双层阴影（大范围低透明 + 近距小影），浅色用、深色弱化。
-    static func softShadow(_ view: some View) -> some View {
-        view
-            .shadow(color: .black.opacity(0.07), radius: 20, x: 0, y: 10)
-            .shadow(color: .black.opacity(0.04), radius: 4, x: 0, y: 2)
-    }
 }
 
 extension Color {

@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import JavaScriptCore
 import CryptoKit
 import Compression
@@ -235,23 +236,87 @@ enum HGPluginVersion {
         compare(candidate, current) == .orderedDescending
     }
 
+    /// 映射到严格全序的规范键，保证自反性、反对称性与严格弱序传递性
+    /// （消除旧实现混用 SemVer 与自然排序导致的 `1 < 1.0.0- < 1.0.0-alpha < 1` 环路）。
     static func compare(_ lhs: String, _ rhs: String) -> ComparisonResult {
-        let left = normalize(lhs)
-        let right = normalize(rhs)
-        if left.isEmpty || right.isEmpty {
-            if left.isEmpty && right.isEmpty { return .orderedSame }
-            return left.isEmpty ? .orderedAscending : .orderedDescending
-        }
-        if let a = parseSemantic(left), let b = parseSemantic(right) {
-            let count = max(a.core.count, b.core.count)
-            for index in 0..<count {
-                let av = index < a.core.count ? a.core[index] : 0
-                let bv = index < b.core.count ? b.core[index] : 0
-                if av != bv { return av < bv ? .orderedAscending : .orderedDescending }
+        let a = canonicalKey(lhs)
+        let b = canonicalKey(rhs)
+        if a < b { return .orderedAscending }
+        if a > b { return .orderedDescending }
+        return .orderedSame
+    }
+
+    private enum Token: Comparable {
+        case number(String) // 已剥前导零的纯数字串（空串代表 0）
+        case text(String)   // 小写非数字串
+
+        static func < (lhs: Token, rhs: Token) -> Bool {
+            switch (lhs, rhs) {
+            case let (.number(a), .number(b)):
+                if a.count != b.count { return a.count < b.count }
+                return a < b
+            case (.number, .text):
+                return true
+            case (.text, .number):
+                return false
+            case let (.text(a), .text(b)):
+                return a < b
             }
-            return comparePrerelease(a.prerelease, b.prerelease)
         }
-        return compareNatural(left, right)
+    }
+
+    private enum VersionKey: Comparable {
+        case empty
+        case natural([Token])
+        case semantic(core: [Int], isRelease: Bool, prerelease: [Token])
+
+        static func < (lhs: VersionKey, rhs: VersionKey) -> Bool {
+            switch (lhs, rhs) {
+            case (.empty, .empty):
+                return false
+            case (.empty, _):
+                return true
+            case (_, .empty):
+                return false
+            case let (.natural(a), .natural(b)):
+                return compareTokenArrays(a, b)
+            case (.natural, .semantic):
+                return true
+            case (.semantic, .natural):
+                return false
+            case let (.semantic(ac, ar, ap), .semantic(bc, br, bp)):
+                if ac != bc { return ac.lexicographicallyPrecedes(bc) }
+                if ar != br { return !ar && br } // 预发布 < 正式版
+                return compareTokenArrays(ap, bp)
+            }
+        }
+
+        private static func compareTokenArrays(_ a: [Token], _ b: [Token]) -> Bool {
+            for index in 0..<min(a.count, b.count) {
+                if a[index] != b[index] { return a[index] < b[index] }
+            }
+            return a.count < b.count
+        }
+    }
+
+    private static func canonicalKey(_ raw: String) -> VersionKey {
+        let text = normalize(raw)
+        guard !text.isEmpty else { return .empty }
+        if var sem = parseSemantic(text) {
+            while sem.core.count > 1, sem.core.last == 0 {
+                sem.core.removeLast()
+            }
+            let preTokens: [Token] = sem.prerelease.map { part in
+                if !part.isEmpty, part.allSatisfy(\.isASCII), part.allSatisfy(\.isNumber) {
+                    return .number(stripLeadingZeros(part))
+                }
+                return .text(part.lowercased())
+            }
+            return .semantic(core: sem.core,
+                             isRelease: preTokens.isEmpty,
+                             prerelease: preTokens)
+        }
+        return .natural(naturalTokens(text))
     }
 
     private static func normalize(_ raw: String) -> String {
@@ -273,7 +338,7 @@ enum HGPluginVersion {
         guard let coreText = pieces.first, !coreText.isEmpty else { return nil }
         let segments = coreText.split(separator: ".", omittingEmptySubsequences: false)
         guard !segments.isEmpty,
-              segments.allSatisfy({ !$0.isEmpty && $0.allSatisfy(\.isNumber) })
+              segments.allSatisfy({ !$0.isEmpty && $0.allSatisfy(\.isASCII) && $0.allSatisfy(\.isNumber) })
         else { return nil }
         let core = segments.compactMap { Int($0) }
         guard core.count == segments.count else { return nil }
@@ -284,78 +349,27 @@ enum HGPluginVersion {
         return (core, prerelease)
     }
 
-    private static func comparePrerelease(_ lhs: [String], _ rhs: [String]) -> ComparisonResult {
-        if lhs.isEmpty || rhs.isEmpty {
-            if lhs.isEmpty && rhs.isEmpty { return .orderedSame }
-            return lhs.isEmpty ? .orderedDescending : .orderedAscending
-        }
-        for index in 0..<max(lhs.count, rhs.count) {
-            if index >= lhs.count { return .orderedAscending }
-            if index >= rhs.count { return .orderedDescending }
-            let a = lhs[index]
-            let b = rhs[index]
-            let aNumber = Int(a)
-            let bNumber = Int(b)
-            switch (aNumber, bNumber) {
-            case let (.some(av), .some(bv)):
-                if av != bv { return av < bv ? .orderedAscending : .orderedDescending }
-            case (.some, .none):
-                return .orderedAscending
-            case (.none, .some):
-                return .orderedDescending
-            case (.none, .none):
-                let result = a.lowercased().compare(b.lowercased())
-                if result != .orderedSame { return result }
-            }
-        }
-        return .orderedSame
-    }
-
-    private static func compareNatural(_ lhs: String, _ rhs: String) -> ComparisonResult {
-        let a = tokens(lhs)
-        let b = tokens(rhs)
-        for index in 0..<max(a.count, b.count) {
-            if index >= a.count { return .orderedAscending }
-            if index >= b.count { return .orderedDescending }
-            let left = a[index]
-            let right = b[index]
-            if left.isNumber && right.isNumber {
-                let result = compareDigitText(left.text, right.text)
-                if result != .orderedSame { return result }
-            } else {
-                let result = left.text.lowercased().compare(right.text.lowercased())
-                if result != .orderedSame { return result }
-            }
-        }
-        return .orderedSame
-    }
-
-    private static func tokens(_ text: String) -> [(text: String, isNumber: Bool)] {
-        var result: [(String, Bool)] = []
+    private static func naturalTokens(_ text: String) -> [Token] {
+        var result: [Token] = []
         var current = ""
         var currentIsNumber: Bool?
         for character in text {
-            let isNumber = character.isNumber
+            let isNumber = character.isASCII && character.isNumber
             if let existing = currentIsNumber, existing != isNumber {
-                result.append((current, existing))
+                result.append(existing ? .number(stripLeadingZeros(current)) : .text(current.lowercased()))
                 current = ""
             }
             current.append(character)
             currentIsNumber = isNumber
         }
         if let currentIsNumber, !current.isEmpty {
-            result.append((current, currentIsNumber))
+            result.append(currentIsNumber ? .number(stripLeadingZeros(current)) : .text(current.lowercased()))
         }
         return result
     }
 
-    private static func compareDigitText(_ lhs: String, _ rhs: String) -> ComparisonResult {
-        let a = String(lhs.drop(while: { $0 == "0" }))
-        let b = String(rhs.drop(while: { $0 == "0" }))
-        if a.count != b.count {
-            return a.count < b.count ? .orderedAscending : .orderedDescending
-        }
-        return a.compare(b)
+    private static func stripLeadingZeros(_ digits: String) -> String {
+        String(digits.drop(while: { $0 == "0" }))
     }
 }
 
@@ -1079,16 +1093,23 @@ struct HGPluginMediaPolicy: Equatable {
     }
 
     private static func isPrivateIPv4(_ value: UInt32) -> Bool {
-        let a = value >> 24, b = (value >> 16) & 0xff
+        let a = value >> 24
+        let b = (value >> 16) & 0xff
+        let c = (value >> 8) & 0xff
         switch a {
-        case 0, 10, 127: return true                    // 本网/私网/环回
-        case 100: return b >= 64 && b <= 127         // CGNAT（含 Tailscale）
-        case 169: return b == 254                       // 链路本地/云元数据
-        case 172: return b >= 16 && b <= 31          // 私网
-        case 192: return b == 168 || b == 0 || b == 2   // 私网/保留/TEST-NET-1
-        case 198: return b == 18 || b == 19 || b == 51  // 基准测试/TEST-NET-2
-        case 203: return b == 0                         // TEST-NET-3
-        case 224...255: return true                     // 组播/保留/广播
+        case 0, 10, 127: return true                                    // 本网/私网/环回
+        case 100: return b >= 64 && b <= 127                            // CGNAT（含 Tailscale）
+        case 169: return b == 254                                       // 链路本地/云元数据
+        case 172: return b >= 16 && b <= 31                             // 私网
+        case 192:
+            return b == 168                                             // 私网 192.168.0.0/16
+                || (b == 0 && (c == 0 || c == 2))                       // IETF 192.0.0.0/24 + TEST-NET-1 192.0.2.0/24
+                || (b == 88 && c == 99)                                 // 6to4 任播 192.88.99.0/24 (RFC 7526)
+        case 198:
+            return b == 18 || b == 19                                   // 基准测试 198.18.0.0/15
+                || (b == 51 && c == 100)                                // TEST-NET-2 198.51.100.0/24
+        case 203: return b == 0 && c == 113                             // TEST-NET-3 203.0.113.0/24
+        case 224...255: return true                                     // 组播/保留/广播
         default: return false
         }
     }
@@ -1125,38 +1146,70 @@ struct HGPluginMediaPolicy: Equatable {
         return result
     }
 
+    /// 规范 16 字节 IPv6 非公网判定（RFC 6890）：经 POSIX inet_pton 归一
+    /// 所有语法变体（展开环回 0:0:0:0:0:0:0:1、前导零 0000::1、IPv4 映射
+    /// 0:0:0:0:0:ffff:7f00:1、zone ID fe80::1%en0 等），解析失败保守拒绝。
     private static func isPrivateIPv6(_ host: String) -> Bool {
-        // IPv4 映射/兼容形态 ::ffff:a.b.c.d、::a.b.c.d 按内嵌 IPv4 判定。
-        if let lastColon = host.lastIndex(of: ":") {
-            let tail = String(host[host.index(after: lastColon)...])
-            if tail.contains("."), let ipv4 = parseIPv4(tail) {
-                return isPrivateIPv4(ipv4)
+        let clean = host.split(separator: "%", maxSplits: 1).first.map(String.init) ?? host
+        var addr = in6_addr()
+        let ok = clean.withCString { cstr in
+            inet_pton(AF_INET6, cstr, &addr)
+        }
+        guard ok == 1 else {
+            return true // 含冒号但非合法 IPv6 字面量：保守拒绝
+        }
+        let b: [UInt8] = withUnsafeBytes(of: &addr) { Array($0) }
+        guard b.count == 16 else { return true }
+
+        func ipv4At(_ offset: Int) -> UInt32 {
+            (UInt32(b[offset]) << 24)
+                | (UInt32(b[offset + 1]) << 16)
+                | (UInt32(b[offset + 2]) << 8)
+                | UInt32(b[offset + 3])
+        }
+        func allZero(_ range: Range<Int>) -> Bool {
+            for i in range where b[i] != 0 { return false }
+            return true
+        }
+
+        // :: (未指定) 与 ::1 (环回)
+        if allZero(0..<15) && (b[15] == 0 || b[15] == 1) { return true }
+        // ::ffff:0:0/96 (IPv4 映射)
+        if allZero(0..<10) && b[10] == 0xff && b[11] == 0xff {
+            return isPrivateIPv4(ipv4At(12))
+        }
+        // ::ffff:0:0:0/96 (RFC 2765 IPv4 转换)
+        if allZero(0..<8) && b[8] == 0xff && b[9] == 0xff && b[10] == 0 && b[11] == 0 {
+            return isPrivateIPv4(ipv4At(12))
+        }
+        // ::/96 (废弃 IPv4 兼容)
+        if allZero(0..<12) {
+            return isPrivateIPv4(ipv4At(12))
+        }
+        // 64:ff9b::/96 (NAT64 知名) 与 64:ff9b:1::/48 (NAT64 本地使用)
+        if b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xff && b[3] == 0x9b {
+            if allZero(4..<12) || (b[4] == 0x00 && b[5] == 0x01) { return true }
+        }
+        // 100::/64 (RFC 6666 丢弃前缀)
+        if b[0] == 0x01 && b[1] == 0x00 && allZero(2..<8) { return true }
+        // 2001:db8::/32 (文档)、2001::/32 (Teredo)、2001:2::/48 (基准测试)
+        if b[0] == 0x20 && b[1] == 0x01 {
+            if (b[2] == 0x0d && b[3] == 0xb8)
+                || (b[2] == 0x00 && b[3] == 0x00)
+                || (b[2] == 0x00 && b[3] == 0x02 && b[4] == 0x00 && b[5] == 0x00) {
+                return true
             }
-            if host.hasPrefix("::ffff:"),
-               let mapped = UInt32(tail, radix: 16) {
-                // ::ffff:7f00:1 一类十六进制映射（高 16 位在前一段）。
-                let head = host.dropFirst("::ffff:".count).dropLast(tail.count + 1)
-                if let high = UInt32(head, radix: 16) {
-                    return isPrivateIPv4((high << 16) | mapped)
-                }
-            }
         }
-        if host == "::" || host == "::1" { return true }
-        if host.hasPrefix("0064:ff9b:") || host.hasPrefix("64:ff9b:") {
-            return true                                          // NAT64 嵌入
+        // 2002::/16 (6to4 内嵌私网 IPv4)
+        if b[0] == 0x20 && b[1] == 0x02 {
+            if isPrivateIPv4(ipv4At(2)) { return true }
         }
-        let first = host.split(separator: ":", omittingEmptySubsequences: false)
-            .first.map(String.init) ?? ""
-        guard let hextet = UInt32(first, radix: 16), first.count == 4 else {
-            // 首段非完整 hextet（如 fe80 简写不合法）或 :: 开头其余形态：
-            // 压缩环回已在上面处理，其余 :: 前缀多为保留/映射，保守拒绝。
-            return host.hasPrefix("::")
-        }
-        if (0xfe80...0xfebf).contains(hextet) { return true }   // 链路本地
-        if (0xfc00...0xfdff).contains(hextet) { return true }   // ULA
-        if (0xff00...0xffff).contains(hextet) { return true }   // 组播
-        if hextet == 0x2001, host.hasPrefix("2001:0db8:")
-            || host.hasPrefix("2001:db8:") { return true }     // 文档保留
+        // fc00::/7 (ULA 唯一本地地址)
+        if (b[0] & 0xfe) == 0xfc { return true }
+        // fe80::/10 (链路本地) 与 fec0::/10 (废弃站点本地)
+        if b[0] == 0xfe && ((b[1] & 0xc0) == 0x80 || (b[1] & 0xc0) == 0xc0) { return true }
+        // ff00::/8 (组播)
+        if b[0] == 0xff { return true }
         return false
     }
 }

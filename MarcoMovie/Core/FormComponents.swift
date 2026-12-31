@@ -236,35 +236,6 @@ struct MMToggleRow: View {
     }
 }
 
-/// 文本输入行：占位同时作为 VoiceOver 标签，避免 placeholder 即标签
-/// 在已填写后失去语义。安全字段不朗读真实内容，只报是否已填写。
-struct MMTextFieldRow: View {
-    let placeholder: String
-    @Binding var text: String
-    var secure: Bool = false
-    var keyboard: UIKeyboardType = .default
-    var accessibilityHint: String? = nil
-    var onSubmit: (() -> Void)? = nil
-
-    var body: some View {
-        Group {
-            if secure {
-                SecureField(placeholder, text: $text)
-            } else {
-                TextField(placeholder, text: $text)
-            }
-        }
-        .textInputAutocapitalization(.never)
-        .disableAutocorrection(true)
-        .keyboardType(keyboard)
-        .onSubmit { onSubmit?() }
-        .mmFormRow()
-        .accessibilityLabel(placeholder)
-        .accessibilityValue(secure ? (text.isEmpty ? "未填写" : "已填写") : text)
-        .accessibilityHint(accessibilityHint ?? (secure ? "安全文本输入" : "文本输入"))
-    }
-}
-
 /// 带可见标签的输入行：不再只靠 placeholder 说明用途；大字体时标签和
 /// 输入框纵向增高。安全字段不朗读真实内容，只报是否已填写。
 struct MMLabeledFieldRow: View {

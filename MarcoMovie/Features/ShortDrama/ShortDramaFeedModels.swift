@@ -820,7 +820,8 @@ enum ShortDramaFeedLogic {
 
     static func timeLabel(_ seconds: Double) -> String {
         guard seconds.isFinite, seconds > 0 else { return "0:00" }
-        let total = Int(seconds.rounded())
+        let clamped = min(seconds, Double(Int.max / 2))
+        let total = Int(clamped.rounded())
         let minutes = total / 60
         let rest = total % 60
         return String(format: "%d:%02d", minutes, rest)
@@ -841,10 +842,14 @@ enum ShortDramaFeedLogic {
                            videoHeight: Double,
                            containerWidth: Double,
                            containerHeight: Double) -> SurfaceFit {
-        guard videoWidth > 0, videoHeight > 0,
+        guard videoWidth.isFinite, videoHeight.isFinite,
+              containerWidth.isFinite, containerHeight.isFinite,
+              videoWidth > 0, videoHeight > 0,
               containerWidth > 0, containerHeight > 0 else { return .fit }
         let videoAspect = videoWidth / videoHeight
         let containerAspect = containerWidth / containerHeight
+        guard videoAspect.isFinite, containerAspect.isFinite,
+              videoAspect > 0, containerAspect > 0 else { return .fit }
         if videoAspect >= 1 { return .fit }
         // fill 时被裁掉的比例 = 1 - min(aspect比, 1/aspect比)。
         let ratio = videoAspect / containerAspect
@@ -858,24 +863,30 @@ enum ShortDramaFeedLogic {
                             videoHeight: Double,
                             containerWidth: Double,
                             containerHeight: Double) -> (width: Double, height: Double) {
-        guard videoWidth > 0, videoHeight > 0,
-              containerWidth > 0, containerHeight > 0 else {
-            return (containerWidth, containerHeight)
+        let safeCW = containerWidth.isFinite && containerWidth > 0 ? containerWidth : 0
+        let safeCH = containerHeight.isFinite && containerHeight > 0 ? containerHeight : 0
+        guard videoWidth.isFinite, videoHeight.isFinite,
+              videoWidth > 0, videoHeight > 0,
+              safeCW > 0, safeCH > 0 else {
+            return (safeCW, safeCH)
         }
         let videoAspect = videoWidth / videoHeight
+        guard videoAspect.isFinite, videoAspect > 0 else {
+            return (safeCW, safeCH)
+        }
         switch surfaceFit(videoWidth: videoWidth, videoHeight: videoHeight,
-                          containerWidth: containerWidth,
-                          containerHeight: containerHeight) {
+                          containerWidth: safeCW,
+                          containerHeight: safeCH) {
         case .fit:
-            if containerWidth / containerHeight > videoAspect {
-                return (containerHeight * videoAspect, containerHeight)
+            if safeCW / safeCH > videoAspect {
+                return (safeCH * videoAspect, safeCH)
             }
-            return (containerWidth, containerWidth / videoAspect)
+            return (safeCW, safeCW / videoAspect)
         case .fill:
-            if containerWidth / containerHeight > videoAspect {
-                return (containerWidth, containerWidth / videoAspect)
+            if safeCW / safeCH > videoAspect {
+                return (safeCW, safeCW / videoAspect)
             }
-            return (containerHeight * videoAspect, containerHeight)
+            return (safeCH * videoAspect, safeCH)
         }
     }
 
@@ -891,25 +902,29 @@ enum ShortDramaFeedLogic {
                               safeBottom: Double,
                               chromeVisible: Bool)
         -> (width: Double, height: Double, centerY: Double) {
+        let safeCW = containerWidth.isFinite && containerWidth > 0 ? containerWidth : 0
+        let safeCH = containerHeight.isFinite && containerHeight > 0 ? containerHeight : 0
+        let cleanTop = safeTop.isFinite ? safeTop : 0
+        let cleanBottom = safeBottom.isFinite ? safeBottom : 0
         let size = surfaceSize(videoWidth: videoWidth,
                                videoHeight: videoHeight,
-                               containerWidth: containerWidth,
-                               containerHeight: containerHeight)
-        guard containerWidth > 0, containerHeight > 0 else {
-            return (size.width, size.height, containerHeight / 2)
+                               containerWidth: safeCW,
+                               containerHeight: safeCH)
+        guard safeCW > 0, safeCH > 0 else {
+            return (size.width, size.height, safeCH / 2)
         }
         // 铺满型竖屏片保持整屏，不因操作层显隐跳位。
-        if size.height >= containerHeight - 1 {
-            return (size.width, size.height, containerHeight / 2)
+        if size.height >= safeCH - 1 {
+            return (size.width, size.height, safeCH / 2)
         }
         let topBoundary = chromeVisible
-            ? max(safeTop, 47) + 92
-            : max(safeTop, 0) + 8
+            ? max(cleanTop, 47) + 92
+            : max(cleanTop, 0) + 8
         // 底部预留：TabBar/安全区 + 进度 + 通栏 + 标题信息区。
         // 与 ShortDramaView.bottomChrome 的紧凑尺寸口径一致。
         let bottomBoundary = chromeVisible
-            ? containerHeight - (max(safeBottom, 28) + 254)
-            : containerHeight - max(safeBottom, 8) - 8
+            ? safeCH - (max(cleanBottom, 28) + 254)
+            : safeCH - max(cleanBottom, 8) - 8
         let regionHeight = max(bottomBoundary - topBoundary, 120)
         // 完整装框片若比可用区还高，等比缩进可用区，
         // 不让标题/通栏遮住画面主体；横版片宽度通常先到顶，
@@ -1052,9 +1067,11 @@ struct ShortDramaSeriesLockMachine: Equatable {
     // MARK: 推荐模式计时与锁定判定
 
     /// 推荐模式切到一条（或同条换集）时登记：换条/换集重置
-    /// 连续计时；切到别的剧时解除退出抑制（再刷回来算新兴趣）。
+    /// 连续计时；切到别的剧时解除退出抑制（再刷回来算新兴趣）
+    /// 并清除上一部剧的总集数，避免跨剧串总集数。
     mutating func beginRecommendItem(itemID: String, episodeIndex: Int,
                                      totalEpisodes: Int?) {
+        let switchedDrama = dwellItemID != nil && dwellItemID != itemID
         if dwellItemID != itemID || dwellEpisodeIndex != episodeIndex {
             continuousSeconds = 0
             dwellItemID = itemID
@@ -1068,6 +1085,8 @@ struct ShortDramaSeriesLockMachine: Equatable {
             self.episodeIndex = max(episodeIndex, 0)
             if let totalEpisodes, totalEpisodes > 0 {
                 self.totalEpisodes = totalEpisodes
+            } else if switchedDrama {
+                self.totalEpisodes = nil
             }
         }
     }
@@ -1118,12 +1137,16 @@ struct ShortDramaSeriesLockMachine: Equatable {
 
     mutating func lock(itemID: String, feedIndex: Int,
                        episodeIndex: Int, totalEpisodes: Int?) {
+        let prevItemID = lockedItemID ?? dwellItemID
+        let switchedDrama = prevItemID != nil && prevItemID != itemID
         mode = .series
         lockedItemID = itemID
         returnFeedIndex = max(feedIndex, 0)
         self.episodeIndex = max(episodeIndex, 0)
         if let totalEpisodes, totalEpisodes > 0 {
             self.totalEpisodes = totalEpisodes
+        } else if switchedDrama {
+            self.totalEpisodes = nil
         }
         continuousSeconds = 0
         dwellItemID = itemID
@@ -1232,7 +1255,7 @@ extension ShortDramaFeedLogic {
     /// 面板先选区间再选集，避免上百集一屏滚不到底。
     static let episodeGroupSize = 30
 
-    /// 分组区间（0 基闭区间）；总数未知/非法返回空。
+    /// 分组区间（0 基闭区间）；总数未知/非法返回空（溢出安全）。
     static func episodeGroups(totalEpisodes: Int,
                               groupSize: Int = episodeGroupSize)
         -> [(start: Int, end: Int)] {
@@ -1240,9 +1263,10 @@ extension ShortDramaFeedLogic {
         var groups: [(start: Int, end: Int)] = []
         var start = 0
         while start < totalEpisodes {
-            groups.append((start: start,
-                           end: min(start + groupSize, totalEpisodes) - 1))
-            start += groupSize
+            let step = min(groupSize, totalEpisodes - start)
+            groups.append((start: start, end: start + step - 1))
+            if step == totalEpisodes - start { break }
+            start += step
         }
         return groups
     }
@@ -1251,11 +1275,9 @@ extension ShortDramaFeedLogic {
     static func episodeGroupIndex(episodeIndex: Int,
                                   totalEpisodes: Int,
                                   groupSize: Int = episodeGroupSize) -> Int {
-        let groups = episodeGroups(totalEpisodes: totalEpisodes,
-                                   groupSize: groupSize)
-        guard !groups.isEmpty else { return 0 }
+        guard totalEpisodes > 0, groupSize > 0 else { return 0 }
         let clamped = min(max(episodeIndex, 0), totalEpisodes - 1)
-        return min(clamped / max(groupSize, 1), groups.count - 1)
+        return clamped / groupSize
     }
 
     /// 分组区间文案（1 基展示）：「1-30」。

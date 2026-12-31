@@ -106,18 +106,32 @@ enum SensitiveDataRedactor {
         return segments.joined(separator: "/")
     }
 
-    /// 裸凭据形态：JWT（三段 base64url）或 ≥32 位 hex/base64url
-    /// 混合串。普通集名/文件名（带扩展名、短）不命中。
+    /// 裸凭据形态：JWT（三段 base64url）、版本化票据（v1./v2.<token>）或 ≥32 位
+    /// hex/base64url 混合串。普通集名/文件名（带扩展名、短）不命中。
     static func looksLikeBareCredential(_ text: String) -> Bool {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard t.count >= 20, !t.contains(" "), !t.contains("/") else {
             return false
         }
-        let jwtParts = t.split(separator: ".")
-        if jwtParts.count == 3,
-           jwtParts.allSatisfy({ $0.count >= 8
+        let dotParts = t.split(separator: ".", omittingEmptySubsequences: false)
+        if dotParts.count == 3,
+           dotParts.allSatisfy({ $0.count >= 8
                && $0.allSatisfy { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" } }) {
             return true
+        }
+        // 版本化不透明票据（如 v2.<base64url/hex>，≥20 字符且含字母与数字）。
+        if dotParts.count == 2 {
+            let prefix = dotParts[0]
+            let body = dotParts[1]
+            if (prefix.hasPrefix("v") || prefix.hasPrefix("V")),
+               prefix.count >= 2,
+               prefix.dropFirst().allSatisfy(\.isNumber),
+               body.count >= 20,
+               body.allSatisfy({ $0.isLetter || $0.isNumber || "-_~+/=".contains($0) }),
+               body.contains(where: \.isLetter),
+               body.contains(where: \.isNumber) {
+                return true
+            }
         }
         guard t.count >= 32 else { return false }
         let charsetOK = t.allSatisfy {
@@ -131,24 +145,33 @@ enum SensitiveDataRedactor {
         return charsetOK && hasLetter && hasDigit && !hasExtension
     }
 
-    /// 双重编码值：反复 percent-decode（≤3 层），任一层露出
-    /// 敏感键/JSON/URL 凭据即以脱敏后的解码形态返回；
+    private static func isHTTPURLPrefix(_ text: String) -> Bool {
+        let lower = text.lowercased()
+        return lower.hasPrefix("http://") || lower.hasPrefix("https://")
+    }
+
+    /// 嵌套/编码值脱敏：检查原值（URLComponents 已解过一层 percent-encoding）及最多
+    /// 3 层 percent-decode，任一层露出 JSON/URL/敏感键/裸凭据即返回脱敏形态；
     /// 纯普通值原样保留（不改变正常参数编码）。
     static func scrubEncodedValue(_ value: String) -> String {
-        var decoded = value
-        for _ in 0..<3 {
-            guard let next = decoded.removingPercentEncoding,
-                  next != decoded else { break }
-            decoded = next
-            if decoded.hasPrefix("{") || decoded.hasPrefix("[") {
-                return scrubExtString(decoded) ?? "***"
+        var current = value
+        for layer in 0...3 {
+            if layer > 0 {
+                guard let next = current.removingPercentEncoding,
+                      next != current else { break }
+                current = next
             }
-            if decoded.hasPrefix("http://") || decoded.hasPrefix("https://") {
-                return scrubURLString(decoded)
+            let trimmed = current.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("{") || trimmed.hasPrefix("[") {
+                return scrubExtString(trimmed) ?? "***"
             }
-            let scrubbed = scrubKeyValueText(decoded)
-            if scrubbed != decoded { return scrubbed }
-            if looksLikeBareCredential(decoded) { return "***" }
+            if isHTTPURLPrefix(trimmed) {
+                let scrubbedURL = scrubURLString(trimmed)
+                if scrubbedURL != trimmed || layer > 0 { return scrubbedURL }
+            }
+            let scrubbedKV = scrubKeyValueText(current)
+            if scrubbedKV != current { return scrubbedKV }
+            if looksLikeBareCredential(trimmed) { return "***" }
         }
         return value
     }
@@ -166,8 +189,7 @@ enum SensitiveDataRedactor {
                       next != decoded else { break }
                 decoded = next
                 let d = decoded.trimmingCharacters(in: .whitespacesAndNewlines)
-                if d.hasPrefix("{") || d.hasPrefix("[")
-                    || d.hasPrefix("http://") || d.hasPrefix("https://") {
+                if d.hasPrefix("{") || d.hasPrefix("[") || isHTTPURLPrefix(d) {
                     trimmed = d
                     break
                 }
@@ -194,7 +216,7 @@ enum SensitiveDataRedactor {
             // JSON 解析成功但回写失败：宁可整段丢弃也不明文导出。
             return nil
         }
-        if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") {
+        if isHTTPURLPrefix(trimmed) {
             return scrubURLString(trimmed)
         }
         return scrubKeyValueText(raw)
@@ -211,7 +233,7 @@ enum SensitiveDataRedactor {
         case let array as [Any]:
             return array.map(scrubJSONObject)
         case let string as String:
-            if string.hasPrefix("http://") || string.hasPrefix("https://") {
+            if isHTTPURLPrefix(string.trimmingCharacters(in: .whitespacesAndNewlines)) {
                 return scrubURLString(string)
             }
             if looksLikeBareCredential(string) { return "***" }

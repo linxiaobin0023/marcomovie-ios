@@ -281,20 +281,49 @@ enum HLSPlaylistRewriter {
     }
 
     private static func extractAttribute(named name: String, from line: String) -> String? {
-        guard let regex = try? NSRegularExpression(pattern: "\(name)=\"([^\"]+)\"") else { return nil }
-        let ns = line as NSString
-        let full = NSRange(location: 0, length: ns.length)
-        guard let match = regex.firstMatch(in: line, range: full),
-              match.numberOfRanges >= 2 else { return nil }
-        return ns.substring(with: match.range(at: 1))
+        let needle = "\(name)=\""
+        var searchStart = line.startIndex
+        while let range = line.range(of: needle, range: searchStart..<line.endIndex) {
+            // 确保属性名位于边界（行首、逗号或冒号后），避免子串误命中。
+            let validBoundary: Bool
+            if range.lowerBound == line.startIndex {
+                validBoundary = true
+            } else {
+                let prev = line[line.index(before: range.lowerBound)]
+                validBoundary = prev == "," || prev == ":" || prev == " "
+            }
+            if validBoundary {
+                let valueStart = range.upperBound
+                if let quoteEnd = line[valueStart..<line.endIndex].firstIndex(of: "\""),
+                   quoteEnd > valueStart {
+                    return String(line[valueStart..<quoteEnd])
+                }
+                return nil
+            }
+            searchStart = range.upperBound
+        }
+        return nil
     }
 
     private static func stripAttribute(named name: String, from line: String) -> String {
-        var result = line
-        if let regex = try? NSRegularExpression(pattern: ",?\(name)=\"[^\"]+\"") {
-            let range = NSRange(location: 0, length: (result as NSString).length)
-            result = regex.stringByReplacingMatches(in: result, range: range, withTemplate: "")
+        let needle = "\(name)=\""
+        guard line.contains(needle) else { return line }
+        var result = String()
+        result.reserveCapacity(line.count)
+        var cursor = line.startIndex
+        while let range = line.range(of: needle, range: cursor..<line.endIndex) {
+            let valueStart = range.upperBound
+            guard let quoteEnd = line[valueStart..<line.endIndex].firstIndex(of: "\"") else {
+                break
+            }
+            var removeStart = range.lowerBound
+            if removeStart > cursor, line[line.index(before: removeStart)] == "," {
+                removeStart = line.index(before: removeStart)
+            }
+            result.append(contentsOf: line[cursor..<removeStart])
+            cursor = line.index(after: quoteEnd)
         }
+        result.append(contentsOf: line[cursor..<line.endIndex])
         return result.replacingOccurrences(of: ":,", with: ":")
     }
 }
@@ -385,16 +414,25 @@ final class HLSSegmentCache {
         let segmentIndex: Int
     }
 
-    private struct Node {
-        let segment: CachedSegment
-        let playlistId: Int
-        var stamp: UInt64
+    private final class Node {
+        let key: CacheKey
+        var segment: CachedSegment
+        var playlistId: Int
+        weak var prev: Node?
+        var next: Node?
+
+        init(key: CacheKey, segment: CachedSegment, playlistId: Int) {
+            self.key = key
+            self.segment = segment
+            self.playlistId = playlistId
+        }
     }
 
     private let lock = NSLock()
     private var entries: [CacheKey: Node] = [:]
+    private var head: Node? // 最久未使用（淘汰端）
+    private var tail: Node? // 最近使用
     private var totalBytes: Int = 0
-    private var clock: UInt64 = 0
 
     let maxTotalBytes: Int
     let maxEntryBytes: Int
@@ -402,6 +440,10 @@ final class HLSSegmentCache {
     init(maxTotalBytes: Int = 32 * 1024 * 1024, maxEntryBytes: Int = 12 * 1024 * 1024) {
         self.maxTotalBytes = maxTotalBytes
         self.maxEntryBytes = maxEntryBytes
+    }
+
+    deinit {
+        unlinkAllLocked()
     }
 
     var currentBytes: Int { lock.withLock { totalBytes } }
@@ -414,10 +456,8 @@ final class HLSSegmentCache {
     func get(sessionId: String, index: Int) -> CachedSegment? {
         let key = CacheKey(sessionId: sessionId, segmentIndex: index)
         return lock.withLock {
-            guard var node = entries[key] else { return nil }
-            clock &+= 1
-            node.stamp = clock
-            entries[key] = node
+            guard let node = entries[key] else { return nil }
+            moveToTailLocked(node)
             return node.segment
         }
     }
@@ -429,10 +469,16 @@ final class HLSSegmentCache {
         lock.withLock {
             if let existing = entries[key] {
                 totalBytes -= existing.segment.data.count
+                existing.segment = segment
+                existing.playlistId = playlistId
+                totalBytes += size
+                moveToTailLocked(existing)
+            } else {
+                let node = Node(key: key, segment: segment, playlistId: playlistId)
+                entries[key] = node
+                appendToTailLocked(node)
+                totalBytes += size
             }
-            clock &+= 1
-            entries[key] = Node(segment: segment, playlistId: playlistId, stamp: clock)
-            totalBytes += size
             evictIfNeededLocked(preserving: key)
         }
     }
@@ -448,6 +494,7 @@ final class HLSSegmentCache {
             }
             for key in stale {
                 if let removed = entries.removeValue(forKey: key) {
+                    removeNodeLocked(removed)
                     totalBytes -= removed.segment.data.count
                 }
             }
@@ -459,6 +506,7 @@ final class HLSSegmentCache {
             let keys = entries.keys.filter { $0.sessionId == sessionId }
             for key in keys {
                 if let removed = entries.removeValue(forKey: key) {
+                    removeNodeLocked(removed)
                     totalBytes -= removed.segment.data.count
                 }
             }
@@ -467,6 +515,7 @@ final class HLSSegmentCache {
 
     func purgeAll() {
         lock.withLock {
+            unlinkAllLocked()
             entries.removeAll()
             totalBytes = 0
         }
@@ -474,13 +523,62 @@ final class HLSSegmentCache {
 
     private func evictIfNeededLocked(preserving keepKey: CacheKey) {
         while totalBytes > maxTotalBytes {
-            guard let victim = entries
-                .filter({ $0.key != keepKey })
-                .min(by: { $0.value.stamp < $1.value.stamp })?.key else { break }
-            if let removed = entries.removeValue(forKey: victim) {
+            var candidate = head
+            if candidate?.key == keepKey {
+                candidate = candidate?.next
+            }
+            guard let victim = candidate else { break }
+            removeNodeLocked(victim)
+            if let removed = entries.removeValue(forKey: victim.key) {
                 totalBytes -= removed.segment.data.count
             }
         }
+    }
+
+    private func appendToTailLocked(_ node: Node) {
+        node.prev = tail
+        node.next = nil
+        if let tail {
+            tail.next = node
+        } else {
+            head = node
+        }
+        tail = node
+    }
+
+    private func removeNodeLocked(_ node: Node) {
+        let prev = node.prev
+        let next = node.next
+        if let prev {
+            prev.next = next
+        } else {
+            head = next
+        }
+        if let next {
+            next.prev = prev
+        } else {
+            tail = prev
+        }
+        node.prev = nil
+        node.next = nil
+    }
+
+    private func moveToTailLocked(_ node: Node) {
+        guard tail !== node else { return }
+        removeNodeLocked(node)
+        appendToTailLocked(node)
+    }
+
+    private func unlinkAllLocked() {
+        var cur = head
+        while let node = cur {
+            let next = node.next
+            node.prev = nil
+            node.next = nil
+            cur = next
+        }
+        head = nil
+        tail = nil
     }
 }
 

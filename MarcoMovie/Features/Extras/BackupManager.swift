@@ -254,10 +254,29 @@ enum BackupManager {
             // 身份去重，避免重复导入同一份旧备份反复追加副本。
             let payloadSources = SourceIdentityMigration.normalize(
                 sources: payload.sources, currentId: nil).sources
+            struct SourceContentKey: Hashable {
+                let subscriptionId: UUID?
+                let siteKey: String?
+                let name: String
+                let api: String
+                let ext: String?
+                let kind: SourceKind
+                init(_ s: SourceConfig) {
+                    subscriptionId = s.subscriptionId
+                    siteKey = s.siteKey
+                    name = s.name
+                    api = s.api
+                    ext = s.ext
+                    kind = s.kind
+                }
+            }
+            var existingContentKeys = Set(store.sources.map(SourceContentKey.init))
             for source in payloadSources
-            where store.source(byId: source.id) == nil
-                && !store.sources.contains(where: { SourceIdentityMigration.isSameContent($0, source) }) {
-                store.addSource(source); addedSources += 1
+            where store.source(byId: source.id) == nil {
+                let contentKey = SourceContentKey(source)
+                if existingContentKeys.insert(contentKey).inserted {
+                    store.addSource(source); addedSources += 1
+                }
             }
             // 订阅必须一并恢复，否则源的 subscriptionId 成孤儿、无法刷新/删除订阅。
             for subscription in payload.subscriptions

@@ -109,7 +109,9 @@ enum DanmakuParser {
         let ns = raw as NSString
         for match in xmlRegex.matches(in: raw, range: NSRange(location: 0, length: ns.length)) {
             let attrs = ns.substring(with: match.range(at: 1)).split(separator: ",")
-            guard attrs.count >= 4, let time = Double(attrs[0]) else { continue }
+            guard attrs.count >= 4,
+                  let time = Double(attrs[0]),
+                  time.isFinite, time >= 0 else { continue }
             let mode = Int(attrs[1]) ?? 1
             let color = UInt32(attrs[3]) ?? 0xFFFFFF
             let text = ns.substring(with: match.range(at: 2))
@@ -131,17 +133,24 @@ enum DanmakuParser {
         if let dict = obj as? [String: Any],
            let comments = dict["comments"] as? [[String: Any]] { rows = comments }
         var items: [DanmakuItem] = []
+        items.reserveCapacity(rows.count)
         for row in rows {
             if let p = row["p"] as? String, let m = row["m"] as? String {
                 let parts = p.split(separator: ",")
-                if let first = parts.first, let time = Double(first) {
+                if let first = parts.first,
+                   let time = Double(first),
+                   time.isFinite, time >= 0 {
                     let mode = parts.count > 1 ? (Int(parts[1]) ?? 1) : 1
                     let color = parts.count > 2 ? (UInt32(parts[2]) ?? 0xFFFFFF) : 0xFFFFFF
                     items.append(DanmakuItem(time: time, text: m, color: color, mode: mode))
                 }
-            } else if let time = row["time"] as? Double, let text = row["text"] as? String {
+            } else if let time = row["time"] as? Double,
+                      time.isFinite, time >= 0,
+                      let text = row["text"] as? String {
+                let rawColor = row["color"] as? Int
+                let color = rawColor.flatMap { UInt32(exactly: $0) } ?? 0xFFFFFF
                 items.append(DanmakuItem(time: time, text: text,
-                                         color: UInt32(row["color"] as? Int ?? 0xFFFFFF),
+                                         color: color,
                                          mode: row["mode"] as? Int ?? 1))
             }
         }
