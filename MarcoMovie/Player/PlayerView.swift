@@ -1608,12 +1608,29 @@ struct PlayerView: View {
                             .foregroundColor(MMDesign.textSecondary)
                             .mmFormRow()
                     }
+                    if !subtitleCues.isEmpty {
+                        // 外挂字幕独立于内封轨：无内封轨时也要有关闭入口。
+                        Button {
+                            subtitleCues = []
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: "captions.bubble")
+                                    .font(.system(.headline))
+                                    .frame(width: 28)
+                                Text("关闭外挂字幕")
+                                Spacer()
+                            }
+                            .mmFormRow()
+                        }
+                        .buttonStyle(MMPressStyle(scale: 0.99))
+                        .accessibilityLabel("关闭外挂字幕")
+                    }
                     ForEach(Array(tracks.enumerated()), id: \.element.id) { index, track in
                         if index > 0 { MMFormDivider() }
                         Button {
-                            // 选内封字幕轨 = 切回内封，清外挂防双显。
-                            if track.kind == .subtitle,
-                               !track.id.hasSuffix("-off") {
+                            // 选内封字幕轨 = 切回内封，清外挂防双显；
+                            // 选「关闭字幕」同样清外挂，否则关不掉。
+                            if track.kind == .subtitle {
                                 subtitleCues = []
                             }
                             switch kind {

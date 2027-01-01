@@ -173,6 +173,9 @@ final class HomeDataCache {
 
 /// 首页：当前源分类横滑 + 海报网格 + 下拉刷新；无源时引导添加。
 struct HomeView: View {
+    /// 再点首页 Tab 信号（RootView 递增）：已在首页时
+    /// onAppear/onDisappear 都不发，靠此信号收起筛选面板。
+    let reselectSignal: Int
     @EnvironmentObject private var store: AppStore
     @Environment(\.mmOpenHistory) private var openHistory
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
@@ -197,7 +200,13 @@ struct HomeView: View {
     /// 内容落定且未筛选时才按实测收。
     @State private var lockedGridHeight: CGFloat = 520
     /// 双击分类条/标题行或点「筛选」展开（安卓 InlineFilters）。
+    /// 展开态只在停留首页期间有效：离开首页（切 Tab/进详情）
+    /// 即收起，再点首页 Tab/点当前分类 chip 同样收起，
+    /// 已选筛选条件保留（Blind Press 复按残留修复）。
     @State private var showFilterPanel = false
+    /// 同类 chip 点按收起时刻：双击分类条关闭时第一击先
+    /// 收起，第二击双击手势不得再打开（见 HomeFilterPanelPolicy）。
+    @State private var lastCategoryTapCollapseAt: Date?
     @State private var filterSelection = HomeFilterSelection()
     /// 筛选维度缓存：展开时按已加载条目提取一次，面板打开
     /// 期间条目变化（上拉续页）才重提，避免每次 body 求值
@@ -217,6 +226,7 @@ struct HomeView: View {
     @State private var measuredGridHeight: CGFloat = 520
 
     private static let recommendPageId = "__recommend__"
+    private static let filterPanelId = "__home_filter_panel__"
     @State private var isLoading = false
     @State private var hasLoaded: Bool
     @State private var errorMessage: String? = nil
@@ -303,7 +313,8 @@ struct HomeView: View {
     }
 
     /// 冷启动首帧同步命中二级缓存：避免第 0 帧先画问候头、第 1 帧再切 Hero 造成整页跳变/重叠。
-    init() {
+    init(reselectSignal: Int = 0) {
+        self.reselectSignal = reselectSignal
         let cache = HomeDataCache.shared
         let appStore = AppStore.shared
         if let source = appStore.currentSource {
@@ -481,6 +492,10 @@ struct HomeView: View {
         let activeCategoryName = visibleCategories
             .first(where: { $0.id == selectedCategoryId })?.name
         return NavigationStack {
+            // 筛选面板展开后自动滚入悬浮 TabBar 上方（Blind Press
+            // 2027-01-01：年份行正落在 TabBar 下，点年份切到搜索
+            // Tab）。ScrollViewReader 只为此定位，不改纵滚结构。
+            ScrollViewReader { homeScrollProxy in
             ScrollView(showsIndicators: false) {
                 // LazyVStack：滚过 Hero 时自动触发 HeroCarouselView.onDisappear 停表，
                 // 底部 MMLoadMoreFooter 仅在接近底部时实例化（彻底消除每帧 GeometryReader）。
@@ -564,7 +579,9 @@ struct HomeView: View {
                             // 双击标题行展开/收起筛选（海报卡双击与
                             // 单击进详情冲突，入口放分类条/标题行/
                             // 「筛选」chip，见 categoryBar）。
-                            .onTapGesture(count: 2) { toggleFilterPanel() }
+                            .onTapGesture(count: 2) {
+                                toggleFilterPanel(fromDoubleTap: true)
+                            }
                         categoryBar
                             .mmReadableContentWidth(regularMaxWidth: MMDesign.Layout.readableContentMaxWidth)
                         if showFilterPanel {
@@ -577,6 +594,7 @@ struct HomeView: View {
                             }
                             .mmReadableContentWidth(regularMaxWidth: MMDesign.Layout.readableContentMaxWidth)
                             .padding(.top, 12)
+                            .id(Self.filterPanelId)
                             .transition(MMDesign.Motion.reduceMotion
                                         ? .opacity
                                         : .opacity.combined(
@@ -656,6 +674,18 @@ struct HomeView: View {
                     await reload()
                 }
             }
+            .onDisappear {
+                // 离开首页即收起筛选面板（切 Tab/进详情都走这里）：
+                // 回首页不再是展开态。无动画直接收，返回时不闪
+                // 收起过程；已选筛选条件保留，chip 明示项数。
+                // sheet 弹出不触发本页 onDisappear，开切源/导入
+                // sheet 不误收。
+                showFilterPanel = false
+            }
+            .onChange(of: reselectSignal) { _ in
+                // 已在首页再点首页 Tab：系统回顶部，面板同步收起。
+                collapseFilterPanel()
+            }
             .onAppear {
                 // 延后在后台预热已落盘豆瓣评分表，确保首次滚动快速命中内存快查表。
                 Task.detached(priority: .utility) {
@@ -690,6 +720,21 @@ struct HomeView: View {
                         DetailView(item: target.item, source: target.source)
                     }
                 } label: { EmptyView() }.hidden()
+            }
+            .onChange(of: showFilterPanel) { isOpen in
+                guard isOpen else { return }
+                // 等面板插入动画落定再滚：锚点取视口上部，
+                // 面板整块（含年份/排序行）停在悬浮 TabBar 上方，
+                // 点 chip 不再落到 TabBar 上切 Tab。
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.38) {
+                    guard showFilterPanel else { return }
+                    withMMAnimation(MMDesign.Motion.spring) {
+                        homeScrollProxy.scrollTo(
+                            Self.filterPanelId,
+                            anchor: UnitPoint(x: 0.5, y: 0.22))
+                    }
+                }
+            }
             }
         }
         // 刷新浮层挂导航栈顶部（安全区下沿居中），不随 ScrollView
@@ -804,8 +849,30 @@ struct HomeView: View {
             .definitions(for: source)
     }
 
-    private func toggleFilterPanel() {
+    /// 收起筛选面板（保留已选条件）。recordCategoryTap 供
+    /// 同类 chip 点按记录时刻，防双击分类条关闭被第二击
+    /// 双击手势重新打开。
+    private func collapseFilterPanel(recordCategoryTap: Bool = false) {
+        guard showFilterPanel else { return }
+        if recordCategoryTap {
+            lastCategoryTapCollapseAt = Date()
+        }
+        withMMAnimation(MMDesign.Motion.spring) {
+            showFilterPanel = false
+        }
+    }
+
+    /// fromDoubleTap：双击分类条/标题行入口。面板刚被双击
+    /// 第一击的同类 chip 点按收起时，这次双击本意是关闭，
+    /// 不再打开；其余情况照常展开/收起。
+    private func toggleFilterPanel(fromDoubleTap: Bool = false) {
         if !showFilterPanel {
+            if fromDoubleTap,
+               HomeFilterPanelPolicy.shouldIgnoreDoubleTapOpen(
+                   lastCategoryTapCollapse: lastCategoryTapCollapseAt,
+                   now: Date()) {
+                return
+            }
             filterDimensions = HomeFilterPolicy
                 .dimensions(from: visibleItems)
         }
@@ -1462,7 +1529,7 @@ struct HomeView: View {
                 .padding(.horizontal, MMDesign.Space.page)
             }
             .simultaneousGesture(TapGesture(count: 2).onEnded {
-                toggleFilterPanel()
+                toggleFilterPanel(fromDoubleTap: true)
             })
             // 横滑切分类时分类条跟随揭示选中 chip（最小滚动，
             // 不居中切字）；点 chip 本身不触发额外滚动动画打架——
@@ -1477,15 +1544,27 @@ struct HomeView: View {
     }
 
     /// 选分类统一入口（点分类条/海报区横滑共用）：同分类重复
-    /// 选不重拉（双击分类条展开筛选时第一击会落到 chip 上）；
+    /// 选不重拉、不清已选条件，只收起筛选面板（点「推荐」
+    /// chip 回推荐态面板仍展开即此路径，Blind Press 复按
+    /// 残留；双击分类条展开时第一击落 chip 上、面板本就
+    /// 关着，收起是空操作，不挡第二击双击展开）；
     /// 切分类清筛选（维度资料随分类换，旧条件多半筛空）。
     /// 转场方向按分类序位差定（点条跳类也按方向滑入）。
     private func selectCategory(id: String?) {
-        guard id != selectedCategoryId else { return }
+        if HomeFilterPanelPolicy.collapsesOnCategoryTap(
+            selectedCategoryId: selectedCategoryId,
+            tappedCategoryId: id) {
+            collapseFilterPanel(recordCategoryTap: true)
+            return
+        }
         // 先清已请求传参再清选择：onChange 组装 extend 为空
         // 与 appliedExtend 相等，不误重拉旧分类。
         appliedExtend = [:]
         filterSelection.clear()
+        // 切分类（含回推荐）收起筛选面板：旧分类维度已失效，
+        // 面板开着却显示新分类维度会误导（Blind Press
+        // 2027-01-01：回首页分类重置但面板仍开）。
+        showFilterPanel = false
         if let id {
             guard let category = visibleCategories
                 .first(where: { $0.id == id }) else { return }
@@ -1746,6 +1825,14 @@ struct HomeView: View {
         categories = isolatedCategories
         homeItems = isolatedItems
         homeStamp = stamp(for: source, categoryId: nil)
+        // 首页结果落定即回推荐：此前在分类里时筛选一并清掉
+        // 并收面板，不留「分类已重置、面板还开着」的错位态。
+        // 本就在推荐时不动面板（静默刷新不打断本地筛选）。
+        if selectedCategoryId != nil {
+            appliedExtend = [:]
+            filterSelection.clear()
+            showFilterPanel = false
+        }
         selectedCategoryId = nil
         categoryPage = 1
         categoryHasMore = false
@@ -2140,7 +2227,7 @@ private struct HeroCarouselView: View {
             [item.year, item.area, item.typeName])
         var parts = [item.title] + meta
         if let remarks = item.remarks, !remarks.isEmpty { parts.append(remarks) }
-        if let description = item.description, !description.isEmpty {
+        if let description = item.displayDescription, !description.isEmpty {
             let deduped = HeroTextPolicy.dedupedTagDescription(
                 description, excluding: meta)
             if !deduped.isEmpty { parts.append(deduped) }
@@ -2190,7 +2277,7 @@ private struct HeroCarouselView: View {
                                 }
                                 // 标签串去重并剔除 meta 已有词（防「电视剧」
                                 // 两行重复）；散文描述原样，空则整行隐藏。
-                                let heroDescription = item.description.map {
+                                let heroDescription = item.displayDescription.map {
                                     HeroTextPolicy.dedupedTagDescription(
                                         $0, excluding: meta)
                                 } ?? ""

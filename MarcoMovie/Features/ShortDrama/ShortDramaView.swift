@@ -895,7 +895,7 @@ struct ShortDramaView: View {
                     .foregroundColor(.white.opacity(0.66))
                     .lineLimit(1)
             }
-            if let description = item.item.description, !description.isEmpty {
+            if let description = item.item.displayDescription, !description.isEmpty {
                 Button {
                     withAnimation(.easeOut(duration: 0.2)) {
                         descriptionExpanded.toggle()

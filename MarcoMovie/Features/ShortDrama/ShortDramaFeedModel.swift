@@ -98,8 +98,8 @@ final class ShortDramaPlayerController: ObservableObject {
     var wantsToPlay: Bool { wantsPlay }
 
     /// 加载并（按 autoplay）起播。选引擎走现有
-    /// PlayerEngineSelection.preferredKind（HLS→AV、mp4 按
-    /// 优先 MPV 设置选 AV/mpv、网盘非 HLS→mpv 吃多连接加速、
+    /// PlayerEngineSelection.preferredKind（HLS→AV、mp4/mov/m4v
+    /// 直走 mpv 主力、网盘非 HLS→mpv 吃多连接加速、
     /// 失败记忆跳过坏组合）。
     func load(result: PlayResult, titleHint: String,
               resumeSeconds: Double, autoplay: Bool,

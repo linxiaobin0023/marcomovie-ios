@@ -83,7 +83,7 @@ enum SubtitleParser {
     // MARK: - SMI / SAMI
 
     private static let smiSyncRegex = try? NSRegularExpression(
-        pattern: #"(?is)<sync\s+start\s*=\s*"?(\d+)"?[^>]*>(.*?)(?=<sync\s+start|\z)"#)
+        pattern: #"(?is)<sync\s+start\s*=\s*["']?(\d+)["']?[^>]*>(.*?)(?=<sync\s+start|\z)"#)
     private static let smiBreakRegex = try? NSRegularExpression(
         pattern: #"(?is)<br\s*/?>"#)
 
@@ -98,18 +98,32 @@ enum SubtitleParser {
                   let bodyRange = Range(match.range(at: 2), in: raw),
                   let ms = Double(raw[startRange]),
                   ms.isFinite, ms >= 0 else { continue }
-            var body = String(raw[bodyRange])
-            if let breakRegex = smiBreakRegex {
-                let ns = body as NSString
-                body = breakRegex.stringByReplacingMatches(
-                    in: body, range: NSRange(location: 0, length: ns.length),
-                    withTemplate: "\n")
+            let body = String(raw[bodyRange])
+            // 双语 SMI 同一 SYNC 内多个 <P Class=...> 轨并列，
+            // 按注释意图取首个非空轨，整段去标签会把双语粘连。
+            var segments: [String] = []
+            if let pRegex = try? NSRegularExpression(
+                pattern: #"(?is)<p\b[^>]*>"#) {
+                let nsBody = body as NSString
+                var lastEnd = 0
+                for m in pRegex.matches(
+                    in: body,
+                    range: NSRange(location: 0, length: nsBody.length)) {
+                    segments.append(nsBody.substring(
+                        with: NSRange(location: lastEnd,
+                                      length: m.range.location - lastEnd)))
+                    lastEnd = m.range.location + m.range.length
+                }
+                segments.append(nsBody.substring(from: lastEnd))
+            } else {
+                segments = [body]
             }
-            body = stripTags(body)
-                .replacingOccurrences(of: "&nbsp;", with: " ")
-                .replacingOccurrences(of: "&amp;", with: "&")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            points.append((ms / 1000, body))
+            var text = ""
+            for segment in segments {
+                let cleaned = cleanSMISegment(segment)
+                if !cleaned.isEmpty { text = cleaned; break }
+            }
+            points.append((ms / 1000, text))
         }
         var cues: [SubtitleCue] = []
         cues.reserveCapacity(points.count)
@@ -121,6 +135,25 @@ enum SubtitleParser {
                                     text: point.text))
         }
         return cues.sorted { $0.start < $1.start }
+    }
+
+    private static func cleanSMISegment(_ segment: String) -> String {
+        var s = segment.replacingOccurrences(
+            of: #"(?is)<br\s*/?>"#, with: "\n",
+            options: .regularExpression)
+        s = stripTags(s)
+        // 实体解码：&nbsp; 大小写变体是清屏点，须先于判空处理；
+        // &amp; 最后解，避免 &amp;lt; 被二次解成 <。
+        s = s.replacingOccurrences(
+            of: #"(?i)&nbsp;"#, with: " ",
+            options: .regularExpression)
+        s = s.replacingOccurrences(of: "&lt;", with: "<")
+            .replacingOccurrences(of: "&gt;", with: ">")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&#39;", with: "'")
+            .replacingOccurrences(of: "&apos;", with: "'")
+            .replacingOccurrences(of: "&amp;", with: "&")
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     // MARK: - SRT / VTT

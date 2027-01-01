@@ -16,6 +16,22 @@ struct RootView: View {
     private static let launchRoute = MMRootTabRouting.launchRoute(
         arguments: ProcessInfo.processInfo.arguments)
     @State private var selection: Int = launchRoute?.tab.rawValue ?? MMRootTab.home.rawValue
+    /// 再点首页 Tab 信号：已在首页又点首页时递增，首页
+    /// 据此收起筛选面板。官方 TabBar 与自绘 dock 共用
+    /// tabSelection 绑定，两条路径口径一致。
+    @State private var homeReselectSignal = 0
+
+    private var tabSelection: Binding<Int> {
+        Binding(
+            get: { selection },
+            set: { newValue in
+                if MMRootTabRouting.isHomeReselect(
+                    current: selection, newValue: newValue) {
+                    homeReselectSignal += 1
+                }
+                selection = newValue
+            })
+    }
     /// 「我的」导航路径：旧下载深链在此预推 .downloads，
     /// 与手动点「我的-下载」同一路径；切 Tab 不重置（与各 Tab 导航状态一致）。
     @State private var profilePath: [MMProfileRoute] =
@@ -86,8 +102,10 @@ struct RootView: View {
     /// Muse 式常驻不收缩。图标-only 标签对齐 Muse。
     @available(iOS 26.0, *)
     private var officialTabView: some View {
-        TabView(selection: $selection) {
-            Tab(value: MMRootTab.home.rawValue) { HomeView() } label: {
+        TabView(selection: tabSelection) {
+            Tab(value: MMRootTab.home.rawValue) {
+                HomeView(reselectSignal: homeReselectSignal)
+            } label: {
                 officialTabLabel(.home)
             }
             // 短剧 Feed 无导航栈根页可挂恢复修饰符（其文件归线 B），
@@ -129,8 +147,10 @@ struct RootView: View {
 
     /// iOS 16–25 回退：系统 TabView 隐藏 TabBar + 自绘玻璃 dock。
     private var legacyTabView: some View {
-        TabView(selection: $selection) {
-            tabPage(MMRootTab.home.rawValue) { HomeView() }
+        TabView(selection: tabSelection) {
+            tabPage(MMRootTab.home.rawValue) {
+                HomeView(reselectSignal: homeReselectSignal)
+            }
             // 同官方路径：短剧 Feed 的 dock 自愈挂 Tab 层（cover 详情
             // 漏发的 onDisappear 会泄漏 dock token，Feed 重新出现时清空）。
             tabPage(MMRootTab.shortDrama.rawValue) { ShortDramaView().mmShowTabBar() }
@@ -144,7 +164,7 @@ struct RootView: View {
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if !legacyDock.isHidden {
-                LegacyFloatingDockView(tabs: MMRootTab.allCases, selection: $selection)
+                LegacyFloatingDockView(tabs: MMRootTab.allCases, selection: tabSelection)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }

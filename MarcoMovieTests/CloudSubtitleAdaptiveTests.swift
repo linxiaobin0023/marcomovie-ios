@@ -302,6 +302,24 @@ final class CloudSubtitleAdaptiveTests: XCTestCase {
         XCTAssertEqual(result.first?.name, "Movie.smi")
     }
 
+    func testSubtitleSMIBilingualTakesFirstTrack() {
+        // 双语 SMI 同一 SYNC 两轨并列：取首个非空轨，不粘连；
+        // &NBSP; 大写清屏点不显示；Start 单引号属性可解析。
+        let smi = """
+        <SAMI><BODY>
+        <SYNC Start=1000><P Class=ENCC>Hello<P Class=KRCC>안녕
+        <SYNC Start='3000'><P Class=ENCC>&NBSP;<P Class=KRCC>&nbsp;
+        <SYNC Start=4500><P Class=ENCC>It&#39;s &lt;ok&gt;
+        </BODY></SAMI>
+        """
+        let cues = SubtitleParser.parse(
+            data: smi.data(using: .utf8)!, fileName: "a.smi")
+        XCTAssertEqual(cues.count, 2)
+        XCTAssertEqual(cues.first?.text, "Hello")
+        XCTAssertEqual(cues.first?.end, 3)
+        XCTAssertEqual(cues.last?.text, "It's <ok>")
+    }
+
     func testLanguageBonusTokenBoundariesAvoidFalsePositives() {
         // Disc/Screen/Scene 含 "sc" 子串，Watch 含 "tc" 子串，French 含 "en" 子串，
         // 均不得误判为简中/繁中/英文压过真实中文字幕。

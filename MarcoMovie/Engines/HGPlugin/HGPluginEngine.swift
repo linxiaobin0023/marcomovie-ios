@@ -1745,6 +1745,21 @@ final class HGPluginEngine: SourceEngine {
         return base + "#hgdecrypt=" + pluginId
     }
 
+    /// 卡片文本字段（year/area）：字符串或数字都认，空串归 nil。
+    /// 年份/地区走独立字段进筛选维度，不再拼进 tags 污染类型行。
+    static func cardText(_ value: Any?) -> String? {
+        let text: String?
+        if let string = value as? String {
+            text = string
+        } else if let number = value as? NSNumber {
+            text = number.stringValue
+        } else {
+            text = nil
+        }
+        let trimmed = text?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (trimmed?.isEmpty == false) ? trimmed : nil
+    }
+
     static func mapItems(_ json: String, pluginId: String,
                          policy: HGPluginMediaPolicy) -> [MediaItem] {
         guard let obj = try? JSONSerialization.jsonObject(
@@ -1766,6 +1781,8 @@ final class HGPluginEngine: SourceEngine {
                 posterURL: markedCover(card["cover"] as? String ?? "",
                                        pluginId: pluginId, policy: policy),
                 remarks: remarks,
+                year: cardText(card["year"]),
+                area: cardText(card["area"]),
                 typeName: ((card["tags"] as? [String]) ?? []).joined(separator: " / "),
                 description: card["description"] as? String,
                 rating: MediaItem.validRating(score))
@@ -1790,6 +1807,8 @@ final class HGPluginEngine: SourceEngine {
             posterURL: markedCover(obj["cover"] as? String ?? "",
                                    pluginId: pluginId, policy: policy),
             remarks: (obj["is_finished"] as? Bool) == true ? "已完结" : nil,
+            year: cardText(obj["year"]),
+            area: cardText(obj["area"]),
             typeName: ((obj["tags"] as? [String]) ?? []).joined(separator: " / "),
             description: obj["description"] as? String,
             rating: MediaItem.validRating(

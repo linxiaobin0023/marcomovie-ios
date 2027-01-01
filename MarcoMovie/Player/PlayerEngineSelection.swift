@@ -238,7 +238,8 @@ enum PlayerEngineSelection {
         if AppStore.shared.settings.cloudAccelEnabled, isCloudResult {
             let fmt = (result.format ?? "").lowercased()
             let ext = URL(string: result.url)?.pathExtension.lowercased() ?? ""
-            if fmt != "m3u8", !fmt.contains("mpegurl"), ext != "m3u8" {
+            if fmt != "m3u8", fmt != "hls",
+               !fmt.contains("mpegurl"), ext != "m3u8" {
                 return .mpv
             }
         }

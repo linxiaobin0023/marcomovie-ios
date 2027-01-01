@@ -155,6 +155,39 @@ final class DownloadManager: NSObject, ObservableObject {
 
     // MARK: - 操作
 
+    /// 入队路由判定：URL 后缀或格式提示（m3u8/hls/mpegurl）任一
+    /// 命中即分片下载。详情解析出的地址常无后缀、format 为空，
+    /// 入队时判不出时先单文件下，响应实为播放列表再在完成回调
+    /// 原地转 HLS（见 convertedToHLSRecord），不让用户重发起。
+    static func shouldRouteToHLS(url: String, format: String?) -> Bool {
+        if isM3U8(url: url) { return true }
+        guard let format = format?.lowercased() else { return false }
+        return format.contains("m3u8") || format == "hls"
+            || format.contains("mpegurl")
+    }
+
+    /// 单文件下载实得 m3u8 播放列表时原地转分片下载记录：
+    /// 同 id/标题/请求头，URL 换重定向终点（相对分片以终点为
+    /// 基准解析），进度清零。终点非 http(s) 时保留原 URL。
+    static func convertedToHLSRecord(_ record: DownloadRecord,
+                                     finalURL: URL?) -> DownloadRecord {
+        var converted = record
+        if let finalURL,
+           ["http", "https"].contains(finalURL.scheme?.lowercased() ?? "") {
+            converted.url = finalURL.absoluteString
+        }
+        let dirName = HLSDownloadPlanner.sanitizedDirectoryName(record.title)
+            + "-" + String(record.id.uuidString.prefix(8)).lowercased()
+        converted.kind = "hls"
+        converted.fileName = dirName + "/index.m3u8"
+        converted.state = "pending"
+        converted.progress = 0
+        converted.downloadedBytes = nil
+        converted.totalBytes = nil
+        converted.errorMessage = nil
+        return converted
+    }
+
     /// 新建下载（标题 + 直链 + 可选请求头）。m3u8 走分片下载（kind=hls），
     /// 其余走后台 URLSession 单文件。磁力/BT 已砍（2026-12-31），
     /// 明确拒绝不入队，调用方以 MagnetLinkPolicy.unsupportedMessage 提示。
@@ -171,7 +204,7 @@ final class DownloadManager: NSObject, ObservableObject {
         }
         // m3u8 切片流：分片下载到 Downloads/<标题-短id>/index.m3u8，
         // 直播流/不支持的加密在 makePlan 阶段明确报错置 failed，不下到一半。
-        if Self.isM3U8(url: url) || format?.lowercased() == "m3u8" {
+        if Self.shouldRouteToHLS(url: url, format: format) {
             let id = UUID()
             let dirName = HLSDownloadPlanner.sanitizedDirectoryName(title)
                 + "-" + String(id.uuidString.prefix(8)).lowercased()
@@ -544,7 +577,11 @@ extension DownloadManager: URLSessionDownloadDelegate {
             return
         }
         // m3u8 假成功判定：重定向到播放列表/Content-Type 为
-        // mpegurl/文件头 #EXTM3U 都不是媒体文件，标失败不保存。
+        // mpegurl/文件头 #EXTM3U 都不是媒体文件。详情解析地址
+        // 常无 .m3u8 后缀、format 为空，入队判不出——此处原地
+        // 转分片下载（同记录、同请求头），不标失败让用户重发起
+        // （Blind Press 2027-01-01 阻断：报错让在详情页重新
+        // 发起，而下载正是从详情发起的）。
         let headData = (try? FileHandle(forReadingFrom: location))
             .flatMap { handle -> Data? in
                 defer { try? handle.close() }
@@ -555,13 +592,23 @@ extension DownloadManager: URLSessionDownloadDelegate {
             ?? downloadTask.response?.mimeType
         if Self.isM3U8(url: record.url, contentType: contentType,
                        headData: headData) {
+            let finalURL = downloadTask.response?.url
             DispatchQueue.main.async {
-                self.update(id) { r in
-                    r.state = "failed"
-                    r.errorMessage = "该链接实际返回 m3u8 播放列表而非媒体文件，未保存；请在详情页重新发起下载走分片下载。"
-                }
+                guard let current = AppStore.shared.downloads
+                    .first(where: { $0.id == id }),
+                      !current.isHLS, current.state != "completed"
+                else { return }
+                let converted = Self.convertedToHLSRecord(
+                    current, finalURL: finalURL)
+                AppStore.shared.updateDownload(converted)
+                try? FileManager.default.removeItem(
+                    at: self.resumeDataURL(for: id))
+                self.tasks[id] = nil
+                self.speeds[id] = nil
+                self.lastBytes[id] = nil
+                AppLogger.shared.log("DOWNLOAD", "单文件实得 m3u8 播放列表，原地转分片下载 \(converted.title)")
+                self.start(converted)
             }
-            AppLogger.shared.log("DOWNLOAD", "m3u8 播放列表丢弃，不标完成 \(record.title)")
             return
         }
         let fileName = suggestedFileName(for: record, response: downloadTask.response)

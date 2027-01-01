@@ -260,6 +260,23 @@ struct MediaItem: Identifiable, Codable, Equatable {
         return validRating(Double(text.trimmingCharacters(
             in: .whitespacesAndNewlines)))
     }
+
+    /// 展示用简介：网盘 spider 会把内部定位串塞进 vod_content
+    /// （形如 provider######哈希######文件名######0），明文
+    /// 露出既泄露内部标识又无可读性（Blind Press 2027-01-01）。
+    /// 含连续 ### 分隔的整段视为内部串不展示；正常简介原样。
+    /// 存储字段不动（历史/收藏存量同样走此口径上屏）。
+    var displayDescription: String? {
+        Self.sanitizedDescription(description)
+    }
+
+    static func sanitizedDescription(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.contains("###") { return nil }
+        return trimmed
+    }
 }
 
 /// 一集。urlHint 是传给引擎 play() 的线索（可能是直链，也可能是待解析的页面地址）。

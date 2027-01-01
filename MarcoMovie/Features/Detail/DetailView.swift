@@ -134,6 +134,86 @@ enum DetailLineChipPolicy {
     }
 }
 
+/// 详情自动播放目标纯逻辑（Blind Press 2027-01-01）：网盘
+/// 源点具体文件进详情时，条目标题即所点文件名、剧集列表是
+/// 同目录全部文件，历史记录又按条目 id（目录级）命中旧集——
+/// 旧口径「历史优先、无历史首集」会播第 1 集大文件而非所点
+/// 文件。条目标题是文件形态（媒体扩展名/大小前缀）且能在
+/// 剧集里找到同名文件时，所点文件优先于历史与首集；普通
+/// 影视条目（标题为片名）口径不变。
+enum DetailAutoplayPolicy {
+    private static let mediaExtensions: Set<String> = [
+        "mp4", "mkv", "mov", "m4v", "avi", "flv", "ts", "webm",
+        "wmv", "rmvb", "mp3", "m4a", "aac", "flac",
+    ]
+
+    /// 条目标题是否具体文件形态：媒体扩展名结尾，或
+    /// 「[45.4 MB]文件名」式大小前缀。
+    static func isFileLikeTitle(_ title: String) -> Bool {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ext = (trimmed as NSString).pathExtension.lowercased()
+        if mediaExtensions.contains(ext) { return true }
+        return trimmed.range(
+            of: #"^\[\s*[\d.]+\s*(KB|MB|GB|TB)\s*\]"#,
+            options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    /// 文件名归一：去大小前缀、去扩展名、去空白、大小写不敏感。
+    static func normalizedFileTitle(_ title: String) -> String {
+        var value = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let range = value.range(
+            of: #"^\[\s*[\d.]+\s*(KB|MB|GB|TB)\s*\]\s*"#,
+            options: [.regularExpression, .caseInsensitive]) {
+            value = String(value[range.upperBound...])
+        }
+        let ext = (value as NSString).pathExtension.lowercased()
+        if mediaExtensions.contains(ext) {
+            value = (value as NSString).deletingPathExtension
+        }
+        return value
+            .components(separatedBy: .whitespacesAndNewlines)
+            .joined()
+            .lowercased()
+    }
+
+    /// 所点文件在剧集中的位置（线下标 + 集下标）：归一后
+    /// 精确相等优先，其次互为包含（集名带来源后缀时）。
+    /// 条目非文件形态或找不到返回 nil，调用方走历史/首集。
+    static func clickedFileEpisode(
+        itemTitle: String,
+        lines: [(name: String, episodeTitles: [String])]
+    ) -> (lineIndex: Int, episodeIndex: Int)? {
+        guard isFileLikeTitle(itemTitle) else { return nil }
+        let target = normalizedFileTitle(itemTitle)
+        guard !target.isEmpty else { return nil }
+        for (lineIndex, line) in lines.enumerated() {
+            for (episodeIndex, title) in line.episodeTitles.enumerated()
+            where normalizedFileTitle(title) == target {
+                return (lineIndex, episodeIndex)
+            }
+        }
+        for (lineIndex, line) in lines.enumerated() {
+            for (episodeIndex, title) in line.episodeTitles.enumerated() {
+                let candidate = normalizedFileTitle(title)
+                if !candidate.isEmpty,
+                   candidate.contains(target) || target.contains(candidate) {
+                    return (lineIndex, episodeIndex)
+                }
+            }
+        }
+        return nil
+    }
+
+    /// 历史快路门控：所点文件与历史集不是同一文件时不走
+    /// 历史快路（详情回来后按所点文件起播），防进页先播旧集。
+    static func historyFastPathAllowed(itemTitle: String,
+                                       historyEpisodeTitle: String) -> Bool {
+        guard isFileLikeTitle(itemTitle) else { return true }
+        return normalizedFileTitle(itemTitle)
+            == normalizedFileTitle(historyEpisodeTitle)
+    }
+}
+
 struct DetailView: View {
     let item: MediaItem
     let source: SourceConfig
@@ -581,7 +661,7 @@ struct DetailView: View {
         }
         .sheet(isPresented: $showAIQA) {
             AIQAView(title: displayItem.title,
-                     overview: displayItem.description ?? tmdb?.overview,
+                     overview: displayItem.displayDescription ?? tmdb?.overview,
                      meta: metaLine)
         }
         .sheet(isPresented: $showHGComments) {
@@ -651,7 +731,12 @@ struct DetailView: View {
             // 进小窗」，小窗要等详情+解析两段耗时才开始加载。
             // 先起播放任务并让出主线程，使其先向引擎发起解析
             // （JS/CSP 引擎内部串行队列，详情排其后不堵播放）。
+            // 所点文件与历史集不是同一文件时不走历史快路，
+            // 等详情回来按所点文件起播（网盘点文件进详情）。
             if inline == nil, let record = historyRecord,
+               DetailAutoplayPolicy.historyFastPathAllowed(
+                   itemTitle: item.title,
+                   historyEpisodeTitle: record.episodeTitle),
                let stored = record.storedEpisode {
                 let lineName = record.lineName ?? ""
                 AppLogger.shared.log("DETAIL", "历史快路: 进页即解析 \(stored.title)（与详情并行）")
@@ -1098,7 +1183,7 @@ struct DetailView: View {
                                     .tint(.black)
                                     .frame(width: 20, height: 20)
                             } else { Image(systemName: "play.fill") }
-                            Text(historyRecord.map(continueLabel) ?? "播放")
+                            Text(playButtonLabel)
                                 .lineLimit(2)
                                 .multilineTextAlignment(.leading)
                         }
@@ -1112,7 +1197,7 @@ struct DetailView: View {
                     .buttonStyle(MMPressStyle())
                     .accessibilityLabel(isContinueLoading
                                         ? "正在准备播放"
-                                        : (historyRecord.map(continueLabel) ?? "播放"))
+                                        : (playButtonLabel))
                     .accessibilityHint("在详情小窗中播放")
                     glassIcon(isFavorite ? "heart.fill" : "heart",
                               label: isFavorite ? "取消收藏" : "收藏",
@@ -1186,7 +1271,7 @@ struct DetailView: View {
                 .onAppear {
                     followReminder = UserDefaults.standard.bool(forKey: followKey)
                 }
-                if let description = displayItem.description ?? tmdb?.overview,
+                if let description = displayItem.displayDescription ?? tmdb?.overview,
                    !description.isEmpty {
                     // 简介 3 行封顶：4 行时线路芯片行初始正落在
                     // 悬浮 Tab 栏下半遮（复按截图），3 行把芯片
@@ -1293,9 +1378,10 @@ struct DetailView: View {
         .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : [.isButton])
     }
 
-    /// 当前集：小窗在播 > 历史集 > 当前线路首集（下载按钮用）。
+    /// 当前集：小窗在播 > 所点文件 > 历史集 > 当前线路首集（下载按钮用）。
     private func currentEpisode() -> PlayEpisode? {
         if let inline { return inline.episode }
+        if let clicked = clickedFileTarget() { return clicked.episode }
         if let record = historyRecord,
            let target = episode(matchingTitle: record.episodeTitle) {
             return target.episode
@@ -1534,7 +1620,7 @@ struct DetailView: View {
                 .foregroundColor(.white.opacity(0.82))
                 .fixedSize(horizontal: false, vertical: true)
             if !tmdb.overview.isEmpty,
-               (displayItem.description ?? "").isEmpty {
+               (displayItem.displayDescription ?? "").isEmpty {
                 Text(tmdb.overview)
                     .font(.system(.subheadline))
                     .foregroundColor(.white.opacity(0.82))
@@ -2161,6 +2247,16 @@ struct DetailView: View {
         historyRecord?.episodeTitle == episode.title
     }
 
+    /// 主播放按钮文案与默认目标一致：所点文件与历史集不同
+    /// 时不报「继续旧集」，只报播放（标题即所点文件名）。
+    private var playButtonLabel: String {
+        if let clicked = clickedFileTarget(),
+           clicked.episode.title != historyRecord?.episodeTitle {
+            return "播放"
+        }
+        return historyRecord.map(continueLabel) ?? "播放"
+    }
+
     private func continueLabel(_ record: HistoryRecord) -> String {
         let resume = resumePosition(forEpisodeTitle: record.episodeTitle)
         return resume > 0
@@ -2260,20 +2356,10 @@ struct DetailView: View {
         return entry.result
     }
 
-    /// 详情加载后预解析目标：有历史续播集优先，否则当前线路首集
-    /// （与头部播放按钮的默认目标一致）。
+    /// 详情加载后预解析目标：与头部播放按钮/自动播放同一
+    /// 口径（所点文件 > 历史续播集 > 当前线路首集）。
     private func preloadContinueOrFirst() {
-        let target: (line: PlayLine, episode: PlayEpisode)?
-        if let record = historyRecord,
-           let hit = episode(matchingTitle: record.episodeTitle) {
-            target = hit
-        } else if let detail, detail.lines.indices.contains(selectedLineIndex),
-                  let first = detail.lines[selectedLineIndex].episodes.first {
-            target = (detail.lines[selectedLineIndex], first)
-        } else {
-            target = nil
-        }
-        guard let target else { return }
+        guard let target = continueOrFirstTarget() else { return }
         // 主线预缓冲装引擎（夸克等网盘线同路径：进详情即预解析
         // play，不等点播，解析段 2-2.9s 移出点播路径）。
         startPreload(target.episode, lineName: target.line.name, prebuffer: true)
@@ -2519,8 +2605,25 @@ struct DetailView: View {
         }
     }
 
-    /// 播放按钮默认目标：历史续播集优先，否则当前线路首集。
+    /// 所点文件目标（网盘点文件进详情）：条目标题为文件名且
+    /// 剧集里有同名文件时命中，优先于历史/首集。
+    private func clickedFileTarget() -> (line: PlayLine, episode: PlayEpisode)? {
+        guard let detail,
+              let hit = DetailAutoplayPolicy.clickedFileEpisode(
+                itemTitle: item.title,
+                lines: detail.lines.map {
+                    (name: $0.name, episodeTitles: $0.episodes.map(\.title))
+                })
+        else { return nil }
+        let line = detail.lines[hit.lineIndex]
+        return (line, line.episodes[hit.episodeIndex])
+    }
+
+    /// 播放按钮默认目标：所点文件 > 历史续播集 > 当前线路首集。
     private func continueOrFirstTarget() -> (line: PlayLine, episode: PlayEpisode)? {
+        if let clicked = clickedFileTarget() {
+            return clicked
+        }
         if let record = historyRecord,
            let target = episode(matchingTitle: record.episodeTitle) {
             return target

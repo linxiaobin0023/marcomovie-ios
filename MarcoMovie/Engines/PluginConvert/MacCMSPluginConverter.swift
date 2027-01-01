@@ -722,8 +722,10 @@ enum MacCMSPluginConverter {
           var title = str(dict.vod_name);
           if (!(id > 0) || !title) return null;
           var remarks = str(dict.vod_remarks);
-          var tags = [remarks, str(dict.vod_year), str(dict.vod_area),
-                      str(dict.type_name)].filter(function (p) { return p; });
+          // tags 只留真类型：备注/年份/地区拼进 tags 会污染
+          // 首页筛选类型行（更新至第X集/2026/大陆…）。
+          var tags = [str(dict.type_name), str(dict.vod_class)]
+            .filter(function (p) { return p; });
           var total = 0;
           var matched = remarks.match(/(\d+)\s*集/);
           if (matched) total = parseInt(matched[1], 10) || 0;
@@ -731,6 +733,8 @@ enum MacCMSPluginConverter {
             id: id,
             title: title,
             cover: poster(dict.vod_pic),
+            year: str(dict.vod_year),
+            area: str(dict.vod_area),
             tags: tags,
             description: cleanText(dict.vod_content || dict.vod_blurb),
             score: parseFloat(str(dict.vod_score)) || 0,

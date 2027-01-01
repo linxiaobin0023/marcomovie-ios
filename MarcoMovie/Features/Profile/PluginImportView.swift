@@ -91,6 +91,18 @@ enum PluginImportFetchPolicy {
     }
 }
 
+/// 插件导入/预览 sheet 底部布局（Blind Press 复按残留）：
+/// 主按钮固定 safeAreaInset 底栏，栏高 = 上 10 + 按钮高 +
+/// 下 12；滚动内容底部净空必须盖过整栏，脚注说明滚到
+/// 底时整段停在底栏上方，不被按钮压住。底栏与禁用态
+/// 按钮一律实色不透，脚注文字不得透过按钮露出。
+enum PluginSheetLayout {
+    static let bottomBarHeight: CGFloat =
+        10 + MMDesign.Layout.primaryButtonHeight + 12
+    static let contentBottomInset: CGFloat =
+        MMDesign.Layout.sheetBottomInset + bottomBarHeight
+}
+
 /// 插件包（兼容格式）导入：拉取 → 静态预览（不执行插件代码）→ 确认安装。
 /// 包本体只存本机，导入 URL（含可能的 ticket）不落盘、不进日志。
 struct PluginImportView: View {
@@ -105,10 +117,13 @@ struct PluginImportView: View {
     @State private var isScanning = false
     @State private var isPickingFile = false
     @State private var noticeMessage: String?
+    /// 插件入口识别到订阅配置时先暂存待确认，确认前不落店
+    /// （此前直接 apply 污写，用户点的是获取预览不是导入订阅）。
+    @State private var pendingSubscription: (parsed: ParsedSubscription, urlString: String)?
 
     var body: some View {
         NavigationStack {
-            MMFormPage(bottomInset: MMDesign.Layout.sheetBottomInset) {
+            MMFormPage(bottomInset: PluginSheetLayout.contentBottomInset) {
                 MMFormSection(title: "插件包地址",
                               footer: "支持插件包（兼容格式，JSON / gzip）。获取预览只做静态校验，不执行插件代码；确认安装后插件在沙箱中运行，只能访问其声明的域名。") {
                     MMLabeledFieldRow(label: "插件包 URL",
@@ -129,29 +144,26 @@ struct PluginImportView: View {
                         isScanning = true
                     }
                 }
-                Button {
-                    Task { await fetchPreview() }
-                } label: {
-                    HStack(spacing: 8) {
-                        if isWorking { ProgressView().tint(MMDesign.onInk).mmDecorative() }
-                        Text(isWorking ? "获取中…" : "获取预览")
-                            .font(MMDesign.Typography.scaled(size: 16, weight: .semibold, relativeTo: .body))
-                            .multilineTextAlignment(.center)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    .foregroundColor(MMDesign.onInk)
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 10)
+            }
+            // 主按钮固定底栏：半屏 sheet 下滚动内容里的按钮会
+            // 被底边裁切、点中心落到 sheet 外误关（Blind Press
+            // 2027-01-01）。safeAreaInset 保证整钮恒在 sheet 内，
+            // 键盘弹起时随之上移。
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                fetchPreviewButton
+                    .padding(.horizontal, MMDesign.Space.page)
+                    .padding(.top, 10)
+                    .padding(.bottom, 12)
+                    .frame(maxWidth: MMDesign.Layout.formContentMaxWidth)
                     .frame(maxWidth: .infinity)
-                    .frame(minHeight: MMDesign.Layout.primaryButtonHeight)
-                    .background(MMDesign.ink, in: Capsule())
-                    .contentShape(Capsule())
-                    .opacity(isWorking || urlText.trimmingCharacters(in: .whitespaces).isEmpty ? 0.4 : 1)
-                }
-                .buttonStyle(MMPressStyle())
-                .disabled(isWorking || urlText.trimmingCharacters(in: .whitespaces).isEmpty)
-                .accessibilityLabel(isWorking ? "正在获取插件预览" : "获取插件预览")
-                .accessibilityValue(urlText.trimmingCharacters(in: .whitespaces).isEmpty ? "请先填写插件包 URL" : "")
+                    // 实色底栏：半透时滚动脚注会透过底栏/按钮
+                    // 露出与按钮文字重叠（Blind Press 复按残留）。
+                    .background(MMDesign.bgCanvas)
+                    .overlay(alignment: .top) {
+                        Rectangle()
+                            .fill(MMDesign.hairline)
+                            .frame(height: 0.75)
+                    }
             }
             .navigationTitle("导入插件包")
             .mmNavigationBar()
@@ -192,6 +204,21 @@ struct PluginImportView: View {
             } message: {
                 Text(errorMessage ?? "")
             }
+            .alert("识别为订阅配置", isPresented: Binding(
+                get: { pendingSubscription != nil },
+                set: { if !$0 { pendingSubscription = nil } })) {
+                Button("取消", role: .cancel) { pendingSubscription = nil }
+                Button("导入订阅") {
+                    guard let pending = pendingSubscription else { return }
+                    pendingSubscription = nil
+                    noticeMessage = "已导入订阅："
+                        + SubscriptionApplyHelper.apply(
+                            parsed: pending.parsed,
+                            urlString: pending.urlString, store: store)
+                }
+            } message: {
+                Text("该链接是订阅配置（\(pendingSubscription?.parsed.sites.count ?? 0) 个源），不是插件包。确认后才会导入。")
+            }
             .alert("导入完成", isPresented: Binding(
                 get: { noticeMessage != nil },
                 set: { if !$0 { noticeMessage = nil } })) {
@@ -200,6 +227,40 @@ struct PluginImportView: View {
                 Text(noticeMessage ?? "")
             }
         }
+    }
+
+    private var fetchPreviewButton: some View {
+        // 空 URL 禁用态用实色灰底+次级字，不整钮降透明度：
+        // 旧 opacity 0.4 让按钮下方滚动脚注透过胶囊露出、
+        // 与「获取预览」重叠（Blind Press 复按残留）。
+        let isEmptyURL = urlText
+            .trimmingCharacters(in: .whitespaces).isEmpty
+        let isDisabledLook = isEmptyURL && !isWorking
+        return Button {
+            Task { await fetchPreview() }
+        } label: {
+            HStack(spacing: 8) {
+                if isWorking { ProgressView().tint(MMDesign.onInk).mmDecorative() }
+                Text(isWorking ? "获取中…" : "获取预览")
+                    .font(MMDesign.Typography.scaled(size: 16, weight: .semibold, relativeTo: .body))
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .foregroundColor(isDisabledLook
+                             ? MMDesign.textSecondary : MMDesign.onInk)
+            .padding(.horizontal, 20)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity)
+            .frame(minHeight: MMDesign.Layout.primaryButtonHeight)
+            .background(isDisabledLook
+                        ? MMDesign.bgPressed : MMDesign.ink,
+                        in: Capsule())
+            .contentShape(Capsule())
+        }
+        .buttonStyle(MMPressStyle())
+        .disabled(isWorking || isEmptyURL)
+        .accessibilityLabel(isWorking ? "正在获取插件预览" : "获取插件预览")
+        .accessibilityValue(urlText.trimmingCharacters(in: .whitespaces).isEmpty ? "请先填写插件包 URL" : "")
     }
 
     private var errorBinding: Binding<Bool> {
@@ -272,11 +333,16 @@ struct PluginImportView: View {
             // 默认 CFNetwork UA 易被源站按非生态客户端拒绝（403/402）。
             request.setValue(HTTPClient.userAgent, forHTTPHeaderField: "User-Agent")
             request.setValue("application/json", forHTTPHeaderField: "Accept")
-            let (data, response) = try await URLSession.shared.data(for: request)
-            if let http = response as? HTTPURLResponse,
-               !(200...299).contains(http.statusCode) {
+            // 有界下载：插件包/订阅配置超上限立即中止，防大流读满内存。
+            let (data, statusCode) = try await BoundedHTTPDownloader.download(
+                request: request,
+                maxBytes: SourceIndexParser.maxPackageBytes,
+                requestTimeout: 30, resourceTimeout: 60) { _, newRequest in
+                newRequest
+            }
+            if !(200...299).contains(statusCode) {
                 throw EngineError.network(
-                    PluginImportFetchPolicy.errorText(statusCode: http.statusCode, body: data))
+                    PluginImportFetchPolicy.errorText(statusCode: statusCode, body: data))
             }
             // 入口选错自动识别：TVBox sites 配置转订阅导入，不让用户重贴。
             if ImportPayloadDetector.detect(data) == .subscription {
@@ -286,9 +352,7 @@ struct PluginImportView: View {
                 let parsed = try SubscriptionParser.parse(
                     text: text, baseURL: url,
                     subscriptionId: existing?.id ?? UUID())
-                noticeMessage = "已识别为订阅配置并导入："
-                    + SubscriptionApplyHelper.apply(
-                        parsed: parsed, urlString: sourceURL, store: store)
+                pendingSubscription = (parsed, sourceURL)
                 return
             }
             // 静态预览：只解析 manifest，不执行 code、不落盘。
@@ -340,7 +404,7 @@ struct PluginPreviewView: View {
 
     var body: some View {
         NavigationStack {
-            MMFormPage(bottomInset: MMDesign.Layout.sheetBottomInset) {
+            MMFormPage(bottomInset: PluginSheetLayout.contentBottomInset) {
                 MMFormSection(title: "插件") {
                     row("名称", preview.name)
                     MMFormDivider()
@@ -385,6 +449,9 @@ struct PluginPreviewView: View {
                     MMFormDivider()
                     row("代码大小", "\(preview.codeBytes / 1024) KB")
                 }
+            }
+            // 同导入页：确认钮固定底栏，半屏 sheet 不裁切。
+            .safeAreaInset(edge: .bottom, spacing: 0) {
                 Button {
                     onInstall()
                 } label: {
@@ -401,6 +468,17 @@ struct PluginPreviewView: View {
                         .contentShape(Capsule())
                 }
                 .buttonStyle(MMPressStyle())
+                .padding(.horizontal, MMDesign.Space.page)
+                .padding(.top, 10)
+                .padding(.bottom, 12)
+                .frame(maxWidth: MMDesign.Layout.formContentMaxWidth)
+                .frame(maxWidth: .infinity)
+                .background(MMDesign.bgCanvas)
+                .overlay(alignment: .top) {
+                    Rectangle()
+                        .fill(MMDesign.hairline)
+                        .frame(height: 0.75)
+                }
             }
             .navigationTitle("导入预览")
             .mmNavigationBar()

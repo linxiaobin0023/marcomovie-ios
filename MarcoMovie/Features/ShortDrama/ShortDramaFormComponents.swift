@@ -477,7 +477,7 @@ struct ShortDramaInfoSheet: View {
             VStack(alignment: .leading, spacing: 18) {
                 header
                 actionRow
-                if let description = item.description,
+                if let description = item.displayDescription,
                    !description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     VStack(alignment: .leading, spacing: 8) {
                         Text("简介")

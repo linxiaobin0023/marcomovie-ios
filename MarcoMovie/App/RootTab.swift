@@ -57,6 +57,15 @@ struct MMRootLaunchRoute: Equatable {
 }
 
 enum MMRootTabRouting {
+    /// 再点当前首页 Tab（已在首页又点首页）：系统回顶部，
+    /// 首页靠此信号收起筛选面板（onAppear/onDisappear
+    /// 在已停留首页时都不发）。切到首页（此前不在首页）
+    /// 不算再点，离开首页时面板已收起。
+    static func isHomeReselect(current: Int, newValue: Int) -> Bool {
+        current == MMRootTab.home.rawValue
+            && newValue == MMRootTab.home.rawValue
+    }
+
     /// 新索引（-MMTab）：与 MMRootTab.rawValue 一致，
     /// 0 首页 / 1 短剧 / 2 搜索 / 3 收藏 / 4 我的。
     static func route(forIndex index: Int) -> MMRootLaunchRoute? {

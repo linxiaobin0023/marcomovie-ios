@@ -12,6 +12,32 @@ import SwiftUI
 /// 引擎 supportsRemoteFilter 时组装 extend 请求源站筛选，
 /// 结果再按已加载资料本地核对（源忽略条件也不串片）；
 /// 不支持的引擎（插件/WebView）只本地过滤，面板明示通道。
+/// 筛选面板展开/收起口径（Blind Press 复按 2027-01-01 残留）：
+/// 手动展开只在停留首页期间有效——离开首页（切 Tab/进详情）
+/// 即收起，回首页不再是展开态；再点首页 Tab、点当前分类
+/// chip（含「推荐」）同样收起，但保留已选筛选条件。
+/// 双击分类条是展开/收起入口：面板开着时双击的第一击会先
+/// 落到当前分类 chip 上把面板收起，第二击的双击手势不得
+/// 再把面板打开，否则双击关闭永远关不掉。
+enum HomeFilterPanelPolicy {
+    /// 点当前分类 chip（含推荐 nil）：不重拉、不清选择，只收面板。
+    static func collapsesOnCategoryTap(selectedCategoryId: String?,
+                                       tappedCategoryId: String?) -> Bool {
+        selectedCategoryId == tappedCategoryId
+    }
+
+    /// 双击手势想打开面板时，若面板刚被双击第一击的
+    /// 同类 chip 点按收起（0.5s 内），这次双击的本意是
+    /// 关闭，忽略打开。面板原本关着时第一击无收起记录，
+    /// 双击照常打开。
+    static func shouldIgnoreDoubleTapOpen(
+        lastCategoryTapCollapse: Date?, now: Date) -> Bool {
+        guard let lastCategoryTapCollapse else { return false }
+        let elapsed = now.timeIntervalSince(lastCategoryTapCollapse)
+        return elapsed >= 0 && elapsed < 0.5
+    }
+}
+
 enum HomeSort: String, CaseIterable, Equatable {
     case recommended
     case ratingDesc
@@ -267,11 +293,57 @@ enum HomeFilterPolicy {
     }
 
     /// typeName 常是「剧情 / 犯罪」「国产剧、连续剧」式串，拆词。
+    /// 转换插件源旧包把 tags 拼成「备注 / 年份 / 地区 / 类型」
+    /// （如「更新至第14集 / 2026 / 大陆 / 国产剧」），非类型词
+    /// 必须剔除，否则筛选类型行混入更新状态/年份/地区/清晰度
+    /// （Blind Press 2027-01-01）。本地过滤与维度提取共用此
+    /// 口径，剔除后仍能按真类型命中。
     static func typeTokens(_ typeName: String?) -> [String] {
         guard let typeName else { return [] }
         return typeName
             .components(separatedBy: CharacterSet(charactersIn: "/、,，|·"))
             .compactMap { cleaned($0) }
+            .filter { !isNonTypeToken($0) }
+    }
+
+    /// 非类型词判定：更新状态、纯年份、纯地区、清晰度/语言标。
+    static func isNonTypeToken(_ token: String) -> Bool {
+        let value = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        if value.isEmpty { return true }
+        // 更新状态：更新至第X集/已完结/连载中/全X集/第X集…
+        if value.contains("更新") || value.contains("完结")
+            || value.contains("连载") {
+            return true
+        }
+        if value.range(of: #"^(全|共)?\d+\s*集(全)?$"#,
+                       options: .regularExpression) != nil
+            || value.range(of: #"^第\s*\d+\s*集$"#,
+                           options: .regularExpression) != nil {
+            return true
+        }
+        // 纯年份归年份维度，不进类型行。
+        if exactFourDigitYear(value) != nil { return true }
+        // 纯地区归地区维度（大陆综艺等复合类型保留）。
+        let areaOnly: Set<String> = [
+            "大陆", "内地", "香港", "台湾", "中国大陆", "中国香港",
+            "中国台湾", "美国", "英国", "日本", "韩国", "法国",
+            "印度", "泰国", "德国", "加拿大", "澳大利亚", "俄罗斯",
+            "西班牙", "意大利", "新加坡", "马来西亚", "越南",
+        ]
+        if areaOnly.contains(value) { return true }
+        // 清晰度/字幕语言标：HD中字/HD国语/4K/蓝光/超清…
+        let upper = value.uppercased()
+        let qualityMarks = ["HD", "SD", "4K", "8K", "1080P", "720P",
+                            "480P", "蓝光", "超清", "高清", "标清"]
+        if qualityMarks.contains(where: { upper.contains($0) }) {
+            return true
+        }
+        // 字幕/配音语言标只认整词，不误伤含语言名的真类型。
+        if ["中字", "国语", "粤语", "双字", "无字幕", "中英双字"]
+            .contains(value) {
+            return true
+        }
+        return false
     }
 
     /// 年份取首个 4 位数字（「2024」「2024年」都认），无则 nil。

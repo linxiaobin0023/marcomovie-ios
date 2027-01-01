@@ -131,11 +131,13 @@ final class BackupSecurityTests: XCTestCase {
     }
 
     func testSubscriptionNoticeForLivesAndSkipped() throws {
+        // 重复行须复合身份（key+name+api+ext）完全相同才折叠；
+        // 同 key 不同 name 是变体（花卷/花卷4K）须保留，见 AdversarialFixTests。
         let json = """
         {
           "sites": [
             { "key": "a", "name": "A", "type": 1, "api": "https://example.com/api" },
-            { "key": "a", "name": "A重复", "type": 1, "api": "https://example.com/api" },
+            { "key": "a", "name": "A", "type": 1, "api": "https://example.com/api" },
             "not-an-object"
           ],
           "lives": [{ "name": "直播1" }, { "name": "直播2" }],

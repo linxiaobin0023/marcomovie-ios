@@ -46,12 +46,18 @@ struct ProfileView: View {
                                  value: store.cloudAccounts.isEmpty ? "未添加" : "\(store.cloudAccounts.count) 个账号") {
                             CloudHomeView()
                         }
-                        if let current = store.currentSource, current.kind == .hgPlugin {
+                        // 插件源入口只要装了插件源就常显：此前仅当前源
+                        // 是插件源时出现，切到普通源入口消失、账号/更新
+                        // 无处可达（Blind Press 2027-01-01）。目标取
+                        // 当前插件源，否则第一个已装插件源。
+                        if let pluginSource = store.currentSource.flatMap({
+                            $0.kind == .hgPlugin ? $0 : nil
+                        }) ?? store.sources.first(where: { $0.kind == .hgPlugin }) {
                             MMFormDivider(inset: 56)
                             MMNavRow(title: "插件源",
                                      systemImage: "puzzlepiece.extension",
-                                     value: current.name) {
-                                HGPluginHubView(source: current)
+                                     value: pluginSource.name) {
+                                HGPluginHubView(source: pluginSource)
                             }
                         }
                         MMFormDivider(inset: 56)

@@ -1,0 +1,42 @@
+{
+  "id": "local.converted.808e9325a9b40dfa",
+  "name": "FFZY短剧（插件源）",
+  "version": "1.0.2",
+  "author": "AI制作",
+  "description": "由 AI 按短剧模板制作：只保留短剧分类，接口直链播放。",
+  "network": {
+    "origins": [
+      "https://api.ffzyapi.com"
+    ],
+    "mediaOrigins": [
+      "https://vip.ffzy-play9.com",
+      "https://vod.ffzy-plays50.com",
+      "https://web.feifeiacc.vip"
+    ],
+    "releaseOrigins": [
+      "https://raw.githubusercontent.com"
+    ]
+  },
+  "capabilities": {
+    "home": true,
+    "category": true,
+    "search": true,
+    "detail": true,
+    "playback": true
+  },
+  "catalog": {
+    "channels": [
+      {
+        "id": "36",
+        "label": "短剧"
+      }
+    ]
+  },
+  "converted": {
+    "kind": "short-drama",
+    "categoryAction": "detail"
+  },
+  "update": {
+    "url": "https://raw.githubusercontent.com/linxiaobin0023/marcomovie-ios/main/sources/packages/local.converted.808e9325a9b40dfa.json"
+  }
+}
