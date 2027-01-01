@@ -307,13 +307,15 @@ if [ -z "$APP_PATH" ] || [ ! -d "$APP_PATH" ]; then
   annotate error CIERROR "critical step package-ipa failed: no .app in Release-iphoneos"
   exit 1
 fi
-rm -rf build/Payload BingTV.ipa
+rm -rf build/Payload BingTV.ipa MarcoMovie.ipa
 mkdir -p build/Payload || { annotate error CIERROR "mkdir build/Payload failed"; exit 1; }
 cp -a "$APP_PATH" build/Payload/ || { annotate error CIERROR "copy .app to Payload failed rc=$?"; exit 1; }
 # -y 保留相对软链（避免 lib/modules 被解引用打两份），-9 最大压缩
 run_critical zip-ipa "" bash -c 'cd build && zip -qry -9 ../BingTV.ipa Payload'
-ls -lh BingTV.ipa || true
-annotate notice IPABUILD "BingTV.ipa packaged $(du -h BingTV.ipa 2>/dev/null | cut -f1)"
+# 同步一份 MarcoMovie.ipa 兼容 .github/workflows/build-ipa.yml 上传路径
+cp -f BingTV.ipa MarcoMovie.ipa || { annotate error CIERROR "copy BingTV.ipa to MarcoMovie.ipa failed rc=$?"; exit 1; }
+ls -lh BingTV.ipa MarcoMovie.ipa || true
+annotate notice IPABUILD "BingTV.ipa / MarcoMovie.ipa packaged $(du -h BingTV.ipa 2>/dev/null | cut -f1)"
 
 # ---------- 模拟器自测（全部 report-only） ----------
 # 顺序：冒烟 → 单测（立即发 annotation）→ 配置自测（限并行）→ CSP。
@@ -353,10 +355,18 @@ else
     UNIT_EXIT=$?
     UNIT_SECS=$(( $(date +%s) - UT_T0 ))
     echo "SIMTEST unit test exit: $UNIT_EXIT (${UNIT_SECS}s)"
+    if [ "$UNIT_EXIT" -ne 0 ] && [ -f sim-test.log ]; then
+      echo "=== SIMTEST failing cases & assertions ==="
+      grep -E "Test Case .* failed|error: -\[|XCTAssert|failed \([0-9]+(\.[0-9]+)? seconds\)" sim-test.log 2>/dev/null | head -n 80 || true
+    fi
     grep -E "Test Suite|tests? (passed|failed)|error:" sim-test.log 2>/dev/null | tail -n 30 || true
     UNIT_SUMMARY=$(grep -E "Executed [0-9]+ tests" sim-test.log 2>/dev/null | tail -n 5 | tr '\n' ' ' || true)
     [ -z "$UNIT_SUMMARY" ] && UNIT_SUMMARY=$(grep -E "error:" sim-test.log 2>/dev/null | tail -n 5 | tr '\n' ' ' || true)
-    annotate notice UNITTEST "exit=$UNIT_EXIT secs=$UNIT_SECS $UNIT_SUMMARY"
+    UNIT_FAILS=""
+    if [ "$UNIT_EXIT" -ne 0 ] && [ -f sim-test.log ]; then
+      UNIT_FAILS=$(grep -E "Test Case .* failed|error: -\[" sim-test.log 2>/dev/null | head -n 15 | tr '\n' '|' || true)
+    fi
+    annotate notice UNITTEST "exit=$UNIT_EXIT secs=$UNIT_SECS $UNIT_SUMMARY ${UNIT_FAILS:+| FAILS: $UNIT_FAILS}"
 
     # 配置自测：每份订阅独立模拟器，限并行（默认 2），总时限封顶。
     step "Config compatibility tests (report-only, parallel=$CONFIG_PARALLEL)"
@@ -480,7 +490,21 @@ PYEOF
       return 0
     }
 
-    if [ -f scripts/config-test-urls.txt ]; then
+    # 配置自测耗时 ~78 分钟（5 订阅模拟器巡检）：GitHub Actions 云端默认关闭，
+    # 让云端 IPA + 全量单测稳定在 ~15 分钟内完成；需要时显式设 MM_CONFIG_TESTS=1
+    # 或传入 MM_CONFIG_ONLY / MM_CONFIG_SITE 即可开启。本地 Mac 保持默认开启。
+    if [ -n "${MM_CONFIG_TESTS:-}" ]; then
+      RUN_CONFIG_TESTS="$MM_CONFIG_TESTS"
+    elif [ -n "${MM_CONFIG_ONLY:-}" ] || [ -n "${MM_CONFIG_SITE:-}" ]; then
+      RUN_CONFIG_TESTS=1
+    elif [ "${GITHUB_ACTIONS:-}" = "true" ]; then
+      RUN_CONFIG_TESTS=0
+    else
+      RUN_CONFIG_TESTS=1
+    fi
+    if [ "$RUN_CONFIG_TESTS" != "1" ]; then
+      echo "CONFIGTEST skipped (MM_CONFIG_TESTS=0; set MM_CONFIG_TESTS=1 to enable)"
+    elif [ -f scripts/config-test-urls.txt ]; then
       rm -rf build/config-logs; mkdir -p build/config-logs || true
       CFG_T0=$(date +%s)
       # 先收集待测清单，再分批跑（批内并行 CONFIG_PARALLEL，批间清理模拟器）
